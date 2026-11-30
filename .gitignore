@@ -1,4 +1,6 @@
-/IMPLEMENTATION_PLAN.md
+# Markdown documentation
+*.md
+!README.md
 
 # Xcode
 .DS_Store
