@@ -1,4 +1,4 @@
-import { priority, type Assignment, type Organizer, type TaskDetails } from './bridge';
+import { priority, type Assignment, type EarlyAlert, type EarlyUnit, type Organizer, type RecurrenceFrequency, type RecurrenceRule, type TaskDetails } from './bridge';
 import { fillListOptions, fillSectionOptions } from './organizer';
 import { element, node } from './ui';
 
@@ -27,8 +27,46 @@ export function setupTaskEditor() {
   const rank = element('task-priority', HTMLSelectElement);
   const links = element('task-links', HTMLTextAreaElement);
   const subtasks = element('task-subtasks', HTMLUListElement);
+
+  // Early alert controls
+  const earlyAlertToggle = element('early-alert-toggle', HTMLSelectElement);
+  const earlyCustomFields = element('early-custom-fields', HTMLDivElement);
+  const earlyAmount = element('early-amount', HTMLInputElement);
+  const earlyUnit = element('early-unit', HTMLSelectElement);
+
+  // Repeat controls
+  const repeatSection = element('repeat-section', HTMLDivElement);
+  const taskRepeat = element('task-repeat', HTMLSelectElement);
+  const repeatIntervalField = element('repeat-interval-field', HTMLDivElement);
+  const repeatInterval = element('repeat-interval', HTMLInputElement);
+  const repeatUnitLabel = element('repeat-unit-label', HTMLSpanElement);
+  const repeatEndField = element('repeat-end-field', HTMLDivElement);
+  const repeatEndDate = element('repeat-end-date', HTMLInputElement);
+  const editScopeField = element('edit-scope-field', HTMLDivElement);
+  const editScope = element('edit-scope', HTMLSelectElement);
+
   let organizer: Organizer | null = null;
   let linked = false;
+  let currentItem: Assignment | undefined;
+
+  function updateEarlyAlertDisplay(): void {
+    earlyCustomFields.hidden = earlyAlertToggle.value !== 'custom';
+  }
+
+  function updateRepeatDisplay(): void {
+    const isRepeating = taskRepeat.value !== 'none';
+    repeatIntervalField.hidden = !isRepeating;
+    repeatEndField.hidden = !isRepeating;
+
+    const unitLabels: Record<string, string> = {
+      daily: 'days',
+      weekly: 'weeks',
+      monthly: 'months',
+      yearly: 'years',
+    };
+    repeatUnitLabel.textContent = unitLabels[taskRepeat.value] ?? 'days';
+    editScopeField.hidden = !isRepeating || !currentItem?.extra.seriesId;
+  }
 
   function showSections(value = ''): void {
     const selected = organizer?.lists.find(item => item.id === list.value);
@@ -57,10 +95,13 @@ export function setupTaskEditor() {
 
   function open(data: Organizer, item: Assignment | undefined, selectedList: string): void {
     organizer = data;
+    currentItem = item;
     linked = Boolean(item?.apple);
     placement.hidden = linked;
     metadata.hidden = linked;
     metadata.open = false;
+    repeatSection.hidden = linked;
+
     const extra = item?.extra;
     list.replaceChildren(new Option('No list', ''));
     fillListOptions(list, data, false);
@@ -76,10 +117,74 @@ export function setupTaskEditor() {
     links.setCustomValidity('');
     subtasks.replaceChildren();
     if (!linked) for (const subtask of extra?.subtasks ?? []) addSubtask(subtask.title, subtask.completed);
+
+    // Initialize early alert
+    if (extra?.earlyAlert) {
+      const { amount, unit } = extra.earlyAlert;
+      const common = `${amount}-${unit}`;
+      if (Array.from(earlyAlertToggle.options).some(opt => opt.value === common)) {
+        earlyAlertToggle.value = common;
+      } else {
+        earlyAlertToggle.value = 'custom';
+        earlyAmount.value = String(amount);
+        earlyUnit.value = unit;
+      }
+    } else {
+      earlyAlertToggle.value = 'none';
+    }
+    updateEarlyAlertDisplay();
+
+    // Initialize recurrence
+    if (!linked && extra?.recurrence) {
+      taskRepeat.value = extra.recurrence.frequency;
+      repeatInterval.value = String(extra.recurrence.interval || 1);
+      repeatEndDate.value = extra.recurrence.endDate ?? '';
+      editScope.value = 'thisOccurrence';
+    } else {
+      taskRepeat.value = 'none';
+      repeatInterval.value = '1';
+      repeatEndDate.value = '';
+      editScope.value = 'thisOccurrence';
+    }
+    updateRepeatDisplay();
+  }
+
+  function readEarlyAlert(): EarlyAlert | null {
+    if (earlyAlertToggle.value === 'none') return null;
+    if (earlyAlertToggle.value === 'custom') {
+      const amt = Number.parseInt(earlyAmount.value, 10);
+      if (Number.isNaN(amt) || amt <= 0 || amt > 1000) {
+        throw new Error('Enter a valid early alert interval between 1 and 1000.');
+      }
+      return { amount: amt, unit: earlyUnit.value as EarlyUnit };
+    }
+    const parts = earlyAlertToggle.value.split('-');
+    const amtStr = parts[0] ?? '15';
+    const unitStr = parts[1] ?? 'minutes';
+    return { amount: Number.parseInt(amtStr, 10), unit: unitStr as EarlyUnit };
+  }
+
+  function readRecurrence(): RecurrenceRule | null {
+    if (linked || taskRepeat.value === 'none') return null;
+    const interval = Number.parseInt(repeatInterval.value, 10);
+    if (Number.isNaN(interval) || interval <= 0 || interval > 999) {
+      throw new Error('Enter a repeat interval between 1 and 999.');
+    }
+    return {
+      frequency: taskRepeat.value as RecurrenceFrequency,
+      interval,
+      endDate: repeatEndDate.value || null,
+    };
   }
 
   function read(): TaskDetails | undefined {
-    if (linked) return undefined;
+    const early = readEarlyAlert();
+    if (linked) {
+      // Early alert is the only allowed PC setting for synced Apple items
+      const existing = currentItem?.extra;
+      return existing ? { ...existing, earlyAlert: early } : undefined;
+    }
+    const recurrence = readRecurrence();
     const urls = lines(links.value);
     if (urls.some(url => !isWebLink(url))) {
       metadata.open = true;
@@ -99,12 +204,18 @@ export function setupTaskEditor() {
         title: row.querySelector<HTMLInputElement>('.subtask-title')!.value.trim(),
         completed: row.querySelector<HTMLInputElement>('.subtask-completed')!.checked,
       })),
+      recurrence,
+      seriesId: currentItem?.extra.seriesId ?? null,
+      anchorDate: currentItem?.extra.anchorDate ?? null,
+      earlyAlert: early,
     };
   }
 
   list.addEventListener('change', () => showSections());
   links.addEventListener('input', () => links.setCustomValidity(''));
   element('add-subtask', HTMLButtonElement).addEventListener('click', () => addSubtask().focus());
+  earlyAlertToggle.addEventListener('change', updateEarlyAlertDisplay);
+  taskRepeat.addEventListener('change', updateRepeatDisplay);
   return { open, read };
 }
 
@@ -117,12 +228,19 @@ export function visibleDetails(item: Assignment) {
     priority: apple.priority,
     links: [],
     subtasks: apple.subtasks.map(title => ({ title, completed: false })),
+    recurrence: null,
+    earlyAlert: extra.earlyAlert,
   } : extra;
 }
 
 export function reminderDetails(item: Assignment): HTMLDetailsElement | null {
-  const { flagged, priority, notes, tags, links, subtasks } = visibleDetails(item);
-  const attributes = [flagged ? 'Flagged' : '', priority === 'none' ? '' : `${priority} priority`].filter(Boolean);
+  const { flagged, priority, notes, tags, links, subtasks, recurrence, earlyAlert } = visibleDetails(item);
+  const attributes = [
+    flagged ? 'Flagged' : '',
+    priority === 'none' ? '' : `${priority} priority`,
+    recurrence ? `Repeats ${recurrence.frequency}${recurrence.interval > 1 ? ` (every ${recurrence.interval})` : ''}` : '',
+    earlyAlert ? `Early alert: ${earlyAlert.amount} ${earlyAlert.unit} before` : '',
+  ].filter(Boolean);
   if (!notes && !attributes.length && !tags.length && !links.length && !subtasks.length) return null;
   const details = node('details', 'apple-details', '');
   details.append(node('summary', '', 'Reminder details'));

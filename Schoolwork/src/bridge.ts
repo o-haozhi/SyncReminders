@@ -1,8 +1,24 @@
 import { invoke } from '@tauri-apps/api/core';
 
 export type ReminderChoice = 'none' | 'dayBefore' | 'dueDay' | 'both';
-type Slot = 'dayBefore' | 'dueDay';
+export type Slot = 'dayBefore' | 'dueDay' | 'early';
 export type Status = 'overdue' | 'today' | 'tomorrow' | 'upcoming' | 'undated' | 'submitted';
+export type RecurrenceFrequency = 'daily' | 'weekly' | 'monthly' | 'yearly';
+
+export interface RecurrenceRule {
+  frequency: RecurrenceFrequency;
+  interval: number;
+  endDate?: string | null;
+}
+
+export type EarlyUnit = 'minutes' | 'hours' | 'days';
+
+export interface EarlyAlert {
+  amount: number;
+  unit: EarlyUnit;
+}
+
+export type EditScope = 'thisOccurrence' | 'thisAndFuture';
 
 export interface Draft {
   title: string;
@@ -31,6 +47,10 @@ export interface TaskDetails {
   priority: Priority;
   links: string[];
   subtasks: { title: string; completed: boolean }[];
+  recurrence?: RecurrenceRule | null;
+  seriesId?: string | null;
+  anchorDate?: string | null;
+  earlyAlert?: EarlyAlert | null;
 }
 
 interface NamedEntity {
@@ -205,11 +225,11 @@ function status(value: unknown): Status {
 }
 
 function slot(value: unknown): Slot {
-  return value === 'dayBefore' || value === 'dueDay' ? value : invalid('reminder time');
+  return value === 'dayBefore' || value === 'dueDay' || value === 'early' ? value : invalid('reminder time');
 }
 
 export function reminderChoice(value: unknown): ReminderChoice {
-  return value === 'none' || value === 'both' ? value : slot(value);
+  return value === 'none' || value === 'both' || value === 'dayBefore' || value === 'dueDay' ? value : invalid('reminder choice');
 }
 
 function draft(raw: unknown): Draft {
@@ -242,6 +262,33 @@ function optionalId(value: unknown): string | null {
   return value === null ? null : id(value);
 }
 
+function recurrenceRule(raw: unknown): RecurrenceRule | null {
+  if (raw === null || raw === undefined) return null;
+  const val = object(raw, 'recurrence rule');
+  const freq = text(val.frequency, 'frequency');
+  if (freq !== 'daily' && freq !== 'weekly' && freq !== 'monthly' && freq !== 'yearly') {
+    invalid('recurrence frequency');
+  }
+  return {
+    frequency: freq,
+    interval: count(val.interval, 'recurrence interval'),
+    endDate: val.endDate ? date(val.endDate) : null,
+  };
+}
+
+function earlyAlert(raw: unknown): EarlyAlert | null {
+  if (raw === null || raw === undefined) return null;
+  const val = object(raw, 'early alert');
+  const unit = text(val.unit, 'early alert unit');
+  if (unit !== 'minutes' && unit !== 'hours' && unit !== 'days') {
+    invalid('early alert unit');
+  }
+  return {
+    amount: count(val.amount, 'early alert amount'),
+    unit,
+  };
+}
+
 function taskDetails(raw: unknown): TaskDetails {
   const details = object(raw, 'task details');
   return {
@@ -256,6 +303,10 @@ function taskDetails(raw: unknown): TaskDetails {
       const task = object(rawTask, 'subtask');
       return { title: text(task.title, 'subtask title'), completed: boolean(task.completed, 'subtask completion') };
     }),
+    recurrence: recurrenceRule(details.recurrence),
+    seriesId: optionalId(details.seriesId),
+    anchorDate: details.anchorDate ? date(details.anchorDate) : null,
+    earlyAlert: earlyAlert(details.earlyAlert),
   };
 }
 

@@ -1,5 +1,6 @@
 import { api, type SyncSettings } from './bridge';
 import { element, errorText, message, node } from './ui';
+import { renderQRCodeSVG } from './qr';
 
 type Mutate = (output: HTMLElement, apply: typeof api.snapshot) => Promise<boolean>;
 
@@ -19,6 +20,7 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
   const pairList = element('pair-list', HTMLInputElement);
   const pair = element('pair-source', HTMLButtonElement);
   const credentials = element('pair-credentials', HTMLDivElement);
+  const qrContainer = element('pair-qr-container', HTMLDivElement);
   const credentialsName = element('pair-credentials-name', HTMLHeadingElement);
   const token = element('pair-token', HTMLInputElement);
   const ticketUrl = element('pair-ticket-url', HTMLInputElement);
@@ -34,6 +36,7 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
 
   function clearCredentials(): void {
     credentials.hidden = true;
+    qrContainer.innerHTML = '';
     credentialsName.textContent = '';
     token.value = '';
     ticketUrl.value = '';
@@ -172,6 +175,13 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
       token.value = paired.token;
       ticketUrl.value = `${base}/v1/sync-ticket`;
       syncUrl.value = `${base}/v1/sync-text`;
+      const qrPayload = JSON.stringify({
+        host: current.hostname,
+        port: current.port,
+        list: paired.name,
+        token: paired.token,
+      });
+      qrContainer.innerHTML = renderQRCodeSVG(qrPayload);
       credentials.hidden = false;
       pairList.value = '';
       token.focus();
