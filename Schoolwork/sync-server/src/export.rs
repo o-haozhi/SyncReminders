@@ -1,0 +1,160 @@
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
+use regex::Regex;
+use schoolwork_core::SyncItem;
+use std::sync::LazyLock;
+
+const FIELDS: [&str; 11] = [
+    "title", "list", "due", "completed", "created", "notes", "flag", "priority", "tags", "parent",
+    "subtask",
+];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+static CREATED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([0-9]{1,2})/([0-9]{1,2})/([0-9]{2}), ([0-9]{1,2}):([0-9]{2}):([0-9]{2}) (AM|PM) GMT([+-])([0-9]{1,2})(?::([0-9]{2}))?$")
+        .expect("static date regex")
+});
+static DUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([0-9]{1,2}) ([A-Za-z]{3}) ([0-9]{4}) at ([0-9]{1,2}):([0-9]{2}) (AM|PM)$")
+        .expect("static due date regex")
+});
+
+fn clock_hour(text: &str, period: &str) -> Option<u32> {
+    let hour: u32 = text.parse().ok()?;
+    (1..=12).contains(&hour).then(|| hour % 12 + if period == "PM" { 12 } else { 0 })
+}
+
+fn created_at(text: &str) -> Option<DateTime<Utc>> {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let parts = CREATED.captures(&normalized)?;
+    let minutes = parts.get(10).map_or(Some(0), |part| part.as_str().parse::<i32>().ok())?;
+    if minutes > 59 {
+        return None;
+    }
+    let offset = parts[9].parse::<i32>().ok()? * 3600 + minutes * 60;
+    let zone = FixedOffset::east_opt(if &parts[8] == "+" { offset } else { -offset })?;
+    let year = 2000 + parts[3].parse::<i32>().ok()?;
+    zone.with_ymd_and_hms(
+        year, parts[2].parse().ok()?, parts[1].parse().ok()?,
+        clock_hour(&parts[4], &parts[7])?, parts[5].parse().ok()?, parts[6].parse().ok()?,
+    ).single().map(|time| time.with_timezone(&Utc))
+}
+
+fn deadline(text: &str, tags: &[String]) -> Option<(Option<NaiveDate>, Option<NaiveTime>)> {
+    if text.trim().is_empty() {
+        return Some((None, None));
+    }
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let parts = DUE.captures(&normalized)?;
+    let month = MONTHS.iter().position(|month| *month == &parts[2])? as u32 + 1;
+    let date = NaiveDate::from_ymd_opt(parts[3].parse().ok()?, month, parts[1].parse().ok()?)?;
+    let time = NaiveTime::from_hms_opt(clock_hour(&parts[4], &parts[6])?, parts[5].parse().ok()?, 0)?;
+    let midnight_tag = tags.iter().any(|tag| tag.eq_ignore_ascii_case("schoolwork-midnight"));
+    Some((Some(date), (time != NaiveTime::MIN || midnight_tag).then_some(time)))
+}
+
+fn boolean(text: &str) -> Option<bool> {
+    match text.trim() {
+        "Yes" => Some(true),
+        "No" => Some(false),
+        _ => None,
+    }
+}
+
+fn item(row: &[String], list_name: &str) -> Result<SyncItem, &'static str> {
+    let [title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask] =
+        row else { return Err("incomplete_row") };
+    if list.trim() != list_name || !parent.trim().is_empty() || title.trim().is_empty() {
+        return Err("wrong_list_or_missing_title");
+    }
+    let priority = priority.trim().to_ascii_lowercase();
+    if !matches!(priority.as_str(), "none" | "low" | "medium" | "high") {
+        return Err("invalid_priority");
+    }
+    let tags: Vec<_> = tags.split([',', '\n']).map(str::trim).filter(|tag| !tag.is_empty())
+        .map(str::to_owned).collect();
+    let (due_date, due_time) = deadline(due, &tags).ok_or("invalid_due_date")?;
+    Ok(SyncItem {
+        created_at: created_at(creation).ok_or("invalid_creation_date")?,
+        title: title.trim().to_owned(),
+        due_date,
+        due_time,
+        completed: boolean(completed).ok_or("invalid_completion")?,
+        notes: notes.trim_end().to_owned(),
+        flagged: boolean(flag).ok_or("invalid_flag")?,
+        priority,
+        tags,
+        subtasks: subtask.lines().map(str::trim).filter(|name| !name.is_empty())
+            .map(str::to_owned).collect(),
+    })
+}
+
+pub fn parse(text: &str, list_name: &str, count: usize) -> Result<Vec<SyncItem>, &'static str> {
+    let mut lines = text.lines();
+    if lines.next() != Some("Schoolwork export") {
+        return Err("missing_export_marker");
+    }
+    let mut items = Vec::new();
+    let mut current: Option<Vec<String>> = None;
+    for line in lines {
+        if line.trim() == "---" {
+            if let Some(row) = current.replace(Vec::with_capacity(FIELDS.len())) {
+                items.push(item(&row, list_name)?);
+            }
+            continue;
+        }
+        let Some(row) = current.as_mut() else {
+            if line.trim().is_empty() { continue; }
+            return Err("missing_row_separator");
+        };
+        if let Some((key, value)) = line.trim_start().split_once(':') {
+            if FIELDS.contains(&key) {
+                if FIELDS.get(row.len()) != Some(&key) {
+                    return Err("unexpected_export_field");
+                }
+                row.push(value.strip_prefix(' ').unwrap_or(value).to_owned());
+                continue;
+            }
+        }
+        if matches!(row.len().checked_sub(1).map(|index| FIELDS[index]), Some("notes" | "tags" | "subtask")) {
+            let value = row.last_mut().expect("previous field checked");
+            value.push('\n');
+            value.push_str(line);
+        } else if !line.trim().is_empty() {
+            return Err("unexpected_export_line");
+        }
+    }
+    if let Some(row) = current {
+        items.push(item(&row, list_name)?);
+    }
+    if items.len() != count {
+        return Err("row_count_mismatch");
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXPORT: &str = "Schoolwork export\n---\n   title: Grocery\n   list: Test\n   due: 29 Nov 2026 at 12:00\u{202f}AM\n   completed: No\n   created: 28/11/26, 3:53:33\u{202f}PM GMT+9\n   notes: Test\nTwo lines\n   flag: Yes\n   priority: Low\n   tags: Schoolwork-midnight\n   parent:\n   subtask: Milk\nWater";
+
+    #[test]
+    fn reads_verified_shortcut_text_and_midnight() {
+        let items = parse(EXPORT, "Test", 1).unwrap();
+        let item = &items[0];
+        assert_eq!(item.created_at.to_rfc3339(), "2026-11-28T06:53:33+00:00");
+        assert_eq!(item.due_time, Some(NaiveTime::MIN));
+        assert_eq!(item.subtasks, ["Milk", "Water"]);
+        assert_eq!(item.notes, "Test\nTwo lines");
+        let date_only = EXPORT.replace("Schoolwork-midnight", "");
+        assert!(parse(&date_only, "Test", 1).unwrap()[0].due_time.is_none());
+    }
+
+    #[test]
+    fn rejects_wrong_count_list_and_incomplete_export() {
+        assert_eq!(parse(EXPORT, "Test", 2).err(), Some("row_count_mismatch"));
+        assert_eq!(parse(EXPORT, "Other", 1).err(), Some("wrong_list_or_missing_title"));
+        assert_eq!(parse("Schoolwork export\n---\ntitle: A", "Test", 1).err(), Some("incomplete_row"));
+    }
+}

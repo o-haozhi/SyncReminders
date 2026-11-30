@@ -1,0 +1,28 @@
+[package]
+name = "schoolwork"
+version = "3.2.0"
+description = "Personal schoolwork tracker"
+edition = "2021"
+rust-version = "1.90"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+schoolwork-core = { path = "../core" }
+schoolwork-sync-server = { path = "../sync-server" }
+if-addrs = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["time"] }
+uuid = { version = "1", features = ["serde"] }
+
+[lints.rust]
+unsafe_code = "forbid"

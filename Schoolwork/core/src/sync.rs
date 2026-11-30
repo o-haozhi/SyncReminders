@@ -1,0 +1,401 @@
+use super::{Assignment, Data, Draft, ReminderChoice, Store};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use uuid::Uuid;
+
+const RECEIPTS_PER_LIST: usize = 32;
+const MAX_ITEMS: usize = 5_000;
+
+#[derive(Clone, Debug)]
+pub struct SyncBatch {
+    pub source_id: Uuid,
+    pub list_name: String,
+    pub delivery_id: String,
+    pub sequence: u64,
+    pub digest: String,
+    pub items: Vec<SyncItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncItem {
+    pub created_at: DateTime<Utc>,
+    pub title: String,
+    pub due_date: Option<NaiveDate>,
+    pub due_time: Option<NaiveTime>,
+    pub completed: bool,
+    pub notes: String,
+    pub flagged: bool,
+    pub priority: String,
+    pub tags: Vec<String>,
+    pub subtasks: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AppleDetails {
+    pub list_name: String,
+    pub notes: String,
+    pub flagged: bool,
+    pub priority: String,
+    pub tags: Vec<String>,
+    pub subtasks: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct AppleSource {
+    pub(super) source_id: Uuid,
+    created_at: DateTime<Utc>,
+    pub(super) details: AppleDetails,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SyncReceipt {
+    pub ok: bool,
+    pub receipt: Uuid,
+    pub delivery_id: String,
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub deleted: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SyncStatus {
+    pub source_id: Uuid,
+    pub list_name: String,
+    pub last_success: DateTime<Utc>,
+    pub receipt: SyncReceipt,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SyncSourceState {
+    pub(super) status: SyncStatus,
+    sequence: u64,
+    deliveries: VecDeque<Delivery>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Delivery {
+    sequence: u64,
+    digest: String,
+    receipt: SyncReceipt,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkPreview {
+    pub source_id: Uuid,
+    pub list_name: String,
+    pub delivery_id: String,
+    pub links: Vec<LinkCandidate>,
+    pub ambiguous: Vec<String>,
+    pub revision: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkCandidate {
+    pub id: Uuid,
+    pub title: String,
+    pub incoming_title: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl SyncBatch {
+    fn validate(&self) -> Result<(), String> {
+        if self.source_id.is_nil() || self.sequence == 0
+            || !valid_text(&self.list_name, 100)
+            || self.list_name.trim() != self.list_name
+            || !valid_delivery_id(&self.delivery_id)
+            || !valid_digest(&self.digest)
+            || self.items.len() > MAX_ITEMS
+        {
+            return Err("invalid_snapshot".into());
+        }
+        let mut timestamps = HashSet::new();
+        for item in &self.items {
+            item.draft(&self.list_name, ReminderChoice::Both).validate()
+                .map_err(|_| String::from("invalid_snapshot"))?;
+            let details = item.metadata(&self.list_name);
+            if item.title.trim() != item.title || item.title.contains('\0') || !details.valid() {
+                return Err("invalid_snapshot".into());
+            }
+            if !timestamps.insert(item.created_at) {
+                return Err("ambiguous_identity".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_text(value: &str, max_chars: usize) -> bool {
+    !value.trim().is_empty() && value.chars().count() <= max_chars && !value.contains('\0')
+}
+
+fn valid_delivery_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl AppleDetails {
+    fn valid(&self) -> bool {
+        valid_text(&self.list_name, 100)
+            && self.notes.len() <= 32 * 1024
+            && matches!(self.priority.as_str(), "none" | "low" | "medium" | "high")
+            && self.tags.len() <= 128
+            && self.tags.iter().all(|value| valid_text(value, 512))
+            && self.subtasks.len() <= 256
+            && self.subtasks.iter().all(|value| valid_text(value, 2048))
+    }
+}
+
+impl SyncItem {
+    fn draft(&self, course: &str, reminders: ReminderChoice) -> Draft {
+        Draft {
+            title: self.title.clone(),
+            course: course.to_owned(),
+            due_date: self.due_date,
+            due_time: self.due_time,
+            reminders,
+        }
+    }
+
+    fn metadata(&self, list_name: &str) -> AppleDetails {
+        AppleDetails {
+            list_name: list_name.to_owned(),
+            notes: self.notes.clone(),
+            flagged: self.flagged,
+            priority: self.priority.clone(),
+            tags: self.tags.clone(),
+            subtasks: self.subtasks.clone(),
+        }
+    }
+}
+
+pub(super) fn validate_store(data: &Data) -> Result<(), String> {
+    let mut sources = HashSet::new();
+    for source in &data.sync_sources {
+        let mut delivery_ids = HashSet::new();
+        let valid = sources.insert(source.status.source_id)
+            && !source.status.source_id.is_nil()
+            && valid_text(&source.status.list_name, 100)
+            && source.sequence > 0
+            && source.deliveries.len() <= RECEIPTS_PER_LIST
+            && source.deliveries.back().is_some_and(|delivery| {
+                delivery.sequence == source.sequence && delivery.receipt == source.status.receipt
+            })
+            && source.deliveries.iter().all(|delivery| {
+                delivery.sequence > 0 && delivery.sequence <= source.sequence
+                    && valid_digest(&delivery.digest)
+                    && delivery.receipt.ok
+                    && valid_delivery_id(&delivery.receipt.delivery_id)
+                    && delivery_ids.insert(&delivery.receipt.delivery_id)
+            });
+        if !valid { return Err("Invalid sync history in the saved assignment store.".into()); }
+    }
+    let mut identities = HashSet::new();
+    for item in &data.assignments {
+        if let Some(source) = &item.apple {
+            if item.reminder_source.is_some() || !sources.contains(&source.source_id)
+                || !source.details.valid()
+                || !identities.insert((source.source_id, source.created_at))
+            {
+                return Err("Invalid synced reminder in the saved assignment store.".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn sync_status(&self) -> Vec<SyncStatus> {
+        self.data.sync_sources.iter().map(|source| source.status.clone()).collect()
+    }
+
+    pub fn sync_sequence(&self, source_id: Uuid) -> u64 {
+        self.sync_source(source_id).map(|source| source.sequence).unwrap_or_default()
+    }
+
+    pub(super) fn is_paired_list(&self, list_name: &str) -> bool {
+        let name = list_name.trim().to_lowercase();
+        self.data.sync_sources.iter().any(|source| source.status.list_name.to_lowercase() == name)
+    }
+
+    fn sync_source(&self, source_id: Uuid) -> Option<&SyncSourceState> {
+        self.data.sync_sources.iter().find(|source| source.status.source_id == source_id)
+    }
+
+    pub fn preview_sync_links(&self, batch: &SyncBatch) -> Result<LinkPreview, String> {
+        batch.validate()?;
+        Ok(self.legacy_links(batch))
+    }
+
+    fn legacy_links(&self, batch: &SyncBatch) -> LinkPreview {
+        let mut preview = LinkPreview {
+            source_id: batch.source_id,
+            list_name: batch.list_name.clone(),
+            delivery_id: batch.delivery_id.clone(),
+            links: Vec::new(),
+            ambiguous: Vec::new(),
+            revision: self.revision,
+        };
+        if self.sync_source(batch.source_id).is_some() {
+            return preview;
+        }
+        let list = batch.list_name.to_lowercase();
+        let mut legacy = HashMap::<DateTime<Utc>, Vec<&Assignment>>::new();
+        for item in &self.data.assignments {
+            if let Some(source) = &item.reminder_source {
+                if source.list == list {
+                    legacy.entry(source.created_at).or_default().push(item);
+                }
+            }
+        }
+        for incoming in &batch.items {
+            match legacy.get(&incoming.created_at).map(Vec::as_slice) {
+                Some([item]) => preview.links.push(LinkCandidate {
+                    id: item.id,
+                    title: item.details.title.clone(),
+                    incoming_title: incoming.title.clone(),
+                    created_at: incoming.created_at,
+                }),
+                Some(_) => preview.ambiguous.push(incoming.created_at.to_rfc3339()),
+                None => {}
+            }
+        }
+        preview
+    }
+
+    pub fn apply_sync(&mut self, batch: SyncBatch, now: NaiveDateTime) -> Result<SyncReceipt, String> {
+        self.commit_sync(&batch, None, now)
+    }
+
+    pub fn approve_sync_links(
+        &mut self, batch: &SyncBatch, revision: Uuid, now: NaiveDateTime,
+    ) -> Result<SyncReceipt, String> {
+        self.commit_sync(batch, Some(revision), now)
+    }
+
+    fn commit_sync(
+        &mut self, batch: &SyncBatch, approved_revision: Option<Uuid>, now: NaiveDateTime,
+    ) -> Result<SyncReceipt, String> {
+        batch.validate()?;
+        if let Some(source) = self.sync_source(batch.source_id) {
+            if let Some(delivery) = source.deliveries.iter()
+                .find(|delivery| delivery.receipt.delivery_id == batch.delivery_id)
+            {
+                return if delivery.digest == batch.digest && delivery.sequence == batch.sequence {
+                    Ok(delivery.receipt.clone())
+                } else {
+                    Err("delivery_conflict".into())
+                };
+            }
+            if source.sequence >= batch.sequence {
+                return Err("stale_delivery".into());
+            }
+        }
+        let preview = self.legacy_links(batch);
+        if approved_revision.is_some_and(|revision| revision != preview.revision) {
+            return Err("link_preview_stale".into());
+        }
+        if !preview.ambiguous.is_empty() || (!preview.links.is_empty() && approved_revision.is_none()) {
+            return Err("link_review_required".into());
+        }
+        let mut next = self.data.clone();
+        let legacy = preview.links.into_iter().map(|link| (link.id, link.created_at)).collect::<HashMap<_, _>>();
+        let mut incoming = batch.items.iter().map(|item| (item.created_at, item)).collect::<HashMap<_, _>>();
+        let mut invalidate_startup = Vec::new();
+        let mut receipt = SyncReceipt {
+            ok: true, receipt: Uuid::new_v4(), delivery_id: batch.delivery_id.clone(),
+            added: 0, updated: 0, unchanged: 0, deleted: 0,
+        };
+        next.assignments.retain_mut(|stored| {
+            let timestamp = if let Some(source) = stored.apple.as_ref() {
+                if source.source_id != batch.source_id { return true; }
+                source.created_at
+            } else if let Some(timestamp) = legacy.get(&stored.id) {
+                *timestamp
+            } else {
+                return true;
+            };
+            let Some(item) = incoming.remove(&timestamp) else {
+                receipt.deleted += 1;
+                invalidate_startup.push(stored.id);
+                return false;
+            };
+            let details = item.draft(&stored.details.course, stored.details.reminders);
+            let source = AppleSource {
+                source_id: batch.source_id, created_at: item.created_at, details: item.metadata(&batch.list_name),
+            };
+            if stored.details == details && stored.submitted == item.completed && stored.apple.as_ref() == Some(&source) {
+                receipt.unchanged += 1;
+                return true;
+            }
+            let deadline_changed = stored.details.deadline() != details.deadline();
+            let completion_changed = stored.submitted != item.completed;
+            stored.details = details;
+            stored.submitted = item.completed;
+            stored.apple = Some(source);
+            stored.reminder_source = None;
+            if deadline_changed {
+                stored.dismissed.clear();
+            }
+            if deadline_changed || completion_changed {
+                stored.skip_elapsed_reminders(now);
+                invalidate_startup.push(stored.id);
+            }
+            receipt.updated += 1;
+            true
+        });
+        for item in batch.items.iter().filter(|item| incoming.contains_key(&item.created_at)) {
+            let mut added = Assignment {
+                id: Uuid::new_v4(),
+                details: item.draft("", ReminderChoice::Both),
+                submitted: item.completed,
+                dismissed: HashSet::new(),
+                reminder_source: None,
+                apple: Some(AppleSource {
+                    source_id: batch.source_id, created_at: item.created_at, details: item.metadata(&batch.list_name),
+                }),
+                extra: Default::default(),
+            };
+            added.skip_elapsed_reminders(now);
+            next.assignments.push(added);
+            receipt.added += 1;
+        }
+        let status = SyncStatus {
+            source_id: batch.source_id, list_name: batch.list_name.clone(),
+            last_success: Utc::now(), receipt: receipt.clone(),
+        };
+        let delivery = Delivery { sequence: batch.sequence, digest: batch.digest.clone(), receipt: receipt.clone() };
+        if let Some(source) = next.sync_sources.iter_mut().find(|source| source.status.source_id == batch.source_id) {
+            source.status = status;
+            source.sequence = batch.sequence;
+            if source.deliveries.len() == RECEIPTS_PER_LIST { source.deliveries.pop_front(); }
+            source.deliveries.push_back(delivery);
+        } else {
+            next.sync_sources.push(SyncSourceState {
+                status, sequence: batch.sequence, deliveries: VecDeque::from([delivery]),
+            });
+        }
+        next.organizer.apply_apple_list(batch.source_id, &batch.list_name)?;
+        self.commit(next)?;
+        for id in invalidate_startup {
+            self.startup_pending.remove(&id);
+        }
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Schoolwork reminders</title>
+  </head>
+  <body class="reminder-app">
+    <main class="reminder-shell">
+      <header class="reminder-header">
+        <span class="brand-mark" aria-hidden="true">✓</span>
+        <h1 id="reminder-heading">Submission reminders</h1>
+      </header>
+      <ul class="notices" id="notices" aria-label="Assignments with reminders"></ul>
+      <p class="error" id="error" role="alert" hidden></p>
+      <footer class="dialog-actions">
+        <button type="button" class="button" id="dismiss" disabled>Dismiss</button>
+        <button type="button" class="button primary" id="open-assignments" disabled>Open assignments</button>
+      </footer>
+    </main>
+    <script type="module" src="/src/reminder.ts"></script>
+  </body>
+</html>

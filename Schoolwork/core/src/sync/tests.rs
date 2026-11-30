@@ -1,0 +1,174 @@
+use super::*;
+use crate::{clock, fs, Slot, Status};
+use serde_json::json;
+
+fn now() -> NaiveDateTime {
+    NaiveDateTime::parse_from_str("2026-11-28 18:00", "%Y-%m-%d %H:%M").unwrap()
+}
+
+fn item(title: &str, seconds: i64) -> SyncItem {
+    SyncItem {
+        created_at: DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap(),
+        title: title.into(), due_date: Some(now().date()), due_time: None,
+        completed: false, notes: "test note".into(), flagged: true, priority: "low".into(),
+        tags: vec!["class".into()], subtasks: vec!["Scope".into()],
+    }
+}
+
+fn batch(source_id: Uuid, list_name: &str, sequence: u64, items: Vec<SyncItem>) -> SyncBatch {
+    SyncBatch {
+        source_id, list_name: list_name.into(), delivery_id: format!("delivery-{sequence}"),
+        sequence, digest: format!("{sequence:064x}"), items,
+    }
+}
+
+#[test]
+fn commits_edits_and_deletions_with_scoped_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let mut store = Store::open(path.clone()).unwrap();
+    let entry = item("Read article", 0);
+    let local = entry.draft("Local class", ReminderChoice::None);
+    store.save(None, local, now()).unwrap();
+    let first = batch(source, "Biology", 1, vec![entry.clone(), item("Quiz", 1)]);
+    assert_eq!(store.apply_sync(first, now()).unwrap().added, 2);
+    assert_eq!(store.apply_sync(batch(other, "Physics", 1, vec![item("Other", 0)]), now()).unwrap().added, 1);
+    let synced = store.data.assignments.iter().find(|item| {
+        item.apple.as_ref().is_some_and(|apple| apple.source_id == source && apple.created_at == entry.created_at)
+    }).unwrap();
+    let id = synced.id;
+    let mut pc_change = synced.details.clone();
+    pc_change.course = "Physiology".into();
+    pc_change.reminders = ReminderChoice::DueDay;
+    store.save(Some(id), pc_change.clone(), now()).unwrap();
+    pc_change.title = "Illegal desktop title edit".into();
+    assert!(store.save(Some(id), pc_change, now()).is_err());
+    assert!(store.set_submitted(id, true).is_err());
+
+    let revised = SyncItem { title: "Read article revised".into(), completed: true, ..entry };
+    let receipt = store.apply_sync(batch(source, "Biology", 2, vec![revised.clone()]), now()).unwrap();
+    assert_eq!((receipt.updated, receipt.deleted), (1, 1));
+    let mut store = Store::open(path).unwrap();
+    let synced = store.data.assignments.iter().find(|item| item.id == id).unwrap();
+    assert_eq!(synced.details.title, "Read article revised");
+    assert_eq!(synced.details.course, "Physiology");
+    assert_eq!(synced.details.reminders, ReminderChoice::DueDay);
+    assert!(synced.submitted);
+    assert_eq!(store.data.assignments.len(), 3);
+    assert!(store.data.assignments.iter().any(|item| item.apple.is_none()));
+    store.delete(id).unwrap();
+    assert_eq!(store.apply_sync(batch(source, "Biology", 3, vec![revised]), now()).unwrap().added, 1);
+    assert_eq!(store.apply_sync(batch(source, "Biology", 4, vec![]), now()).unwrap().deleted, 1);
+    assert_eq!(store.data.assignments.len(), 2);
+}
+
+#[test]
+fn handles_delivery_replay_order_and_validation_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let first = batch(source, "Test", 2, vec![item("Old", 0)]);
+    let receipt = Store::open(path.clone()).unwrap().apply_sync(first.clone(), now()).unwrap();
+    let mut store = Store::open(path.clone()).unwrap();
+    let original_bytes = fs::read(&path).unwrap();
+    assert_eq!(store.apply_sync(first.clone(), now()).unwrap(), receipt);
+    let mut conflict = first;
+    conflict.digest = "f".repeat(64);
+    assert_eq!(store.apply_sync(conflict, now()).unwrap_err(), "delivery_conflict");
+    assert_eq!(store.apply_sync(batch(source, "Test", 1, vec![]), now()).unwrap_err(), "stale_delivery");
+    let duplicate = batch(source, "Test", 3, vec![item("First", 0), item("Second", 0)]);
+    assert_eq!(store.apply_sync(duplicate, now()).unwrap_err(), "ambiguous_identity");
+    let invalid = SyncItem { due_date: None, due_time: Some(clock(8, 0, 0)), ..item("Invalid", 0) };
+    assert_eq!(store.apply_sync(batch(source, "Test", 3, vec![invalid]), now()).unwrap_err(), "invalid_snapshot");
+    assert_eq!(fs::read(&path).unwrap(), original_bytes);
+    assert_eq!(store.sync_sequence(source), 2);
+}
+
+#[test]
+fn migrates_copy_and_requires_review_of_legacy_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("assignments.json");
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let legacy_id = Uuid::new_v4();
+    let old = SyncItem { completed: true, ..item("Apple revision", 0) };
+    let legacy = json!({
+        "version": 1, "assignments": [{
+            "id": legacy_id, "details": { "title": "Old title", "course": "Local course",
+                "dueDate": "2026-11-28", "dueTime": null, "reminders": "dayBefore" },
+            "submitted": false, "dismissed": ["dayBefore"],
+            "reminder_source": {"list": "test", "created_at": old.created_at}
+        }]
+    });
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    fs::write(&original, &bytes).unwrap();
+    let mut store = Store::open_or_migrate(path.clone(), Some(&original)).unwrap();
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+    let delivery = batch(source, "Test", 1, vec![old]);
+    assert_eq!(store.apply_sync(delivery.clone(), now()).unwrap_err(), "link_review_required");
+    let preview = store.preview_sync_links(&delivery).unwrap();
+    assert_eq!(preview.links[0].id, legacy_id);
+    assert_eq!(store.approve_sync_links(&delivery, Uuid::new_v4(), now()).unwrap_err(), "link_preview_stale");
+    let committed = store.approve_sync_links(&delivery, preview.revision, now()).unwrap();
+    assert_eq!(committed.updated, 1);
+    let reopened = Store::open(path).unwrap();
+    let row = &reopened.data.assignments[0];
+    assert_eq!(row.id, legacy_id);
+    assert_eq!(row.details.course, "Local course");
+    assert!(row.dismissed.contains(&Slot::DayBefore));
+    assert!(row.reminder_source.is_none());
+    assert!(row.submitted);
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+}
+
+#[test]
+fn syncs_undated_reminders_without_alarms_and_quietly_imports_overdue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("assignments-v3.json")).unwrap();
+    let source = Uuid::new_v4();
+    let old = SyncItem { due_date: now().date().pred_opt(), ..item("Late", 0) };
+    let undated = SyncItem { due_date: None, ..item("Undated", 1) };
+    store.apply_sync(batch(source, "Test", 1, vec![old.clone(), undated]), now()).unwrap();
+    let snapshot = store.snapshot(now());
+    assert!(snapshot.notices.is_empty());
+    assert_eq!(snapshot.assignments[1].status, Status::Undated);
+    store.check_on_launch(now());
+    assert_eq!(store.snapshot(now()).notices.len(), 1);
+    store.apply_sync(batch(source, "Test", 2, vec![SyncItem { completed: true, ..old }]), now()).unwrap();
+    assert!(!store.has_due(now()));
+}
+
+#[test]
+fn evicting_receipts_does_not_allow_an_old_delivery_to_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let old = batch(source, "Test", 1, vec![item("Old value", 0)]);
+    store.apply_sync(old.clone(), now()).unwrap();
+    for sequence in 2..=RECEIPTS_PER_LIST as u64 + 1 {
+        store.apply_sync(batch(source, "Test", sequence, vec![item("New value", 0)]), now()).unwrap();
+    }
+    let mut store = Store::open(path).unwrap();
+    assert_eq!(store.data.sync_sources[0].deliveries.len(), RECEIPTS_PER_LIST);
+    assert_eq!(store.apply_sync(old, now()).unwrap_err(), "stale_delivery");
+    assert_eq!(store.data.assignments[0].details.title, "New value");
+}
+
+#[test]
+fn migration_leaves_legacy_bytes_intact_if_a_source_or_destination_is_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("assignments.json");
+    let v3 = dir.path().join("assignments-v3.json");
+    let original = br#"{"version":1,"assignments":[]}"#;
+    fs::write(&legacy, original).unwrap();
+    assert!(Store::open_or_migrate(legacy.clone(), Some(&legacy)).is_err());
+    assert_eq!(fs::read(&legacy).unwrap(), original);
+    let bad_copy = dir.path().join("corrupt-copy.json");
+    fs::write(&bad_copy, br#"{"version":1,"assignments":null}"#).unwrap();
+    assert!(Store::open_or_migrate(v3.clone(), Some(&bad_copy)).is_err());
+    assert!(!v3.exists());
+    assert_eq!(fs::read(&legacy).unwrap(), original);
+}

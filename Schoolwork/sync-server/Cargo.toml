@@ -1,0 +1,26 @@
+[package]
+name = "schoolwork-sync-server"
+version = "3.0.0"
+edition = "2021"
+rust-version = "1.90"
+
+[dependencies]
+chrono = "0.4"
+httparse = "1"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+schoolwork-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+tempfile = "3"
+time = "0.3"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-dpapi = "0.2"
+
+[lints.rust]
+unsafe_code = "forbid"

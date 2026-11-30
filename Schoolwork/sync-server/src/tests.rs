@@ -1,0 +1,125 @@
+use super::*;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use schoolwork_core::{local_now, Store};
+use serde_json::{json, Value};
+use std::io::Read;
+use std::net::{Ipv4Addr, TcpStream};
+use std::time::Duration;
+
+const LIST: &str = "Test";
+const EXPORT: &str = "Schoolwork export\n---\ntitle: Grocery\nlist: Test\ndue: 29 Nov 2026 at 12:00 AM\ncompleted: No\ncreated: 28/11/26, 3:53:33 PM GMT+9\nnotes:\nflag: Yes\npriority: Low\ntags: Schoolwork-midnight\nparent:\nsubtask: Milk\nWater";
+
+fn start(service: &Service, folder: &Path, handler: BatchHandler) -> (Listener, ClientConfig) {
+    let identity = identity::Identity::generate(folder.join("test-ca.cer"), "test", |_| Ok(())).unwrap();
+    let der = fs::read(&identity.certificate_path).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(der)).unwrap();
+    let client = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions().unwrap()
+        .with_root_certificates(roots).with_no_client_auth();
+    let listener = https::start(service.clone(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        "localhost", identity, handler).unwrap();
+    assert!(listener.is_running());
+    (listener, client)
+}
+
+fn request(listener: &Listener, client: &ClientConfig, path: &str, payload: Value) -> (u16, Value) {
+    let tls = ClientConnection::new(Arc::new(client.clone()), ServerName::try_from("localhost").unwrap()).unwrap();
+    let socket = TcpStream::connect(listener.address()).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut stream = StreamOwned::new(tls, socket);
+    let data = serde_json::to_vec(&payload).unwrap();
+    write!(stream, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).unwrap();
+    stream.write_all(&data).unwrap();
+    stream.flush().unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let (headers, body) = answer.split_once("\r\n\r\n").unwrap();
+    let code = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, serde_json::from_str(body).unwrap())
+}
+
+#[test]
+fn ticket_sequence_survives_reload_and_revocation_preserves_source() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut service = Service::open(folder.path()).unwrap();
+    let first = service.pair(LIST).unwrap();
+    let request = serde_json::to_vec(&json!({ "list_name": LIST, "pairing_token": first.pairing_token })).unwrap();
+    let ticket = service.ticket(&request).unwrap();
+    assert_eq!(service.registry().unwrap().lists[0].sequence, 1);
+    drop(service);
+    service = Service::open(folder.path()).unwrap();
+    assert_ne!(service.ticket(&request).unwrap(), ticket);
+    assert_eq!(service.registry().unwrap().lists[0].sequence, 2);
+    service.revoke(first.source_id).unwrap();
+    assert!(service.list().unwrap().is_empty());
+    assert_eq!(service.ticket(&request).unwrap_err().0, 401);
+    let rotated = service.pair(LIST).unwrap();
+    assert_eq!(rotated.source_id, first.source_id);
+    assert_ne!(rotated.pairing_token, first.pairing_token);
+    assert_eq!(service.registry().unwrap().lists[0].sequence, 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_start_restores_root_from_user_protected_key() {
+    let folder = tempfile::tempdir().unwrap();
+    let service = Service::open(folder.path()).unwrap();
+    let handle: BatchHandler = Arc::new(|_| Err("No request expected.".into()));
+    let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    let first = service.start(bind, "localhost", handle.clone()).unwrap();
+    let root = fs::read(first.certificate_path()).unwrap();
+    let encrypted = fs::read(folder.path().join("schoolwork-iphone-sync-key.dpapi")).unwrap();
+    assert!(!encrypted.starts_with(b"-----BEGIN"));
+    assert!(first.is_running());
+    drop(first);
+    drop(service);
+    let service = Service::open(folder.path()).unwrap();
+    let second = service.start(bind, "localhost", handle).unwrap();
+    assert_eq!(fs::read(second.certificate_path()).unwrap(), root);
+    assert!(second.is_running());
+}
+
+#[test]
+fn trusted_loopback_replay_stale_tickets_and_empty_gate() {
+    let folder = tempfile::tempdir().unwrap();
+    let service = Service::open(folder.path()).unwrap();
+    let pair = service.pair(LIST).unwrap();
+    let store_path = folder.path().join("phase3-store.json");
+    let open_store = || -> BatchHandler {
+        let store = Mutex::new(Store::open(store_path.clone()).unwrap());
+        Arc::new(move |batch| store.lock().unwrap().apply_sync(batch, local_now()))
+    };
+    let (listener, client) = start(&service, folder.path(), open_store());
+    let credentials = json!({ "list_name": LIST, "pairing_token": pair.pairing_token });
+    let invalid = json!({ "list_name": "Other", "pairing_token": pair.pairing_token });
+    assert_eq!(request(&listener, &client, "/v1/sync-ticket", invalid).0, 401);
+    let next_ticket = || {
+        let (status, body) = request(&listener, &client, "/v1/sync-ticket", credentials.clone());
+        assert_eq!(status, 200, "{body}");
+        body["delivery_id"].clone()
+    };
+    let old = next_ticket();
+    let current = next_ticket();
+    let payload = |ticket: Value, count, export: &str| json!({
+        "list_name": LIST, "pairing_token": pair.pairing_token,
+        "delivery_id": ticket, "count": count, "export": export,
+    });
+    let current = payload(current, 1, EXPORT);
+    let (status, receipt) = request(&listener, &client, "/v1/sync-text", current.clone());
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["added"], 1);
+    let (status, error) = request(&listener, &client, "/v1/sync-text", payload(old, 1, EXPORT));
+    assert_eq!(status, 409);
+    assert_eq!(error["error"], "stale_delivery");
+    let empty = payload(next_ticket(), 0, "Schoolwork export");
+    let (status, error) = request(&listener, &client, "/v1/sync-text", empty);
+    assert_eq!(status, 409);
+    assert_eq!(error["error"], "empty_list_unverified");
+    drop(listener);
+    drop(service);
+    let service = Service::open(folder.path()).unwrap();
+    let (listener, client) = start(&service, folder.path(), open_store());
+    assert_eq!(request(&listener, &client, "/v1/sync-text", current), (200, receipt));
+}

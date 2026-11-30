@@ -22,3 +22,22 @@ DerivedData/
 *.mobileprovision
 *.cer
 *.key
+
+# Node & Frontend
+node_modules/
+dist/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Rust / Cargo
+target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+
+# OS & Environment
+.env
+.env.local
+Thumbs.db

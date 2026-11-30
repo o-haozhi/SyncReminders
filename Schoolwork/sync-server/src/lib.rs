@@ -1,0 +1,291 @@
+#![forbid(unsafe_code)]
+
+mod export;
+mod https;
+mod identity;
+#[cfg(test)]
+mod tests;
+
+use schoolwork_core::{SyncBatch, SyncReceipt};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Write};
+use std::net::SocketAddrV4;
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+pub use https::Listener;
+pub type BatchHandler = Arc<dyn Fn(SyncBatch) -> Result<SyncReceipt, String> + Send + Sync>;
+
+const FORMAT_VERSION: u32 = 1;
+const TICKET_TTL_SECONDS: u64 = 15 * 60;
+const MAX_TICKETS: usize = 256;
+
+#[derive(Clone)]
+pub struct Service(Arc<Inner>);
+
+struct Inner {
+    folder: PathBuf,
+    registry: Mutex<Registry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    version: u32,
+    installation: Uuid,
+    lists: Vec<Source>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Source {
+    id: Uuid,
+    name: String,
+    token_digest: [u8; 32],
+    sequence: u64,
+    tickets: Vec<Ticket>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ticket {
+    id: Uuid,
+    sequence: u64,
+    issued_at: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedList {
+    pub source_id: Uuid,
+    pub list_name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pairing {
+    pub source_id: Uuid,
+    pub list_name: String,
+    pub pairing_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TicketRequest {
+    list_name: String,
+    pairing_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncRequest {
+    list_name: String,
+    pairing_token: String,
+    delivery_id: Uuid,
+    count: usize,
+    export: String,
+}
+
+#[derive(Debug)]
+struct Reject(u16, &'static str);
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn time_now() -> Result<u64, Reject> {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| Reject(503, "ticket_service_unavailable"))
+}
+
+fn write_atomic(path: &Path, body: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| io::Error::other("missing parent"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(body)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+impl Registry {
+    fn read(path: &Path) -> Result<Self, String> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let registry = Self { version: FORMAT_VERSION, installation: Uuid::new_v4(), lists: Vec::new() };
+                registry.write(path)?;
+                return Ok(registry);
+            }
+            Err(_) => return Err("Could not open the iPhone Sync registry.".into()),
+        };
+        let registry: Self = serde_json::from_reader(BufReader::new(file))
+            .map_err(|_| "Could not read the iPhone Sync registry.")?;
+        if registry.version != FORMAT_VERSION {
+            return Err("This iPhone Sync registry uses another version.".into());
+        }
+        Ok(registry)
+    }
+
+    fn write(&self, path: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec(self).map_err(|_| "Could not encode iPhone Sync configuration.")?;
+        write_atomic(path, &bytes).map_err(|_| "Could not save iPhone Sync configuration.".into())
+    }
+}
+
+impl Source {
+    fn authorizes(&self, name: &str, token: &str) -> bool {
+        self.active() && self.name == name && token.len() == 64
+            && bool::from(self.token_digest.ct_eq(&digest(token.as_bytes())))
+    }
+
+    fn active(&self) -> bool {
+        self.token_digest != [0; 32]
+    }
+}
+
+impl Service {
+    pub fn open(folder: impl AsRef<Path>) -> Result<Self, String> {
+        let folder = folder.as_ref().to_path_buf();
+        fs::create_dir_all(&folder).map_err(|_| "Could not initialize iPhone Sync storage.")?;
+        let registry = Registry::read(&folder.join("sources.json"))?;
+        Ok(Self(Arc::new(Inner { folder, registry: Mutex::new(registry) })))
+    }
+
+    fn registry(&self) -> Result<MutexGuard<'_, Registry>, String> {
+        self.0.registry.lock().map_err(|_| "The iPhone Sync registry is unavailable.".into())
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.folder.join("sources.json")
+    }
+
+    pub fn list(&self) -> Result<Vec<PairedList>, String> {
+        Ok(self.registry()?.lists.iter().filter(|source| source.active()).map(|source| PairedList {
+            source_id: source.id,
+            list_name: source.name.clone(),
+        }).collect())
+    }
+
+    pub fn pair(&self, name: &str) -> Result<Pairing, String> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 512 || name.chars().any(char::is_control) {
+            return Err("Enter the exact Apple Reminders list name.".into());
+        }
+        let mut registry = self.registry()?;
+        let mut next = registry.clone();
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let token_digest = digest(token.as_bytes());
+        let source_id = if let Some(source) = next.lists.iter_mut().find(|source| source.name == name) {
+            source.token_digest = token_digest;
+            source.tickets.clear();
+            source.id
+        } else {
+            let source_id = Uuid::new_v4();
+            next.lists.push(Source {
+                id: source_id, name: name.to_owned(), token_digest, sequence: 0, tickets: Vec::new(),
+            });
+            source_id
+        };
+        next.write(&self.path())?;
+        *registry = next;
+        Ok(Pairing { source_id, list_name: name.to_owned(), pairing_token: token })
+    }
+
+    pub fn revoke(&self, source_id: Uuid) -> Result<(), String> {
+        let mut registry = self.registry()?;
+        let mut next = registry.clone();
+        let source = next.lists.iter_mut().find(|source| source.id == source_id)
+            .ok_or("This source list is unavailable.")?;
+        // Keep the original ID and ordering if the same source is paired again.
+        source.token_digest = [0; 32];
+        source.tickets.clear();
+        next.write(&self.path())?;
+        *registry = next;
+        Ok(())
+    }
+
+    pub fn start(&self, bind: SocketAddrV4, hostname: &str, handle: BatchHandler) -> Result<Listener, String> {
+        let registry = self.registry()?;
+        let identity = identity::Identity::open(&self.0.folder, registry.installation)?;
+        drop(registry);
+        https::start(self.clone(), bind, hostname, identity, handle)
+    }
+
+    fn ticket(&self, body: &[u8]) -> Result<serde_json::Value, Reject> {
+        let request: TicketRequest = serde_json::from_slice(body).map_err(|_| Reject(422, "invalid_ticket_request"))?;
+        let mut registry = self.registry().map_err(|_| Reject(503, "ticket_service_unavailable"))?;
+        let mut next = registry.clone();
+        let source = next.lists.iter_mut().find(|source| source.authorizes(&request.list_name, &request.pairing_token))
+            .ok_or(Reject(401, "unauthorized"))?;
+        let issued_at = time_now()?;
+        source.sequence = source.sequence.checked_add(1).ok_or(Reject(503, "ticket_service_unavailable"))?;
+        let id = Uuid::new_v4();
+        source.tickets.retain(|ticket| issued_at.abs_diff(ticket.issued_at) <= TICKET_TTL_SECONDS);
+        if source.tickets.len() >= MAX_TICKETS {
+            return Err(Reject(429, "too_many_tickets"));
+        }
+        source.tickets.push(Ticket { id, sequence: source.sequence, issued_at });
+        next.write(&self.path()).map_err(|_| Reject(503, "ticket_service_unavailable"))?;
+        *registry = next;
+        Ok(serde_json::json!({ "ok": true, "delivery_id": id }))
+    }
+
+    fn sync(
+        &self,
+        body: &[u8],
+        handle: &BatchHandler,
+        shutdown: &AtomicBool,
+    ) -> Result<serde_json::Value, Reject> {
+        let request: SyncRequest = serde_json::from_slice(body).map_err(|_| Reject(422, "invalid_snapshot"))?;
+        let registry = self.registry().map_err(|_| Reject(503, "ticket_service_unavailable"))?;
+        let source = registry.lists.iter().find(|source| source.authorizes(&request.list_name, &request.pairing_token))
+            .ok_or(Reject(401, "unauthorized"))?;
+        let now = time_now()?;
+        let ticket = source.tickets.iter().find(|ticket| ticket.id == request.delivery_id
+            && now.abs_diff(ticket.issued_at) <= TICKET_TTL_SECONDS)
+            .ok_or(Reject(409, "expired_or_unknown_ticket"))?;
+        if request.count > 5000 {
+            return Err(Reject(422, "invalid_count"));
+        }
+        let items = export::parse(&request.export, &source.name, request.count)
+            .map_err(|reason| Reject(422, reason))?;
+        if items.is_empty() {
+            return Err(Reject(409, "empty_list_unverified"));
+        }
+        if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Reject(503, "sync_paused"));
+        }
+        let fingerprint = digest(request.export.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        let result = handle(SyncBatch {
+            source_id: source.id,
+            list_name: source.name.clone(),
+            delivery_id: ticket.id.to_string(),
+            sequence: ticket.sequence,
+            digest: fingerprint,
+            items,
+        }).map_err(|error| match error.as_str() {
+            "link_review_required" => Reject(409, "link_review_required"),
+            "link_preview_stale" => Reject(409, "link_preview_stale"),
+            "delivery_conflict" => Reject(409, "delivery_conflict"),
+            "stale_delivery" => Reject(409, "stale_delivery"),
+            "ambiguous_identity" => Reject(409, "ambiguous_identity"),
+            "invalid_snapshot" => Reject(422, "invalid_snapshot"),
+            _ => Reject(503, "assignment_store_unavailable"),
+        })?;
+        Ok(serde_json::json!({
+            "ok": result.ok,
+            "delivery_id": result.delivery_id,
+            "receipt": result.receipt,
+            "added": result.added,
+            "updated": result.updated,
+            "unchanged": result.unchanged,
+            "deleted": result.deleted,
+        }))
+    }
+}

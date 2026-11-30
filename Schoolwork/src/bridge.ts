@@ -1,0 +1,425 @@
+import { invoke } from '@tauri-apps/api/core';
+
+export type ReminderChoice = 'none' | 'dayBefore' | 'dueDay' | 'both';
+type Slot = 'dayBefore' | 'dueDay';
+export type Status = 'overdue' | 'today' | 'tomorrow' | 'upcoming' | 'undated' | 'submitted';
+
+export interface Draft {
+  title: string;
+  course: string;
+  dueDate: string | null;
+  dueTime: string | null;
+  reminders: ReminderChoice;
+}
+
+export interface Assignment {
+  id: string;
+  details: Draft;
+  status: Status;
+  apple: AppleDetails | null;
+  extra: TaskDetails;
+}
+
+export type Priority = 'none' | 'low' | 'medium' | 'high';
+
+export interface TaskDetails {
+  listId: string | null;
+  sectionId: string | null;
+  notes: string;
+  tags: string[];
+  flagged: boolean;
+  priority: Priority;
+  links: string[];
+  subtasks: { title: string; completed: boolean }[];
+}
+
+interface NamedEntity {
+  id: string;
+  name: string;
+}
+
+export interface OrganizerList extends NamedEntity {
+  groupId: string | null;
+  pinned: boolean;
+  apple: boolean;
+  sections: NamedEntity[];
+}
+
+export interface Organizer {
+  groups: NamedEntity[];
+  lists: OrganizerList[];
+}
+
+export type OrganizerAction =
+  | { kind: 'addGroup'; name: string }
+  | { kind: 'renameGroup'; id: string; name: string }
+  | { kind: 'addList'; name: string; groupId: string | null }
+  | { kind: 'renameList'; id: string; name: string }
+  | { kind: 'setListGroup'; id: string; groupId: string | null }
+  | { kind: 'setPinned'; id: string; pinned: boolean }
+  | { kind: 'moveList'; id: string; up: boolean }
+  | { kind: 'addSection'; listId: string; name: string }
+  | { kind: 'renameSection'; listId: string; id: string; name: string };
+
+interface AppleDetails {
+  listName: string;
+  notes: string;
+  flagged: boolean;
+  priority: string;
+  tags: string[];
+  subtasks: string[];
+}
+
+export interface ReminderToken {
+  id: string;
+  dueDate: string;
+  dueTime: string | null;
+  slots: Slot[];
+}
+
+export interface Notice {
+  token: ReminderToken;
+  startup: boolean;
+  title: string;
+  course: string;
+  status: Status;
+}
+
+interface Snapshot {
+  today: string;
+  assignments: Assignment[];
+  notices: Notice[];
+  organizer: Organizer;
+}
+
+interface SyncSource {
+  id: string;
+  name: string;
+}
+
+export interface SyncSettings {
+  enabled: boolean;
+  listening: boolean;
+  message: string;
+  hostname: string;
+  address: string;
+  port: number;
+  certificatePath: string | null;
+  sources: SyncSource[];
+  last: {
+    sourceId: string;
+    listName: string;
+    receipt: {
+      added: number;
+      updated: number;
+      unchanged: number;
+      deleted: number;
+      committedAt: string;
+    };
+  }[];
+  pending: {
+    sourceId: string;
+    listName: string;
+    deliveryId: string;
+    revision: string;
+    matchesCount: number;
+    detail: string;
+  }[];
+}
+
+export type ImportStatus = 'add' | 'update' | 'unchanged' | 'review' | 'skip';
+
+interface ImportMatch {
+  id: string;
+  details: Draft;
+  submitted: boolean;
+}
+
+export interface ImportRow {
+  row: number;
+  title: string;
+  details: Draft | null;
+  submitted: boolean | null;
+  status: ImportStatus;
+  issue: string | null;
+  previous: ImportMatch | null;
+  matches: ImportMatch[];
+}
+
+interface ImportPreview {
+  revision: string;
+  rows: ImportRow[];
+}
+
+export interface ImportChoice {
+  row: number;
+  action: { kind: 'add' | 'skip' } | { kind: 'update'; id: string };
+}
+
+function invalid(field: string): never {
+  throw new Error(`Schoolwork received invalid data for ${field}.`);
+}
+
+function object(value: unknown, field: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid(field);
+  return value as Record<string, unknown>;
+}
+
+function text(value: unknown, field: string): string {
+  return typeof value === 'string' && value.trim() ? value : invalid(field);
+}
+
+function string(value: unknown, field: string): string {
+  return typeof value === 'string' ? value : invalid(field);
+}
+
+function count(value: unknown, field: string): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : invalid(field);
+}
+
+function list(value: unknown, field: string): unknown[] {
+  return Array.isArray(value) ? value : invalid(field);
+}
+
+function date(value: unknown): string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return invalid('date');
+  const parsed = new Date(value + 'T00:00:00Z');
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().startsWith(value) ? value : invalid('date');
+}
+
+function time(value: unknown): string | null {
+  if (value === null) return null;
+  return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d:00$/.test(value) ? value : invalid('time');
+}
+
+function id(value: unknown): string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
+    ? value : invalid('assignment ID');
+}
+
+function status(value: unknown): Status {
+  switch (value) {
+    case 'overdue': case 'today': case 'tomorrow': case 'upcoming': case 'undated': case 'submitted': return value;
+    default: return invalid('assignment status');
+  }
+}
+
+function slot(value: unknown): Slot {
+  return value === 'dayBefore' || value === 'dueDay' ? value : invalid('reminder time');
+}
+
+export function reminderChoice(value: unknown): ReminderChoice {
+  return value === 'none' || value === 'both' ? value : slot(value);
+}
+
+function draft(raw: unknown): Draft {
+  const details = object(raw, 'assignment details');
+  return {
+    title: text(details.title, 'title'),
+    course: string(details.course, 'class'),
+    dueDate: details.dueDate === null ? null : date(details.dueDate),
+    dueTime: time(details.dueTime),
+    reminders: reminderChoice(details.reminders),
+  };
+}
+
+function assignment(raw: unknown): Assignment {
+  const item = object(raw, 'assignment');
+  return {
+    id: id(item.id), status: status(item.status), details: draft(item.details),
+    apple: appleDetails(item.apple), extra: taskDetails(item.extra),
+  };
+}
+
+export function priority(value: unknown): Priority {
+  switch (value) {
+    case 'none': case 'low': case 'medium': case 'high': return value;
+    default: return invalid('priority');
+  }
+}
+
+function optionalId(value: unknown): string | null {
+  return value === null ? null : id(value);
+}
+
+function taskDetails(raw: unknown): TaskDetails {
+  const details = object(raw, 'task details');
+  return {
+    listId: optionalId(details.listId),
+    sectionId: optionalId(details.sectionId),
+    notes: string(details.notes, 'notes'),
+    tags: list(details.tags, 'tags').map(tag => text(tag, 'tag')),
+    flagged: boolean(details.flagged, 'flag'),
+    priority: priority(details.priority),
+    links: list(details.links, 'links').map(link => text(link, 'link')),
+    subtasks: list(details.subtasks, 'subtasks').map(rawTask => {
+      const task = object(rawTask, 'subtask');
+      return { title: text(task.title, 'subtask title'), completed: boolean(task.completed, 'subtask completion') };
+    }),
+  };
+}
+
+function named(raw: unknown): NamedEntity {
+  const entity = object(raw, 'named list, group or section');
+  return { id: id(entity.id), name: text(entity.name, 'name') };
+}
+
+function organizer(raw: unknown): Organizer {
+  const value = object(raw, 'organizer');
+  return {
+    groups: list(value.groups, 'groups').map(named),
+    lists: list(value.lists, 'lists').map(rawList => {
+      const item = object(rawList, 'list');
+      return {
+        ...named(item),
+        groupId: optionalId(item.groupId),
+        pinned: boolean(item.pinned, 'pinned list'),
+        apple: boolean(item.apple, 'Apple list'),
+        sections: list(item.sections, 'sections').map(named),
+      };
+    }),
+  };
+}
+
+function appleDetails(raw: unknown): AppleDetails | null {
+  if (raw === null || raw === undefined) return null;
+  const value = object(raw, 'Apple reminder details');
+  return {
+    listName: text(value.listName, 'Apple list name'),
+    notes: string(value.notes, 'notes'),
+    flagged: boolean(value.flagged, 'flag'),
+    priority: text(value.priority, 'priority'),
+    tags: list(value.tags, 'tags').map(tag => text(tag, 'tag')),
+    subtasks: list(value.subtasks, 'subtasks').map(task => text(task, 'subtask')),
+  };
+}
+
+function notice(raw: unknown): Notice {
+  const item = object(raw, 'reminder');
+  const token = object(item.token, 'reminder details');
+  return {
+    startup: boolean(item.startup, 'startup reminder'),
+    title: text(item.title, 'title'),
+    course: string(item.course, 'class'),
+    status: status(item.status),
+    token: { id: id(token.id), dueDate: date(token.dueDate), dueTime: time(token.dueTime), slots: list(token.slots, 'reminder times').map(slot) },
+  };
+}
+
+function decodeSnapshot(raw: unknown): Snapshot {
+  const value = object(raw, 'assignment list');
+  return {
+    today: date(value.today),
+    assignments: list(value.assignments, 'assignments').map(assignment),
+    notices: list(value.notices, 'reminders').map(notice),
+    organizer: organizer(value.organizer),
+  };
+}
+
+function boolean(value: unknown, field = 'sign-in setting'): boolean {
+  return typeof value === 'boolean' ? value : invalid(field);
+}
+
+function importStatus(value: unknown): ImportStatus {
+  switch (value) {
+    case 'add': case 'update': case 'unchanged': case 'review': case 'skip': return value;
+    default: return invalid('import status');
+  }
+}
+
+function importMatch(raw: unknown): ImportMatch {
+  const item = object(raw, 'match');
+  return { id: id(item.id), details: draft(item.details), submitted: boolean(item.submitted, 'completion state') };
+}
+
+function decodeImportPreview(raw: unknown): ImportPreview {
+  const value = object(raw, 'import preview');
+  return {
+    revision: id(value.revision),
+    rows: list(value.rows, 'import rows').map(rawRow => {
+      const item = object(rawRow, 'import row');
+      if (typeof item.row !== 'number' || !Number.isSafeInteger(item.row) || item.row < 1) return invalid('row number');
+      return {
+        row: item.row,
+        title: text(item.title, 'reminder title'),
+        details: item.details === null ? null : draft(item.details),
+        submitted: item.submitted === null ? null : boolean(item.submitted, 'completion state'),
+        status: importStatus(item.status),
+        issue: item.issue === null ? null : text(item.issue, 'import issue'),
+        previous: item.previous === null ? null : importMatch(item.previous),
+        matches: list(item.matches, 'possible matches').map(importMatch),
+      };
+    }),
+  };
+}
+
+function decodeSyncSource(raw: unknown): SyncSource {
+  const source = object(raw, 'paired list');
+  return { id: id(source.id), name: text(source.name, 'list name') };
+}
+
+function decodeSyncSettings(raw: unknown): SyncSettings {
+  const settings = object(raw, 'sync settings');
+  return {
+    enabled: boolean(settings.enabled, 'sync enabled'),
+    listening: boolean(settings.listening, 'receiver status'),
+    message: string(settings.message, 'sync message'),
+    hostname: string(settings.hostname, 'hostname'),
+    address: string(settings.address, 'address'),
+    port: count(settings.port, 'port'),
+    certificatePath: settings.certificatePath === null ? null : text(settings.certificatePath, 'certificate path'),
+    sources: list(settings.sources, 'paired lists').map(decodeSyncSource),
+    last: list(settings.last, 'recent syncs').map(rawStatus => {
+      const status = object(rawStatus, 'source sync status');
+      const receipt = object(status.receipt, 'sync receipt');
+      return {
+        sourceId: id(status.sourceId),
+        listName: text(status.listName, 'list name'),
+        receipt: {
+          added: count(receipt.added, 'added count'),
+          updated: count(receipt.updated, 'updated count'),
+          unchanged: count(receipt.unchanged, 'unchanged count'),
+          deleted: count(receipt.deleted, 'deleted count'),
+          committedAt: text(receipt.committedAt, 'sync time'),
+        },
+      };
+    }),
+    pending: list(settings.pending, 'pending syncs').map(rawPending => {
+      const pending = object(rawPending, 'legacy link review');
+      return {
+        sourceId: id(pending.sourceId),
+        listName: text(pending.listName, 'list name'),
+        deliveryId: text(pending.deliveryId, 'delivery ID'),
+        revision: id(pending.revision),
+        matchesCount: count(pending.matchesCount, 'match count'),
+        detail: string(pending.detail, 'review details'),
+      };
+    }),
+  };
+}
+
+export const api = {
+  snapshot: async () => decodeSnapshot(await invoke('snapshot')),
+  save: async (id: string | null, details: Draft, extra?: TaskDetails) =>
+    decodeSnapshot(await invoke('save', { id, details, ...(extra ? { extra } : {}) })),
+  organize: async (action: OrganizerAction) => decodeSnapshot(await invoke('organize', { action })),
+  setSubmitted: async (id: string, submitted: boolean) => decodeSnapshot(await invoke('set_submitted', { id, submitted })),
+  deleteAssignment: async (id: string) => decodeSnapshot(await invoke('delete_assignment', { id })),
+  previewImport: async (list: string, content: string) => decodeImportPreview(await invoke('preview_apple_reminders', { list, content })),
+  importReminders: async (list: string, content: string, revision: string, choices: ImportChoice[]) =>
+    decodeSnapshot(await invoke('import_apple_reminders', { list, content, revision, choices })),
+  dismiss: async (tokens: ReminderToken[], open: boolean) => decodeSnapshot(await invoke('dismiss_reminders', { tokens, open })),
+  autostartStatus: async () => boolean(await invoke('autostart_status')),
+  setAutostart: async (enabled: boolean) => boolean(await invoke('set_autostart', { enabled })),
+  syncSettings: async () => decodeSyncSettings(await invoke('sync_settings')),
+  configureSync: (enabled: boolean, hostname: string, address: string, port: number) =>
+    invoke<void>('configure_sync', { enabled, hostname, address, port }),
+  pairSource: async (name: string) => {
+    const result = object(await invoke('pair_source', { name }), 'pairing details');
+    return { ...decodeSyncSource(result), token: text(result.token, 'pairing token') };
+  },
+  revokeSource: (id: string) => invoke<void>('revoke_source', { id }),
+  acceptSyncLinks: (id: string, deliveryId: string, revision: string) =>
+    invoke<void>('accept_sync_links', { id, deliveryId, revision }),
+  migrateV2: async () => decodeSnapshot(await invoke('migrate_v2')),
+};

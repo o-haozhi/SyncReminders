@@ -1,0 +1,1094 @@
+import './styles.css';
+import { listen } from '@tauri-apps/api/event';
+import { api, reminderChoice, type Assignment, type Draft, type TaskDetails } from './bridge';
+import { element, errorText, message, node } from './ui';
+import { setupReminderImport } from './reminders-import';
+import { setupPhoneSync } from './phone-sync';
+import { setupOrganizer } from './organizer';
+import { setupTaskEditor, visibleDetails } from './task-details';
+
+// Smart tile buttons & counts
+const tileToday = element('tile-today', HTMLButtonElement);
+const tileScheduled = element('tile-scheduled', HTMLButtonElement);
+const tileAll = element('tile-all', HTMLButtonElement);
+const tileFlagged = element('tile-flagged', HTMLButtonElement);
+const tileCompleted = element('tile-completed', HTMLButtonElement);
+const tileSubmit = element('tile-submit', HTMLButtonElement);
+
+const countToday = element('count-today', HTMLSpanElement);
+const countScheduled = element('count-scheduled', HTMLSpanElement);
+const countAll = element('count-all', HTMLSpanElement);
+const countFlagged = element('count-flagged', HTMLSpanElement);
+const countCompleted = element('count-completed', HTMLSpanElement);
+const countSubmit = element('count-submit', HTMLSpanElement);
+
+// Pinned & Lists trees in sidebar
+const pinnedSection = element('pinned-section', HTMLElement);
+const pinnedTree = element('pinned-tree', HTMLDivElement);
+const listsTree = element('lists-tree', HTMLDivElement);
+
+// Sidebar tools
+const openOrganizer = element('open-organizer', HTMLButtonElement);
+const openImport = element('open-import', HTMLButtonElement);
+const autostart = element('autostart', HTMLButtonElement);
+const startupStatus = element('startup-status', HTMLParagraphElement);
+
+// Main header elements
+const heading = element('view-heading', HTMLHeadingElement);
+const viewCount = element('view-count', HTMLSpanElement);
+const summary = element('view-summary', HTMLParagraphElement);
+const sourceBadgeWrap = element('source-badge-wrap', HTMLDivElement);
+const add = element('add', HTMLButtonElement);
+
+// Quick Add bar
+const quickAddBox = element('quick-add-box', HTMLDivElement);
+const quickAddForm = element('quick-add-form', HTMLFormElement);
+const quickAddInput = element('quick-add-input', HTMLInputElement);
+const quickAddList = element('quick-add-list', HTMLSelectElement);
+const quickAddSection = element('quick-add-section', HTMLSelectElement);
+const quickAddDate = element('quick-add-date', HTMLInputElement);
+const quickAddCourse = element('quick-add-course', HTMLInputElement);
+const quickAddBtn = element('quick-add-btn', HTMLButtonElement);
+const quickAddNotice = element('quick-add-notice', HTMLDivElement);
+
+// Filters
+const search = element('assignment-search', HTMLInputElement);
+const rank = element('assignment-priority', HTMLSelectElement);
+const tag = element('assignment-tag', HTMLSelectElement);
+const flag = element('assignment-flag', HTMLInputElement);
+
+// Task scroll container & states
+const assignmentScroll = element('assignment-scroll', HTMLDivElement);
+const taskContainer = element('task-container', HTMLDivElement);
+const empty = element('empty', HTMLElement);
+const emptyHeading = element('empty-heading', HTMLHeadingElement);
+const emptyDescription = element('empty-description', HTMLParagraphElement);
+const pageError = element('error', HTMLParagraphElement);
+
+// Dialogs: Editor
+const editor = element('editor', HTMLDialogElement);
+const editorHeading = element('editor-heading', HTMLHeadingElement);
+const editorError = element('editor-error', HTMLParagraphElement);
+const form = element('assignment-form', HTMLFormElement);
+const title = element('title', HTMLInputElement);
+const course = element('course', HTMLInputElement);
+const dueDate = element('due-date', HTMLInputElement);
+const dueTime = element('due-time', HTMLInputElement);
+const reminders = element('reminders', HTMLSelectElement);
+const reminderNote = element('reminder-note', HTMLParagraphElement);
+const appleEditNote = element('apple-edit-note', HTMLParagraphElement);
+const save = element('save', HTMLButtonElement);
+
+// Dialogs: Delete
+const deleteDialog = element('delete-dialog', HTMLDialogElement);
+const deleteDescription = element('delete-description', HTMLParagraphElement);
+const deleteError = element('delete-error', HTMLParagraphElement);
+const confirmDelete = element('confirm-delete', HTMLButtonElement);
+const cancelDelete = element('cancel-delete', HTMLButtonElement);
+
+let data: Awaited<ReturnType<typeof api.snapshot>> | null = null;
+let currentView = 'today';
+let editing: string | null = null;
+let deleting: Assignment | null = null;
+let changing = false;
+let version = 0;
+let loading = false;
+let queuedRefresh = false;
+let startsAtLogin: boolean | null = null;
+let restoreFocusTarget: { index: number; hadFocus: boolean } | null = null;
+
+const collapsedSections = new Set<string>();
+const collapsedGroups = new Set<string>();
+
+const taskEditor = setupTaskEditor();
+
+// DD-048 predicate: unsubmitted tasks with non-blank course other than "personal"
+function isSchoolwork(item: Assignment): boolean {
+  if (item.status === 'submitted') return false;
+  const c = item.details.course.trim();
+  return c !== '' && c.toLowerCase() !== 'personal';
+}
+
+function updateCounts(snapshot: NonNullable<typeof data>): void {
+  const outstanding = snapshot.assignments.filter(item => item.status !== 'submitted');
+  const completed = snapshot.assignments.filter(item => item.status === 'submitted');
+  const today = snapshot.today;
+
+  const todayItems = outstanding.filter(item => item.details.dueDate === today || (item.details.dueDate !== null && item.details.dueDate < today));
+  const scheduledItems = outstanding.filter(item => item.details.dueDate !== null);
+  const flaggedItems = outstanding.filter(item => visibleDetails(item).flagged);
+  const submitItems = outstanding.filter(isSchoolwork);
+
+  countToday.textContent = String(todayItems.length);
+  countScheduled.textContent = String(scheduledItems.length);
+  countAll.textContent = String(outstanding.length);
+  countFlagged.textContent = String(flaggedItems.length);
+  countCompleted.textContent = String(completed.length);
+  countSubmit.textContent = String(submitItems.length);
+
+  // Update badges for lists
+  for (const list of snapshot.organizer.lists) {
+    const listActive = outstanding.filter(item => item.extra.listId === list.id).length;
+    const badge = document.getElementById(`badge-list-${list.id}`);
+    if (badge) badge.textContent = String(listActive);
+    const pinnedBadge = document.getElementById(`badge-pinned-${list.id}`);
+    if (pinnedBadge) pinnedBadge.textContent = String(listActive);
+  }
+
+  // Update badges for groups
+  for (const group of snapshot.organizer.groups) {
+    const groupListIds = new Set(snapshot.organizer.lists.filter(l => l.groupId === group.id).map(l => l.id));
+    const groupActive = outstanding.filter(item => item.extra.listId && groupListIds.has(item.extra.listId)).length;
+    const badge = document.getElementById(`badge-group-${group.id}`);
+    if (badge) badge.textContent = String(groupActive);
+  }
+}
+
+function renderSidebarTrees(snapshot: NonNullable<typeof data>): void {
+  const outstanding = snapshot.assignments.filter(item => item.status !== 'submitted');
+  const pinnedLists = snapshot.organizer.lists.filter(l => l.pinned);
+  pinnedSection.hidden = pinnedLists.length === 0;
+  pinnedTree.replaceChildren();
+
+  for (const list of pinnedLists) {
+    const listActive = outstanding.filter(item => item.extra.listId === list.id).length;
+    const row = node('button', 'nav-row', '');
+    row.type = 'button';
+    row.id = `row-pinned-${list.id}`;
+    if (currentView === `list:${list.id}`) row.classList.add('active');
+    row.setAttribute('aria-label', `Pinned list: ${list.name}`);
+
+    const left = node('div', 'nav-row-left', '');
+    const icon = node('span', '', list.apple ? '📱' : '📌');
+    icon.setAttribute('aria-hidden', 'true');
+    const titleSpan = node('span', 'nav-row-title', list.name);
+    left.append(icon, titleSpan);
+
+    const badge = node('span', 'nav-row-badge', String(listActive));
+    badge.id = `badge-pinned-${list.id}`;
+    row.append(left, badge);
+
+    row.addEventListener('click', () => selectView(`list:${list.id}`));
+    pinnedTree.append(row);
+  }
+
+  listsTree.replaceChildren();
+  // Render groups
+  for (const group of snapshot.organizer.groups) {
+    const memberLists = snapshot.organizer.lists.filter(l => !l.pinned && l.groupId === group.id);
+    const groupListIds = new Set(memberLists.map(l => l.id));
+    const groupActive = outstanding.filter(item => item.extra.listId && groupListIds.has(item.extra.listId)).length;
+    const isCollapsed = collapsedGroups.has(group.id);
+
+    const header = node('button', 'group-header', '');
+    header.type = 'button';
+    header.setAttribute('aria-expanded', String(!isCollapsed));
+    header.setAttribute('aria-controls', `group-items-${group.id}`);
+
+    const headerLeft = node('div', 'group-header-left', '');
+    const chevron = node('span', 'chevron', isCollapsed ? '▶' : '▼');
+    chevron.setAttribute('aria-hidden', 'true');
+    const groupTitle = node('span', '', group.name);
+    headerLeft.append(chevron, groupTitle);
+
+    const badge = node('span', 'nav-row-badge', String(groupActive));
+    badge.id = `badge-group-${group.id}`;
+    header.append(headerLeft, badge);
+
+    const itemsBox = node('div', 'group-items', '');
+    itemsBox.id = `group-items-${group.id}`;
+    if (isCollapsed) itemsBox.style.display = 'none';
+
+    header.addEventListener('click', () => {
+      const nowCollapsed = !collapsedGroups.has(group.id);
+      if (nowCollapsed) {
+        collapsedGroups.add(group.id);
+        itemsBox.style.display = 'none';
+        chevron.textContent = '▶';
+        header.setAttribute('aria-expanded', 'false');
+      } else {
+        collapsedGroups.delete(group.id);
+        itemsBox.style.display = 'flex';
+        chevron.textContent = '▼';
+        header.setAttribute('aria-expanded', 'true');
+      }
+    });
+
+    for (const list of memberLists) {
+      const listActive = outstanding.filter(item => item.extra.listId === list.id).length;
+      const row = node('button', 'nav-row', '');
+      row.type = 'button';
+      row.style.paddingLeft = '1.3rem';
+      row.id = `row-list-${list.id}`;
+      if (currentView === `list:${list.id}`) row.classList.add('active');
+      row.setAttribute('aria-label', `List: ${list.name}`);
+
+      const left = node('div', 'nav-row-left', '');
+      const icon = node('span', '', list.apple ? '📱' : '📋');
+      icon.setAttribute('aria-hidden', 'true');
+      const titleSpan = node('span', 'nav-row-title', list.name);
+      left.append(icon, titleSpan);
+
+      const listBadge = node('span', 'nav-row-badge', String(listActive));
+      listBadge.id = `badge-list-${list.id}`;
+      row.append(left, listBadge);
+
+      row.addEventListener('click', () => selectView(`list:${list.id}`));
+      itemsBox.append(row);
+    }
+
+    listsTree.append(header, itemsBox);
+  }
+
+  // Render ungrouped unpinned lists
+  const ungrouped = snapshot.organizer.lists.filter(l => !l.pinned && l.groupId === null);
+  for (const list of ungrouped) {
+    const listActive = outstanding.filter(item => item.extra.listId === list.id).length;
+    const row = node('button', 'nav-row', '');
+    row.type = 'button';
+    row.id = `row-list-${list.id}`;
+    if (currentView === `list:${list.id}`) row.classList.add('active');
+    row.setAttribute('aria-label', `List: ${list.name}`);
+
+    const left = node('div', 'nav-row-left', '');
+    const icon = node('span', '', list.apple ? '📱' : '📝');
+    icon.setAttribute('aria-hidden', 'true');
+    const titleSpan = node('span', 'nav-row-title', list.name);
+    left.append(icon, titleSpan);
+
+    const badge = node('span', 'nav-row-badge', String(listActive));
+    badge.id = `badge-list-${list.id}`;
+    row.append(left, badge);
+
+    row.addEventListener('click', () => selectView(`list:${list.id}`));
+    listsTree.append(row);
+  }
+}
+
+function selectView(view: string): void {
+  currentView = view;
+  message(pageError, null);
+
+  // Clear active styling
+  document.querySelectorAll('.smart-tile').forEach(el => {
+    el.classList.remove('active');
+    el.setAttribute('aria-pressed', 'false');
+  });
+  document.querySelectorAll('.nav-row').forEach(el => el.classList.remove('active'));
+
+  if (view === 'today') {
+    tileToday.classList.add('active');
+    tileToday.setAttribute('aria-pressed', 'true');
+  } else if (view === 'scheduled') {
+    tileScheduled.classList.add('active');
+    tileScheduled.setAttribute('aria-pressed', 'true');
+  } else if (view === 'all') {
+    tileAll.classList.add('active');
+    tileAll.setAttribute('aria-pressed', 'true');
+  } else if (view === 'flagged') {
+    tileFlagged.classList.add('active');
+    tileFlagged.setAttribute('aria-pressed', 'true');
+  } else if (view === 'completed') {
+    tileCompleted.classList.add('active');
+    tileCompleted.setAttribute('aria-pressed', 'true');
+  } else if (view === 'submit') {
+    tileSubmit.classList.add('active');
+    tileSubmit.setAttribute('aria-pressed', 'true');
+  } else if (view.startsWith('list:')) {
+    const listId = view.slice(5);
+    const row = document.getElementById(`row-list-${listId}`);
+    if (row) row.classList.add('active');
+    const pinned = document.getElementById(`row-pinned-${listId}`);
+    if (pinned) pinned.classList.add('active');
+  }
+
+  render();
+  assignmentScroll.scrollTop = 0;
+}
+
+function updateQuickAddState(): void {
+  const isPaired = currentView.startsWith('list:') &&
+    Boolean(data?.organizer.lists.find(l => `list:${l.id}` === currentView)?.apple);
+
+  if (currentView === 'completed') {
+    quickAddBox.style.display = 'none';
+    add.style.display = 'none';
+  } else if (isPaired) {
+    quickAddBox.style.display = 'block';
+    quickAddForm.style.display = 'none';
+    quickAddNotice.style.display = 'block';
+    add.style.display = 'none';
+
+    // Find first PC list to offer as switch target
+    const firstPcList = data?.organizer.lists.find(l => !l.apple);
+    quickAddNotice.replaceChildren();
+    const noticeText = node('span', '', '📱 This list is synced from iPhone (Apple Reminders is authoritative). Add new reminders in Apple Reminders on iPhone.');
+    quickAddNotice.append(noticeText);
+    if (firstPcList) {
+      const switchBtn = node('button', 'button small', `Switch to ${firstPcList.name} (PC)`);
+      switchBtn.type = 'button';
+      switchBtn.style.marginLeft = '.5rem';
+      switchBtn.addEventListener('click', () => selectView(`list:${firstPcList.id}`));
+      quickAddNotice.append(switchBtn);
+    }
+  } else {
+    quickAddBox.style.display = 'block';
+    quickAddForm.style.display = 'flex';
+    quickAddNotice.style.display = 'none';
+    add.style.display = 'inline-flex';
+
+    if (currentView.startsWith('list:')) {
+      quickAddList.hidden = true;
+      const listId = currentView.slice(5);
+      const list = data?.organizer.lists.find(l => l.id === listId);
+      if (list && list.sections.length > 0) {
+        quickAddSection.hidden = false;
+        const curSec = quickAddSection.value;
+        quickAddSection.replaceChildren(
+          new Option('No section', ''),
+          ...list.sections.map(s => new Option(s.name, s.id)),
+        );
+        if (list.sections.some(s => s.id === curSec)) quickAddSection.value = curSec;
+      } else {
+        quickAddSection.hidden = true;
+        quickAddSection.replaceChildren();
+      }
+    } else {
+      // In Smart List: expose PC list selector
+      const pcLists = data?.organizer.lists.filter(l => !l.apple) ?? [];
+      if (pcLists.length > 0) {
+        quickAddList.hidden = false;
+        const curList = quickAddList.selectedIndex < 0 ? null : quickAddList.value;
+        quickAddList.replaceChildren(
+          ...pcLists.map(l => new Option(l.name, l.id)),
+          new Option('No list (unassigned)', ''),
+        );
+        if (curList !== null && (curList === '' || pcLists.some(l => l.id === curList))) quickAddList.value = curList;
+        else quickAddList.selectedIndex = 0;
+        updateQuickAddSections();
+      } else {
+        quickAddList.hidden = true;
+        quickAddList.replaceChildren();
+        quickAddSection.hidden = true;
+        quickAddSection.replaceChildren();
+      }
+    }
+
+    if (currentView === 'scheduled') {
+      quickAddDate.hidden = false;
+      quickAddDate.required = true;
+      quickAddCourse.hidden = true;
+      quickAddCourse.required = false;
+      quickAddInput.placeholder = 'Quick add reminder (choose due date)';
+    } else if (currentView === 'submit') {
+      quickAddDate.hidden = false;
+      quickAddDate.required = false;
+      quickAddCourse.hidden = false;
+      quickAddCourse.required = true;
+      quickAddInput.placeholder = 'Quick add assignment (enter class)';
+    } else {
+      quickAddDate.hidden = true;
+      quickAddDate.required = false;
+      quickAddCourse.hidden = true;
+      quickAddCourse.required = false;
+      const targetName = getTargetListName();
+      quickAddInput.placeholder = `Quick add reminder in "${targetName}" (press Enter)`;
+    }
+  }
+}
+
+function updateQuickAddSections(): void {
+  const sections = data?.organizer.lists.find(list => !list.apple && list.id === quickAddList.value)?.sections ?? [];
+  const selected = quickAddSection.value;
+  quickAddSection.hidden = sections.length === 0;
+  quickAddSection.replaceChildren(new Option('No section', ''), ...sections.map(section => new Option(section.name, section.id)));
+  if (sections.some(section => section.id === selected)) quickAddSection.value = selected;
+}
+
+quickAddList.addEventListener('change', updateQuickAddSections);
+
+function getTargetListName(): string {
+  if (currentView === 'today') return 'Today';
+  if (currentView === 'scheduled') return 'Scheduled';
+  if (currentView === 'all') return 'All';
+  if (currentView === 'flagged') return 'Flagged';
+  if (currentView === 'submit') return 'To submit';
+  if (currentView.startsWith('list:')) {
+    const list = data?.organizer.lists.find(l => `list:${l.id}` === currentView);
+    return list ? list.name : 'List';
+  }
+  return 'Reminders';
+}
+
+function render(): void {
+  if (!data) return;
+  const snapshot = data;
+  const today = snapshot.today;
+
+  updateCounts(snapshot);
+  renderSidebarTrees(snapshot);
+  updateOrganizer(snapshot.organizer);
+  updateQuickAddState();
+  add.disabled = false;
+  openOrganizer.disabled = false;
+  openImport.disabled = false;
+
+  // Update tag filter choices
+  const tags = [...new Set(snapshot.assignments.flatMap(item => (item.apple ?? item.extra).tags))].sort();
+  const currentTag = tag.value;
+  tag.replaceChildren(new Option('Any tag', ''), ...tags.map(v => new Option(v, v)));
+  if (tags.includes(currentTag)) tag.value = currentTag;
+
+  let filtered: Assignment[] = [];
+  let pageTitle = '';
+  let pageSummary = '';
+  let isPairedList = false;
+
+  if (currentView === 'today') {
+    pageTitle = 'Today';
+    pageSummary = 'Due today and overdue reminders';
+    filtered = snapshot.assignments.filter(item => item.status !== 'submitted' && (item.details.dueDate === today || (item.details.dueDate !== null && item.details.dueDate < today)));
+  } else if (currentView === 'scheduled') {
+    pageTitle = 'Scheduled';
+    pageSummary = 'All dated upcoming reminders';
+    filtered = snapshot.assignments.filter(item => item.status !== 'submitted' && item.details.dueDate !== null);
+  } else if (currentView === 'all') {
+    pageTitle = 'All';
+    pageSummary = 'All active reminders including undated';
+    filtered = snapshot.assignments.filter(item => item.status !== 'submitted');
+  } else if (currentView === 'flagged') {
+    pageTitle = 'Flagged';
+    pageSummary = 'Flagged reminders across all lists';
+    filtered = snapshot.assignments.filter(item => item.status !== 'submitted' && visibleDetails(item).flagged);
+  } else if (currentView === 'completed') {
+    pageTitle = 'Completed';
+    pageSummary = 'Checked off reminders';
+    filtered = snapshot.assignments.filter(item => item.status === 'submitted');
+  } else if (currentView === 'submit') {
+    pageTitle = 'To submit';
+    pageSummary = 'Schoolwork assignments requiring submission';
+    filtered = snapshot.assignments.filter(isSchoolwork);
+  } else if (currentView.startsWith('list:')) {
+    const listId = currentView.slice(5);
+    const list = snapshot.organizer.lists.find(l => l.id === listId);
+    pageTitle = list ? list.name : 'List';
+    isPairedList = Boolean(list?.apple);
+    pageSummary = isPairedList ? 'Synced from Apple Reminders' : 'Reminders in this list';
+    filtered = snapshot.assignments.filter(item => item.status !== 'submitted' && item.extra.listId === listId);
+  }
+
+  // Apply search and filter details
+  const query = search.value.trim().toLocaleLowerCase();
+  const priorityFilter = rank.value;
+  const flagFilter = flag.checked;
+  const tagFilter = tag.value;
+
+  const visibleTasks = filtered.filter(item => {
+    const details = visibleDetails(item);
+    if (priorityFilter !== 'all' && details.priority !== priorityFilter) return false;
+    if (flagFilter && !details.flagged) return false;
+    if (tagFilter && !details.tags.includes(tagFilter)) return false;
+    if (query && ![
+      item.details.title, item.details.course, details.notes, ...details.tags, ...details.links,
+      ...details.subtasks.map(t => t.title),
+    ].some(v => v.toLocaleLowerCase().includes(query))) return false;
+    return true;
+  });
+
+  heading.textContent = pageTitle;
+  viewCount.textContent = String(visibleTasks.length);
+  summary.textContent = pageSummary;
+
+  if (isPairedList) {
+    sourceBadgeWrap.replaceChildren();
+    sourceBadgeWrap.append(node('span', 'source-badge', '📱 Paired from iPhone (Apple Reminders is authoritative)'));
+  } else {
+    sourceBadgeWrap.replaceChildren();
+  }
+
+  // Empty check
+  if (visibleTasks.length === 0) {
+    taskContainer.replaceChildren();
+    restoreCompletionFocus();
+    empty.hidden = false;
+    emptyHeading.textContent = query || priorityFilter !== 'all' || flagFilter || tagFilter
+      ? 'No matching reminders'
+      : currentView === 'completed'
+      ? 'No completed reminders'
+      : currentView === 'submit'
+      ? 'No assignments to submit'
+      : 'No reminders in this view';
+    emptyDescription.textContent = query || priorityFilter !== 'all' || flagFilter || tagFilter
+      ? 'Try clearing search or filters.'
+      : 'Add a reminder to see it here.';
+    return;
+  }
+
+  empty.hidden = true;
+  renderSections(visibleTasks, snapshot);
+}
+
+function renderSections(tasks: Assignment[], snapshot: NonNullable<typeof data>): void {
+  taskContainer.replaceChildren();
+
+  interface RenderSection {
+    id: string;
+    name: string;
+    tasks: Assignment[];
+  }
+
+  const sectionsList: RenderSection[] = [];
+
+  if (currentView === 'scheduled') {
+    // Group by dueDate sorted chronologically
+    const sorted = [...tasks].sort((a, b) => (a.details.dueDate ?? '').localeCompare(b.details.dueDate ?? ''));
+    const dateMap = new Map<string, Assignment[]>();
+    for (const task of sorted) {
+      const secKey = task.details.dueDate ?? 'No date';
+      if (!dateMap.has(secKey)) dateMap.set(secKey, []);
+      dateMap.get(secKey)!.push(task);
+    }
+    for (const [dateKey, secTasks] of dateMap.entries()) {
+      sectionsList.push({ id: `date:${dateKey}`, name: dateKey, tasks: secTasks });
+    }
+  } else if (currentView === 'submit') {
+    // Strict deadline order per REQ-002: Overdue -> Today -> Tomorrow -> Upcoming -> Undated
+    const order: Record<string, number> = { overdue: 1, today: 2, tomorrow: 3, upcoming: 4, undated: 5, submitted: 6 };
+    const sorted = [...tasks].sort((a, b) => (order[a.status] || 99) - (order[b.status] || 99));
+    sectionsList.push({ id: 'submit-queue', name: 'To submit', tasks: sorted });
+  } else if (currentView.startsWith('list:')) {
+    const listId = currentView.slice(5);
+    const list = snapshot.organizer.lists.find(l => l.id === listId);
+    if (list && list.sections.length > 0) {
+      // Retain stable section IDs and distinct objects for sections with identical names
+      const secMap = new Map<string, RenderSection>();
+      for (const sec of list.sections) {
+        const item: RenderSection = { id: sec.id, name: sec.name, tasks: [] };
+        secMap.set(sec.id, item);
+        sectionsList.push(item);
+      }
+      const generalSection: RenderSection = { id: 'general', name: 'General', tasks: [] };
+      for (const task of tasks) {
+        const secId = task.extra.sectionId;
+        if (secId && secMap.has(secId)) {
+          secMap.get(secId)!.tasks.push(task);
+        } else {
+          generalSection.tasks.push(task);
+        }
+      }
+      if (generalSection.tasks.length > 0) {
+        sectionsList.push(generalSection);
+      }
+    } else {
+      sectionsList.push({ id: 'reminders', name: 'Reminders', tasks });
+    }
+  } else {
+    sectionsList.push({ id: 'reminders', name: 'Reminders', tasks });
+  }
+
+  for (const section of sectionsList) {
+    if (section.tasks.length === 0) continue;
+    const isCollapsed = collapsedSections.has(section.id);
+
+    const block = node('div', 'section-block', '');
+    const headerBtn = node('button', 'section-header-btn', '');
+    headerBtn.type = 'button';
+    headerBtn.dataset.sectionId = section.id;
+    headerBtn.setAttribute('aria-expanded', String(!isCollapsed));
+    headerBtn.setAttribute('aria-label', `Toggle ${section.name} section`);
+
+    const titleWrap = node('span', 'section-title-wrap', '');
+    const chevron = node('span', 'chevron', isCollapsed ? '▶' : '▼');
+    chevron.setAttribute('aria-hidden', 'true');
+    const titleText = node('span', '', section.name);
+    titleWrap.append(chevron, titleText);
+
+    const countText = node('span', 'section-count', String(section.tasks.length));
+    headerBtn.append(titleWrap, countText);
+
+    const tasksDiv = node('div', 'section-tasks', '');
+    if (isCollapsed) tasksDiv.style.display = 'none';
+
+    for (const item of section.tasks) {
+      tasksDiv.append(createTaskCard(item, snapshot));
+    }
+
+    block.append(headerBtn, tasksDiv);
+    taskContainer.append(block);
+  }
+
+  restoreCompletionFocus();
+}
+
+function restoreCompletionFocus(): void {
+  const previous = restoreFocusTarget;
+  restoreFocusTarget = null;
+  if (!previous?.hadFocus) return;
+  const cards = Array.from(taskContainer.querySelectorAll<HTMLElement>('.task-card'))
+    .filter(card => card.getClientRects().length > 0);
+  const adjacent = cards[Math.min(previous.index, cards.length - 1)];
+  const target = adjacent?.querySelector<HTMLButtonElement>('.task-check-btn:not(:disabled)')
+    ?? adjacent?.querySelector<HTMLButtonElement>('.button:not(:disabled)')
+    ?? assignmentScroll;
+  target.focus();
+}
+
+function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): HTMLElement {
+  const { details: { title, course, dueDate, dueTime }, apple, extra } = item;
+  const isApple = Boolean(apple);
+  const isSubmitted = item.status === 'submitted';
+
+  const card = node('div', `task-card${isSubmitted ? ' completed' : ''}`, '');
+  card.id = `task-card-${item.id}`;
+
+  // Checkbox button
+  const checkBtn = node('button', `task-check-btn${isApple ? ' readonly-check' : ''}`, isSubmitted ? '✓' : '');
+  checkBtn.type = 'button';
+  checkBtn.dataset.taskId = item.id;
+  if (isApple) {
+    checkBtn.disabled = true;
+    checkBtn.setAttribute('aria-disabled', 'true');
+    checkBtn.title = 'Synced from iPhone · Completion managed in Apple Reminders';
+    checkBtn.setAttribute('aria-label', `Synced from iPhone · Completion managed in Apple Reminders: ${title}`);
+  } else {
+    checkBtn.setAttribute('aria-label', `${isSubmitted ? 'Mark uncompleted' : 'Mark completed'}: ${title}`);
+  }
+
+  // Task body
+  const body = node('div', 'task-body', '');
+  const titleLine = node('div', 'task-title-line', '');
+
+  const details = visibleDetails(item);
+  if (details.priority === 'high') {
+    const badge = node('span', 'priority-badge', '!!!');
+    titleLine.append(badge);
+  } else if (details.priority === 'medium') {
+    const badge = node('span', 'priority-badge', '!!');
+    badge.style.color = '#f57c00';
+    titleLine.append(badge);
+  } else if (details.priority === 'low') {
+    const badge = node('span', 'priority-badge', '!');
+    badge.style.color = '#1976d2';
+    titleLine.append(badge);
+  }
+
+  const titleSpan = node('span', 'task-title', title);
+  titleLine.append(titleSpan);
+
+  if (details.flagged) {
+    const flagSpan = node('span', 'flag-icon', '🚩');
+    flagSpan.setAttribute('aria-label', 'Flagged');
+    titleLine.append(flagSpan);
+  }
+  body.append(titleLine);
+
+  if (details.notes) {
+    const notesDiv = node('div', 'task-notes', details.notes);
+    body.append(notesDiv);
+  }
+
+  // Meta line
+  const metaLine = node('div', 'task-meta-line', '');
+  if (course.trim()) {
+    metaLine.append(node('span', 'meta-pill', course));
+  }
+
+  if (dueDate) {
+    let dueClass = '';
+    if (dueDate < snapshot.today) dueClass = ' overdue';
+    else if (dueDate === snapshot.today) dueClass = ' today';
+    const dueLabel = dueTime ? `${dueDate} at ${dueTime.slice(0, 5)}` : dueDate;
+    metaLine.append(node('span', `meta-pill due${dueClass}`, `⏰ ${dueLabel}`));
+  } else {
+    metaLine.append(node('span', 'meta-pill', 'No date'));
+  }
+
+  if (isApple) {
+    metaLine.append(node('span', 'meta-pill apple-readonly', `📱 ${apple!.listName}`));
+  } else {
+    const placement = snapshot.organizer.lists.find(l => l.id === extra.listId);
+    if (placement) {
+      const secName = placement.sections.find(s => s.id === extra.sectionId)?.name;
+      metaLine.append(node('span', 'meta-pill', secName ? `${placement.name} · ${secName}` : placement.name));
+    }
+  }
+
+  for (const t of details.tags) {
+    metaLine.append(node('span', 'meta-pill tag', `#${t}`));
+  }
+
+  for (const link of details.links) {
+    const linkEl = node('a', 'link-pill', `🔗 ${link}`);
+    linkEl.href = link;
+    linkEl.target = '_blank';
+    linkEl.rel = 'noreferrer';
+    metaLine.append(linkEl);
+  }
+  body.append(metaLine);
+
+  // Subtasks
+  if (details.subtasks.length > 0) {
+    const subtaskBox = node('div', 'subtask-box', '');
+    for (const st of details.subtasks) {
+      const stRow = node('div', `subtask-row${st.completed ? ' done' : ''}`, '');
+      stRow.append(node('span', '', st.completed ? '☑' : '☐'), node('span', '', st.title));
+      subtaskBox.append(stRow);
+    }
+    body.append(subtaskBox);
+  }
+
+  // Row action buttons
+  const actions = node('div', 'card-actions', '');
+  const editBtn = node('button', 'button small', isApple ? 'PC settings' : 'Edit');
+  editBtn.type = 'button';
+  editBtn.setAttribute('aria-label', isApple ? `Edit PC settings for ${title}` : `Edit ${title}`);
+  editBtn.addEventListener('click', () => openEditor(item));
+  actions.append(editBtn);
+
+  const deleteBtn = node('button', 'button small', 'Delete');
+  deleteBtn.type = 'button';
+  deleteBtn.setAttribute('aria-label', `Delete ${title}`);
+  deleteBtn.addEventListener('click', () => {
+    if (changing) return;
+    deleting = item;
+    deleteDescription.textContent = isApple
+      ? `Delete “${title}” from this PC? If it’s still on your iPhone, the next sync will add it back.`
+      : `“${title}” and its reminders will be permanently removed from Schoolwork.`;
+    message(deleteError, null);
+    deleteDialog.showModal();
+  });
+  actions.append(deleteBtn);
+
+  card.append(checkBtn, body, actions);
+  return card;
+}
+
+// Container event delegation for in-place section collapsing and completion toggling
+taskContainer.addEventListener('click', event => {
+  const target = event.target as Element | null;
+  if (!target) return;
+
+  const checkBtn = target.closest<HTMLButtonElement>('.task-check-btn');
+  if (checkBtn && !checkBtn.disabled) {
+    const taskId = checkBtn.dataset.taskId;
+    if (taskId && data) {
+      const task = data.assignments.find(a => a.id === taskId);
+      if (task && !task.apple) {
+        const card = checkBtn.closest<HTMLElement>('.task-card');
+        const cards = Array.from(taskContainer.querySelectorAll('.task-card'));
+        const index = card ? cards.indexOf(card) : -1;
+        const hadFocus = document.activeElement === checkBtn || (card ? card.contains(document.activeElement) : false);
+        if (hadFocus && index >= 0) {
+          restoreFocusTarget = { index, hadFocus: true };
+        }
+        void mutate(pageError, () => api.setSubmitted(task.id, task.status !== 'submitted'));
+      }
+    }
+    return;
+  }
+
+  const secBtn = target.closest<HTMLButtonElement>('.section-header-btn');
+  if (secBtn) {
+    const secId = secBtn.dataset.sectionId;
+    if (secId) {
+      const nowCollapsed = !collapsedSections.has(secId);
+      if (nowCollapsed) collapsedSections.add(secId);
+      else collapsedSections.delete(secId);
+
+      const parentBlock = secBtn.closest('.section-block');
+      const tasksEl = parentBlock ? parentBlock.querySelector<HTMLElement>('.section-tasks') : null;
+      const chevronEl = secBtn.querySelector<HTMLElement>('.chevron');
+      if (tasksEl) tasksEl.style.display = nowCollapsed ? 'none' : 'flex';
+      if (chevronEl) chevronEl.textContent = nowCollapsed ? '▶' : '▼';
+      secBtn.setAttribute('aria-expanded', String(!nowCollapsed));
+    }
+  }
+});
+
+function update(snapshot: NonNullable<typeof data>): void {
+  const changed = !data || snapshot.today !== data.today ||
+    JSON.stringify(snapshot.assignments) !== JSON.stringify(data.assignments) ||
+    JSON.stringify(snapshot.organizer) !== JSON.stringify(data.organizer);
+  data = snapshot;
+  if (changed) render();
+}
+
+async function refresh(): Promise<void> {
+  if (changing || loading || document.hidden) {
+    queuedRefresh = true;
+    return;
+  }
+  queuedRefresh = false;
+  loading = true;
+  const current = version;
+  try {
+    const snapshot = await api.snapshot();
+    if (current === version) update(snapshot);
+  } catch (error) {
+    if (current === version) {
+      if (!data) summary.textContent = 'Assignments unavailable';
+      message(pageError, errorText(error));
+    }
+  } finally {
+    loading = false;
+    if (queuedRefresh && !document.hidden && !changing) {
+      void refresh();
+    }
+  }
+}
+
+async function mutate(
+  output: HTMLElement,
+  apply: () => ReturnType<typeof api.snapshot>,
+): Promise<boolean> {
+  if (changing) return false;
+  changing = true;
+  version++;
+  message(output, null);
+  try {
+    update(await apply());
+    return true;
+  } catch (error) {
+    message(output, errorText(error));
+    return false;
+  } finally {
+    changing = false;
+    if (queuedRefresh && !document.hidden && !loading) {
+      void refresh();
+    }
+  }
+}
+
+// In-place Quick Add submit handler adhering to DD-047
+quickAddForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!data || changing) return;
+  const val = quickAddInput.value.trim();
+  if (!val) return;
+
+  let targetListId: string | null = null;
+  let targetSectionId: string | null = null;
+  let targetCourse = '';
+  let targetDueDate: string | null = null;
+  let isFlagged = false;
+
+  if (currentView === 'today') {
+    targetDueDate = data.today;
+  } else if (currentView === 'scheduled') {
+    if (!quickAddDate.value) {
+      message(pageError, 'Choose a due date for Scheduled.');
+      quickAddDate.focus();
+      return;
+    }
+    targetDueDate = quickAddDate.value;
+  } else if (currentView === 'flagged') {
+    isFlagged = true;
+  } else if (currentView === 'submit') {
+    const c = quickAddCourse.value.trim();
+    if (!c || c.toLowerCase() === 'personal') {
+      message(pageError, 'Enter a class name (other than Personal) for schoolwork.');
+      quickAddCourse.focus();
+      return;
+    }
+    targetCourse = c;
+    targetDueDate = quickAddDate.value || null;
+  } else if (currentView.startsWith('list:')) {
+    targetListId = currentView.slice(5);
+    targetSectionId = quickAddSection.value || null;
+  }
+
+  // If in Smart List, resolve destination PC list
+  if (!currentView.startsWith('list:')) {
+    targetListId = quickAddList.value || null;
+    targetSectionId = quickAddSection.value || null;
+  }
+
+  const draft: Draft = {
+    title: val,
+    course: targetCourse,
+    dueDate: targetDueDate,
+    dueTime: null,
+    reminders: 'both',
+  };
+
+  const extra: TaskDetails = {
+    listId: targetListId,
+    sectionId: targetSectionId,
+    notes: '',
+    tags: [],
+    flagged: isFlagged,
+    priority: 'none',
+    links: [],
+    subtasks: [],
+  };
+
+  quickAddBtn.disabled = true;
+  const saved = await mutate(pageError, () => api.save(null, draft, extra));
+  quickAddBtn.disabled = false;
+  if (saved) {
+    quickAddInput.value = '';
+    if (quickAddDate) quickAddDate.value = '';
+    if (quickAddCourse) quickAddCourse.value = '';
+  }
+});
+
+function openEditor(item?: Assignment): void {
+  if (!data || changing) return;
+  editing = item?.id ?? null;
+  const linked = Boolean(item?.apple);
+  editorHeading.textContent = linked ? 'Edit PC settings' : item ? 'Edit assignment' : 'Add reminder';
+  title.value = item?.details.title ?? '';
+  course.value = item?.details.course ?? '';
+  dueDate.value = item ? item.details.dueDate ?? '' : (currentView === 'today' ? data.today : '');
+  dueTime.value = item?.details.dueTime?.slice(0, 5) ?? '';
+  reminders.value = item?.details.reminders ?? 'both';
+
+  const defaultList = currentView.startsWith('list:') ? currentView.slice(5) : '';
+  taskEditor.open(data.organizer, item, defaultList);
+
+  title.readOnly = linked;
+  dueDate.readOnly = linked;
+  dueTime.readOnly = linked;
+  message(appleEditNote, linked ? 'Update the title, deadline, and completion on your iPhone.' : null);
+  updateDeadlineControls();
+  message(editorError, null);
+  editor.showModal();
+}
+
+function updateDeadlineControls(): void {
+  dueTime.disabled = !dueDate.value;
+  reminders.disabled = !dueDate.value;
+  reminderNote.textContent = dueDate.value
+    ? '7 p.m. the day before and 8 a.m. on the due day, or at the deadline if it’s earlier.'
+    : 'Reminders begin once you set a due date.';
+}
+
+function closeEditor(): void {
+  if (!changing) editor.close();
+}
+
+function showAutostart(enabled: boolean): void {
+  startsAtLogin = enabled;
+  autostart.disabled = false;
+  autostart.textContent = enabled ? 'Disable reminders at sign-in' : 'Enable reminders at sign-in';
+  startupStatus.textContent = enabled ? 'On at sign-in' : 'Off at sign-in';
+}
+
+// Smart tiles click handlers
+tileToday.addEventListener('click', () => selectView('today'));
+tileScheduled.addEventListener('click', () => selectView('scheduled'));
+tileAll.addEventListener('click', () => selectView('all'));
+tileFlagged.addEventListener('click', () => selectView('flagged'));
+tileCompleted.addEventListener('click', () => selectView('completed'));
+tileSubmit.addEventListener('click', () => selectView('submit'));
+
+// Filters input handlers
+for (const filter of [search, rank, tag, flag]) {
+  filter.addEventListener('input', () => {
+    assignmentScroll.scrollTop = 0;
+    render();
+  });
+}
+
+dueDate.addEventListener('input', updateDeadlineControls);
+add.addEventListener('click', () => openEditor());
+
+cancelDelete.addEventListener('click', () => deleteDialog.close());
+deleteDialog.addEventListener('cancel', event => { if (changing) event.preventDefault(); });
+deleteDialog.addEventListener('close', () => { deleting = null; });
+
+element('delete-form', HTMLFormElement).addEventListener('submit', async event => {
+  event.preventDefault();
+  const item = deleting;
+  if (!item || changing) return;
+  confirmDelete.disabled = true;
+  cancelDelete.disabled = true;
+  try {
+    if (await mutate(deleteError, () => api.deleteAssignment(item.id))) {
+      deleteDialog.close();
+    }
+  } finally {
+    confirmDelete.disabled = false;
+    cancelDelete.disabled = false;
+  }
+});
+
+element('cancel', HTMLButtonElement).addEventListener('click', closeEditor);
+element('close-editor', HTMLButtonElement).addEventListener('click', closeEditor);
+editor.addEventListener('cancel', event => {
+  if (changing) event.preventDefault();
+});
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  let extra: ReturnType<typeof taskEditor.read>;
+  try {
+    extra = taskEditor.read();
+  } catch (error) {
+    message(editorError, errorText(error));
+    return;
+  }
+  const draft: Draft = {
+    title: title.value,
+    course: course.value,
+    dueDate: dueDate.value || null,
+    dueTime: dueDate.value && dueTime.value ? `${dueTime.value}:00` : null,
+    reminders: reminderChoice(reminders.value),
+  };
+  save.disabled = true;
+  const saved = await mutate(editorError, () => api.save(editing, draft, extra));
+  save.disabled = false;
+  if (saved) {
+    editor.close();
+  }
+});
+
+autostart.addEventListener('click', async () => {
+  if (startsAtLogin === null) return;
+  autostart.disabled = true;
+  try {
+    showAutostart(await api.setAutostart(!startsAtLogin));
+  } catch (error) {
+    startupStatus.textContent = errorText(error);
+    autostart.disabled = false;
+  }
+});
+
+void api.autostartStatus().then(showAutostart).catch((error: unknown) => {
+  autostart.textContent = 'Sign-in setting unavailable';
+  startupStatus.textContent = errorText(error);
+});
+
+setupReminderImport(mutate);
+const updateOrganizer = setupOrganizer(mutate);
+const refreshSync = setupPhoneSync(mutate, () => void refresh());
+
+// Sync committed listener with queuing and surfaced error reporting
+void listen('schoolwork-sync-committed', () => {
+  if (changing || loading || document.hidden) {
+    queuedRefresh = true;
+  } else {
+    void refresh();
+  }
+  refreshSync();
+}).catch((error: unknown) => {
+  console.error('Failed to register sync event listener:', error);
+  message(pageError, errorText(error));
+});
+
+// Mouse wheel handler allowing .sidebar-scroll
+window.addEventListener('wheel', event => {
+  if (event.ctrlKey) return;
+  if (!(event.target instanceof Element) || !event.target.closest('#assignment-scroll, .sidebar-scroll, dialog[open]')) {
+    event.preventDefault();
+  }
+}, { passive: false });
+
+void refresh();
+window.addEventListener('focus', () => {
+  if (queuedRefresh || !data) void refresh();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && (queuedRefresh || !data)) void refresh();
+});
+window.setInterval(() => void refresh(), 5000);

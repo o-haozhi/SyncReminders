@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en" class="workspace-app">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Schoolwork</title>
+  </head>
+  <body>
+    <div class="app">
+      <!-- SIDEBAR -->
+      <aside class="sidebar" aria-label="Reminders navigation">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">✓</span>
+          <span class="brand-name">Schoolwork</span>
+        </div>
+        <div class="sidebar-scroll" id="sidebar-scroll">
+          <!-- SMART TILES GRID -->
+          <div class="smart-grid" role="region" aria-label="Smart Lists">
+            <button type="button" class="smart-tile active" id="tile-today" aria-pressed="true" aria-label="Today reminders">
+              <div class="tile-top">
+                <span class="tile-icon" style="background:var(--accent-today)" aria-hidden="true">📅</span>
+                <span class="tile-count" id="count-today">0</span>
+              </div>
+              <div class="tile-label">Today</div>
+            </button>
+            <button type="button" class="smart-tile" id="tile-scheduled" aria-pressed="false" aria-label="Scheduled reminders">
+              <div class="tile-top">
+                <span class="tile-icon" style="background:var(--accent-scheduled)" aria-hidden="true">🗓️</span>
+                <span class="tile-count" id="count-scheduled">0</span>
+              </div>
+              <div class="tile-label">Scheduled</div>
+            </button>
+            <button type="button" class="smart-tile" id="tile-all" aria-pressed="false" aria-label="All reminders">
+              <div class="tile-top">
+                <span class="tile-icon" style="background:var(--accent-all)" aria-hidden="true">🗂️</span>
+                <span class="tile-count" id="count-all">0</span>
+              </div>
+              <div class="tile-label">All</div>
+            </button>
+            <button type="button" class="smart-tile" id="tile-flagged" aria-pressed="false" aria-label="Flagged reminders">
+              <div class="tile-top">
+                <span class="tile-icon" style="background:var(--accent-flagged)" aria-hidden="true">🚩</span>
+                <span class="tile-count" id="count-flagged">0</span>
+              </div>
+              <div class="tile-label">Flagged</div>
+            </button>
+            <button type="button" class="smart-tile" id="tile-completed" aria-pressed="false" aria-label="Completed reminders">
+              <div class="tile-top">
+                <span class="tile-icon" style="background:var(--accent-completed)" aria-hidden="true">✓</span>
+                <span class="tile-count" id="count-completed">0</span>
+              </div>
+              <div class="tile-label">Completed</div>
+            </button>
+            <button type="button" class="smart-tile submit-bar" id="tile-submit" aria-pressed="false" aria-label="To submit schoolwork">
+              <div class="tile-top">
+                <div class="submit-bar-left">
+                  <span class="tile-icon" style="background:var(--accent-submit)" aria-hidden="true">🎓</span>
+                  <span style="font-weight:700">To submit</span>
+                </div>
+                <span class="tile-count" id="count-submit">0</span>
+              </div>
+            </button>
+          </div>
+
+          <!-- PINNED LISTS -->
+          <section id="pinned-section" aria-label="Pinned lists" hidden>
+            <div class="nav-section-title">Pinned</div>
+            <div class="list-tree" id="pinned-tree"></div>
+          </section>
+
+          <!-- MY LISTS / GROUPS -->
+          <section id="lists-section" aria-label="My lists and groups">
+            <div class="nav-section-title">My Lists</div>
+            <div class="list-tree" id="lists-tree"></div>
+          </section>
+
+          <!-- SIDEBAR ACTIONS / SETTINGS -->
+          <section class="sidebar-tools" aria-label="List and sync tools">
+            <button type="button" class="sidebar-action-btn" id="open-organizer" disabled>Organize lists</button>
+            <button type="button" class="sidebar-action-btn" id="open-import" disabled>Import from Apple Reminders</button>
+            <button type="button" class="sidebar-action-btn" id="open-sync">iPhone Sync</button>
+          </section>
+
+          <section class="settings" aria-labelledby="reminder-setting">
+            <h2 id="reminder-setting">Desktop reminders</h2>
+            <p>Schoolwork keeps running in the tray when you close this window.</p>
+            <button type="button" class="startup" id="autostart" disabled>Checking sign-in settings…</button>
+            <p role="status" id="startup-status"></p>
+          </section>
+        </div>
+      </aside>
+
+      <!-- MAIN WORKSPACE -->
+      <main class="workspace main-pane">
+        <header class="main-header page-header">
+          <div class="header-info">
+            <div class="header-title-row">
+              <h1 class="main-title" id="view-heading">Today</h1>
+              <span class="main-count" id="view-count">0</span>
+            </div>
+            <p class="main-subtitle summary" id="view-summary">Due today and overdue reminders</p>
+            <div id="source-badge-wrap"></div>
+          </div>
+          <div class="header-actions page-actions">
+            <button type="button" class="button primary" id="add" disabled><span aria-hidden="true">+</span> Add reminder</button>
+          </div>
+        </header>
+
+        <!-- QUICK ADD INLINE BAR -->
+        <div class="quick-add-box" id="quick-add-box">
+          <form class="quick-add-form" id="quick-add-form">
+            <input type="text" id="quick-add-input" class="quick-add-input" placeholder="Quick add reminder (press Enter)" aria-label="Quick add reminder in current view" maxlength="160">
+            <select id="quick-add-list" class="quick-add-subinput" title="Destination list" hidden></select>
+            <select id="quick-add-section" class="quick-add-subinput" title="Destination section" hidden></select>
+            <input type="date" id="quick-add-date" class="quick-add-subinput" title="Due date" hidden min="1900-01-01" max="9999-12-31">
+            <input type="text" id="quick-add-course" class="quick-add-subinput" placeholder="Class (required)" title="Schoolwork class" maxlength="100" hidden>
+            <button type="submit" class="button primary" id="quick-add-btn">Add</button>
+          </form>
+          <div id="quick-add-notice" class="quick-add-notice" style="display:none"></div>
+        </div>
+
+        <!-- SEARCH / FILTER ACCORDION -->
+        <details class="task-filters-details" id="filter-details">
+          <summary>Search and filters</summary>
+          <div class="task-filters" role="search" aria-label="Filter assignments">
+            <input id="assignment-search" type="search" aria-label="Search reminders" placeholder="Search reminders">
+            <select id="assignment-priority" aria-label="Priority filter">
+              <option value="all">Any priority</option>
+              <option value="none">No priority</option>
+              <option value="low">Low priority</option>
+              <option value="medium">Medium priority</option>
+              <option value="high">High priority</option>
+            </select>
+            <select id="assignment-tag" aria-label="Tag filter"><option value="">Any tag</option></select>
+            <label class="check-field"><input id="assignment-flag" type="checkbox"> Flagged</label>
+          </div>
+        </details>
+
+        <p role="alert" class="error" id="error" hidden></p>
+        <p role="status" class="import-success" id="import-success" hidden></p>
+
+        <!-- SCROLLABLE TASKS PANE -->
+        <div id="assignment-scroll" class="task-scroll assignment-scroll" role="region" aria-label="Assignment list" tabindex="0">
+          <div id="task-container" class="task-container"></div>
+          <section class="empty" id="empty" hidden>
+            <span class="empty-mark" aria-hidden="true">✓</span>
+            <h2 id="empty-heading"></h2>
+            <p id="empty-description"></p>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <!-- DIALOGS -->
+    <dialog aria-labelledby="editor-heading" id="editor">
+      <form id="assignment-form">
+        <div class="dialog-heading">
+          <h2 id="editor-heading">Add assignment</h2>
+          <button type="button" class="icon-button" id="close-editor" aria-label="Close assignment editor">×</button>
+        </div>
+        <label for="title">Reminder / Assignment</label>
+        <input id="title" required maxlength="160" autofocus>
+        <label for="course">Class <span>optional</span></label>
+        <input id="course" maxlength="100">
+        <div class="deadline-fields">
+          <div><label for="due-date">Due date <span>optional</span></label><input type="date" id="due-date" min="1900-01-01" max="9999-12-31"></div>
+          <div><label for="due-time">Due time <span>optional</span></label><input type="time" id="due-time" step="60"></div>
+        </div>
+        <label for="reminders">Reminders</label>
+        <select id="reminders">
+          <option value="both">Day before and due day</option>
+          <option value="dayBefore">Day before</option>
+          <option value="dueDay">Due day</option>
+          <option value="none">None</option>
+        </select>
+        <p id="reminder-note" class="field-note">7 p.m. the day before and 8 a.m. on the due day, or at the deadline if it’s earlier.</p>
+        <p id="apple-edit-note" class="field-note" hidden></p>
+        <div id="task-placement" class="deadline-fields">
+          <div><label for="task-list">List</label><select id="task-list"></select></div>
+          <div id="task-section-field" hidden><label for="task-section">Section</label><select id="task-section"></select></div>
+        </div>
+        <details id="task-metadata" class="task-editor-details">
+          <summary>Task details</summary>
+          <label for="task-notes">Notes</label>
+          <textarea id="task-notes" rows="3" maxlength="32768"></textarea>
+          <label for="task-tags">Tags <span>one per line</span></label>
+          <textarea id="task-tags" rows="2"></textarea>
+          <div class="deadline-fields">
+            <div>
+              <label for="task-priority">Priority</label>
+              <select id="task-priority">
+                <option value="none">None</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+            <label class="check-field"><input id="task-flag" type="checkbox"> Flagged</label>
+          </div>
+          <label for="task-links">Links <span>one HTTP or HTTPS URL per line</span></label>
+          <textarea id="task-links" rows="2" spellcheck="false"></textarea>
+          <div class="subtask-editor">
+            <h3>Subtasks</h3>
+            <ul id="task-subtasks"></ul>
+            <button id="add-subtask" class="button" type="button">Add subtask</button>
+          </div>
+        </details>
+        <p role="alert" class="error" id="editor-error" hidden></p>
+        <footer class="dialog-actions">
+          <button type="button" class="button" id="cancel">Cancel</button>
+          <button type="submit" class="button primary" id="save">Save assignment</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog aria-labelledby="organizer-heading" id="organizer">
+      <div class="dialog-heading">
+        <h2 id="organizer-heading">Organize lists</h2>
+        <button type="button" class="icon-button" id="close-organizer" aria-label="Close list organizer">×</button>
+      </div>
+      <p id="organizer-error" role="alert" class="error" hidden></p>
+      <div class="organizer-create">
+        <form id="create-list">
+          <label for="new-list-name">New list</label>
+          <input id="new-list-name" required maxlength="100">
+          <label for="new-list-group">Group</label>
+          <select id="new-list-group"></select>
+          <button class="button primary" type="submit">Add list</button>
+        </form>
+        <form id="create-group">
+          <label for="new-group-name">New group</label>
+          <input id="new-group-name" required maxlength="100">
+          <button class="button" type="submit">Add group</button>
+        </form>
+      </div>
+      <div id="organizer-lists"></div>
+    </dialog>
+
+    <dialog aria-labelledby="delete-heading" aria-describedby="delete-description" id="delete-dialog">
+      <form id="delete-form">
+        <div class="dialog-heading"><h2 id="delete-heading">Delete assignment?</h2></div>
+        <p id="delete-description"></p>
+        <p role="alert" class="error" id="delete-error" hidden></p>
+        <footer class="dialog-actions">
+          <button type="button" class="button" id="cancel-delete" autofocus>Cancel</button>
+          <button type="submit" class="button danger" id="confirm-delete">Delete assignment</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog aria-labelledby="import-heading" id="reminders-import">
+      <form id="reminders-import-form">
+        <div class="dialog-heading">
+          <h2 id="import-heading">Import from Apple Reminders</h2>
+          <button type="button" class="icon-button" id="close-import" aria-label="Close Reminders import">×</button>
+        </div>
+        <div id="import-source">
+          <label for="import-list">Reminders list name</label>
+          <input id="import-list" required maxlength="100" placeholder="Schoolwork Test" aria-describedby="import-list-help">
+          <p class="field-note" id="import-list-help">Use the same list name on each import to match existing assignments.</p>
+          <label for="import-file">Shortcut export file</label>
+          <input id="import-file" type="file" accept=".txt,text/plain">
+          <label for="import-content">Export text</label>
+          <textarea id="import-content" rows="5" required placeholder="Paste the Shortcut output here or choose a file above."></textarea>
+        </div>
+        <section id="import-result" aria-label="Reminders import preview" hidden>
+          <p class="import-summary" id="import-summary" role="status"></p>
+          <ol class="import-rows" id="import-rows" aria-label="Reminders in the export"></ol>
+        </section>
+        <p role="alert" class="error" id="import-error" hidden></p>
+        <footer class="dialog-actions">
+          <button type="button" class="button" id="cancel-import">Cancel</button>
+          <button type="button" class="button" id="edit-import" hidden>Edit export</button>
+          <button type="submit" class="button" id="preview-import">Preview import</button>
+          <button type="button" class="button primary" id="apply-import" hidden disabled>Import assignments</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog aria-labelledby="sync-heading" id="sync-dialog">
+      <div class="dialog-heading">
+        <h2 id="sync-heading">iPhone Sync</h2>
+        <button type="button" class="icon-button" id="close-sync" aria-label="Close iPhone Sync">×</button>
+      </div>
+      <p class="sync-receiver-status" id="sync-receiver-status" role="status">Checking sync settings…</p>
+      <p id="sync-error" class="error" role="alert" hidden></p>
+      <form id="sync-config" class="sync-section">
+        <h3>Local receiver</h3>
+        <div class="deadline-fields">
+          <div><label for="sync-hostname">Hostname</label><input id="sync-hostname" autocapitalize="off" spellcheck="false" required placeholder="schoolwork-pc.local"></div>
+          <div><label for="sync-address">Wi‑Fi IPv4 address</label><input id="sync-address" spellcheck="false" required placeholder="192.168.1.20"></div>
+        </div>
+        <label for="sync-port">Port</label>
+        <input type="number" id="sync-port" min="1" max="65535" required value="8443">
+        <div class="dialog-actions">
+          <button type="button" class="button" id="pause-sync" hidden>Pause sync</button>
+          <button type="submit" class="button primary" id="enable-sync" disabled>Enable sync</button>
+        </div>
+        <div id="sync-certificate" hidden>
+          <label for="sync-certificate-path">Public certificate file</label>
+          <input id="sync-certificate-path" readonly>
+          <p class="field-note">Open this certificate on your iPhone. Install it, then enable full trust in Settings → General → About → Certificate Trust Settings.</p>
+        </div>
+      </form>
+      <section class="sync-section" aria-labelledby="pair-heading">
+        <h3 id="pair-heading">Paired Reminders lists</h3>
+        <form id="pair-form">
+          <label for="pair-list">Apple Reminders list name</label>
+          <input id="pair-list" maxlength="100" required placeholder="Schoolwork Sync Test">
+          <button type="submit" class="button" id="pair-source" disabled>Pair list</button>
+        </form>
+        <div id="pair-credentials" hidden>
+          <h4 id="pair-credentials-name"></h4>
+          <label for="pair-token">Pairing token</label><input id="pair-token" readonly spellcheck="false">
+          <label for="pair-ticket-url">Sync ticket URL</label><input id="pair-ticket-url" readonly spellcheck="false">
+          <label for="pair-sync-url">Sync export URL</label><input id="pair-sync-url" readonly spellcheck="false">
+          <p class="field-note">Copy these values before closing. Keep the token private and put it in the JSON body of both Shortcut requests.</p>
+        </div>
+        <ul id="sync-sources" class="sync-list"></ul>
+      </section>
+      <section class="sync-section" id="review-sync-section" aria-labelledby="review-sync-heading" hidden>
+        <h3 id="review-sync-heading">Review legacy matches</h3>
+        <ul id="sync-pending" class="sync-list"></ul>
+      </section>
+      <section class="sync-section" aria-labelledby="migrate-heading">
+        <h3 id="migrate-heading">Bring over Schoolwork 2.4.2 data</h3>
+        <details>
+          <summary>Review the upgrade</summary>
+          <p class="field-note">Copy your previous assignments into Schoolwork 3. The 2.4.2 store stays available for rollback.</p>
+          <button type="button" class="button" id="migrate-v2">Copy 2.4.2 data</button>
+        </details>
+      </section>
+    </dialog>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

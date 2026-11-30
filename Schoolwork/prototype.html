@@ -1,0 +1,1157 @@
+<!doctype html>
+<html lang="en" class="workspace-app">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Schoolwork 3.2 · List-First Workspace Prototype (Phase 4B.1 Refined)</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color: #19213a;
+      background: #f6f7fb;
+      --ink: #19213a;
+      --quiet: #5f6880;
+      --brand: #4737b9;
+      --brand-light: #eeebfc;
+      --line: #dde1ed;
+      --paper: #ffffff;
+      --sidebar-bg: #f0f2f8;
+      --hover-bg: #e4e7f2;
+      --selected-bg: #dfe3f5;
+      --accent-today: #007aff;
+      --accent-scheduled: #ff3b30;
+      --accent-all: #5856d6;
+      --accent-flagged: #ff9500;
+      --accent-completed: #8e8e93;
+      --accent-submit: #34c759;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; height: 100vh; overflow: hidden; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; background: none; border: none; text-align: left; padding: 0; }
+    button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 3px solid #7265d7 !important;
+      outline-offset: 2px !important;
+    }
+
+    .app {
+      display: grid;
+      height: 100vh;
+      grid-template-columns: clamp(14rem, 26vw, 19rem) minmax(0, 1fr);
+      overflow: hidden;
+    }
+
+    /* SIDEBAR */
+    .sidebar {
+      background: var(--sidebar-bg);
+      border-right: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: .65rem;
+      padding: 1rem 1rem .6rem;
+      font-weight: 700;
+      font-size: 1.05rem;
+      flex-shrink: 0;
+    }
+    .brand-mark {
+      width: 1.8rem;
+      height: 1.8rem;
+      background: var(--brand);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      border-radius: .45rem;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+    .sidebar-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: .5rem .75rem 1.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+      min-width: 0;
+    }
+
+    /* SMART TILES GRID */
+    .smart-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: .5rem;
+    }
+    .smart-tile {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: .65rem;
+      padding: .55rem .7rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 4rem;
+      transition: all .15s ease;
+      user-select: none;
+      width: 100%;
+    }
+    .smart-tile:hover { background: #fbfbfe; border-color: #cbd2e8; }
+    .smart-tile.active {
+      background: var(--brand-light);
+      border-color: var(--brand);
+      box-shadow: inset 0 0 0 1px var(--brand);
+    }
+    .tile-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      width: 100%;
+    }
+    .tile-icon {
+      width: 1.6rem;
+      height: 1.6rem;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-size: .85rem;
+      font-weight: bold;
+    }
+    .tile-count {
+      font-size: 1.35rem;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .tile-label {
+      font-size: .8rem;
+      font-weight: 600;
+      color: var(--quiet);
+      margin-top: .2rem;
+    }
+    .smart-tile.active .tile-label { color: var(--brand); font-weight: 700; }
+
+    /* TO SUBMIT SPECIAL TILE */
+    .submit-bar {
+      grid-column: span 2;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      padding: .6rem .75rem;
+      min-height: auto;
+    }
+    .submit-bar-left { display: flex; align-items: center; gap: .55rem; font-weight: 600; font-size: .88rem; }
+
+    /* LIST SECTIONS IN SIDEBAR */
+    .nav-section-title {
+      font-size: .75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: .04em;
+      color: var(--quiet);
+      padding: 0 .4rem .35rem;
+    }
+    .list-tree {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .nav-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: .45rem .6rem;
+      border-radius: .45rem;
+      font-size: .88rem;
+      color: var(--ink);
+      user-select: none;
+      width: 100%;
+      min-width: 0;
+    }
+    .nav-row:hover { background: var(--hover-bg); }
+    .nav-row.active {
+      background: var(--selected-bg);
+      color: var(--brand);
+      font-weight: 600;
+    }
+    .nav-row-left {
+      display: flex;
+      align-items: center;
+      gap: .55rem;
+      min-width: 0;
+      flex: 1;
+      overflow: hidden;
+    }
+    .nav-row-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .nav-row-badge {
+      font-size: .78rem;
+      color: var(--quiet);
+      padding: 0 .35rem;
+      flex-shrink: 0;
+    }
+    .group-header {
+      font-weight: 600;
+      color: var(--quiet);
+      padding: .4rem .4rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: .82rem;
+      width: 100%;
+      border-radius: .35rem;
+    }
+    .group-header:hover { color: var(--ink); background: var(--hover-bg); }
+    .group-header-left { display: flex; align-items: center; gap: .4rem; }
+    .chevron { font-size: .7rem; display: inline-block; transition: transform .15s ease; }
+    .group-items { display: flex; flex-direction: column; gap: 2px; }
+
+    /* MAIN PANE */
+    .main-pane {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      background: var(--paper);
+      overflow: hidden;
+      min-width: 0;
+    }
+    .main-header {
+      padding: 1rem 1.5rem .75rem;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+      background: #fafbfe;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+      min-width: 0;
+    }
+    .header-info { min-width: 0; flex: 1 1 14rem; }
+    .header-title-row {
+      display: flex;
+      align-items: baseline;
+      gap: .75rem;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+    .main-title {
+      font-size: 1.6rem;
+      font-weight: 800;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      min-width: 0;
+    }
+    .main-count {
+      font-size: 1.15rem;
+      font-weight: 600;
+      color: var(--quiet);
+      flex-shrink: 0;
+    }
+    .main-subtitle {
+      font-size: .84rem;
+      color: var(--quiet);
+      margin-top: .2rem;
+      overflow-wrap: anywhere;
+    }
+    .source-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: .3rem;
+      font-size: .72rem;
+      font-weight: 600;
+      padding: .15rem .5rem;
+      border-radius: .35rem;
+      background: #e3ebfa;
+      color: #1a56b0;
+      margin-top: .25rem;
+    }
+    .header-actions {
+      display: flex;
+      gap: .5rem;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .btn {
+      padding: .45rem .85rem;
+      font-size: .85rem;
+      font-weight: 600;
+      border-radius: .45rem;
+      border: 1px solid var(--line);
+      background: #fff;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: .35rem;
+      flex-shrink: 0;
+    }
+    .btn:hover { background: #f6f7fb; }
+    .btn.primary {
+      background: var(--brand);
+      color: #fff;
+      border-color: var(--brand);
+    }
+    .btn.primary:hover { background: #3c2ea3; }
+
+    /* QUICK ADD INLINE BAR */
+    .quick-add-box {
+      padding: .65rem 1.5rem;
+      background: #fdfdfd;
+      border-bottom: 1px solid var(--line);
+      flex-shrink: 0;
+    }
+    .quick-add-form {
+      display: flex;
+      gap: .5rem;
+      align-items: center;
+      max-width: 100%;
+    }
+    .quick-add-input {
+      flex: 1;
+      min-width: 0;
+      padding: .45rem .75rem;
+      border: 1px solid var(--line);
+      border-radius: .45rem;
+      font-size: .88rem;
+    }
+    .quick-add-input:focus { border-color: var(--brand); }
+
+    /* CONTENT SCROLL REGION */
+    .task-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 1rem 1.5rem 2.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+      min-width: 0;
+    }
+    .section-block {
+      display: flex;
+      flex-direction: column;
+      gap: .45rem;
+      min-width: 0;
+    }
+    .section-header-btn {
+      width: 100%;
+      font-size: .82rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: .05em;
+      color: var(--quiet);
+      padding: .35rem 0;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      user-select: none;
+    }
+    .section-header-btn:hover { color: var(--ink); }
+    .section-title-wrap { display: flex; align-items: center; gap: .4rem; }
+    .section-tasks { display: flex; flex-direction: column; gap: .45rem; min-width: 0; }
+
+    /* TASK CARD */
+    .task-card {
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: .55rem;
+      padding: .75rem .9rem;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: .75rem;
+      align-items: start;
+      transition: border-color .15s ease;
+      min-width: 0;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .task-card:hover { border-color: #cbd2e8; box-shadow: 0 1px 3px rgba(0,0,0,0.03); }
+    .task-card.completed { opacity: .65; }
+    .task-card.completed .task-title { text-decoration: line-through; }
+    .task-check-btn {
+      width: 1.35rem;
+      height: 1.35rem;
+      border: 2px solid #8e95aa;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      margin-top: .15rem;
+      font-size: .8rem;
+      color: transparent;
+      user-select: none;
+      background: #fff;
+      flex-shrink: 0;
+    }
+    .task-check-btn:hover { border-color: var(--brand); }
+    .task-card.completed .task-check-btn {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #fff;
+    }
+    .task-check-btn.readonly-check {
+      cursor: not-allowed;
+      opacity: .55;
+      border-style: dashed;
+      background: #f4f5fa;
+    }
+    .task-check-btn.readonly-check:hover {
+      border-color: #8e95aa;
+    }
+    .quick-add-notice {
+      font-size: .84rem;
+      color: var(--quiet);
+      padding: .25rem 0;
+    }
+    .task-body {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: .25rem;
+    }
+    .task-title-line {
+      display: flex;
+      align-items: baseline;
+      gap: .45rem;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .priority-badge {
+      font-weight: 800;
+      color: #e53935;
+      font-size: .95rem;
+      flex-shrink: 0;
+    }
+    .task-title {
+      font-weight: 600;
+      font-size: .95rem;
+      color: var(--ink);
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .task-notes {
+      font-size: .82rem;
+      color: var(--quiet);
+      white-space: pre-line;
+      overflow-wrap: anywhere;
+    }
+    .task-meta-line {
+      display: flex;
+      align-items: center;
+      gap: .5rem;
+      flex-wrap: wrap;
+      margin-top: .15rem;
+      min-width: 0;
+    }
+    .meta-pill {
+      font-size: .75rem;
+      padding: .15rem .45rem;
+      border-radius: .35rem;
+      background: #eef1f8;
+      color: var(--quiet);
+      font-weight: 500;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .meta-pill.tag { background: #e3ebfa; color: #2b5cb8; }
+    .meta-pill.due { font-weight: 600; }
+    .meta-pill.overdue { background: #ffebee; color: #d32f2f; }
+    .meta-pill.today { background: #e8f5e9; color: #2e7d32; }
+    .meta-pill.apple-readonly { background: #f3e5f5; color: #7b1fa2; font-weight: 600; }
+    .flag-icon { color: #ff9500; font-size: .95rem; flex-shrink: 0; }
+    .link-pill {
+      font-size: .75rem;
+      color: var(--brand);
+      text-decoration: none;
+      word-break: break-all;
+    }
+    .subtask-box {
+      margin-top: .4rem;
+      padding-left: .5rem;
+      border-left: 2px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: .25rem;
+      font-size: .8rem;
+      color: var(--quiet);
+      min-width: 0;
+    }
+    .subtask-row { display: flex; align-items: center; gap: .4rem; }
+    .subtask-row.done { text-decoration: line-through; opacity: .7; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- SIDEBAR -->
+    <aside class="sidebar" aria-label="Reminders navigation">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">✓</span>
+        <span>Schoolwork</span>
+      </div>
+      <div class="sidebar-scroll">
+        <!-- SMART TILES -->
+        <div class="smart-grid" role="region" aria-label="Smart Lists">
+          <button type="button" class="smart-tile active" id="tile-today" onclick="selectView('today')" aria-pressed="true" aria-label="Today reminders">
+            <div class="tile-top">
+              <span class="tile-icon" style="background:var(--accent-today)" aria-hidden="true">📅</span>
+              <span class="tile-count" id="count-today">3</span>
+            </div>
+            <div class="tile-label">Today</div>
+          </button>
+          <button type="button" class="smart-tile" id="tile-scheduled" onclick="selectView('scheduled')" aria-pressed="false" aria-label="Scheduled reminders">
+            <div class="tile-top">
+              <span class="tile-icon" style="background:var(--accent-scheduled)" aria-hidden="true">🗓️</span>
+              <span class="tile-count" id="count-scheduled">4</span>
+            </div>
+            <div class="tile-label">Scheduled</div>
+          </button>
+          <button type="button" class="smart-tile" id="tile-all" onclick="selectView('all')" aria-pressed="false" aria-label="All reminders">
+            <div class="tile-top">
+              <span class="tile-icon" style="background:var(--accent-all)" aria-hidden="true">🗂️</span>
+              <span class="tile-count" id="count-all">5</span>
+            </div>
+            <div class="tile-label">All</div>
+          </button>
+          <button type="button" class="smart-tile" id="tile-flagged" onclick="selectView('flagged')" aria-pressed="false" aria-label="Flagged reminders">
+            <div class="tile-top">
+              <span class="tile-icon" style="background:var(--accent-flagged)" aria-hidden="true">🚩</span>
+              <span class="tile-count" id="count-flagged">2</span>
+            </div>
+            <div class="tile-label">Flagged</div>
+          </button>
+          <button type="button" class="smart-tile" id="tile-completed" onclick="selectView('completed')" aria-pressed="false" aria-label="Completed reminders">
+            <div class="tile-top">
+              <span class="tile-icon" style="background:var(--accent-completed)" aria-hidden="true">✓</span>
+              <span class="tile-count" id="count-completed">1</span>
+            </div>
+            <div class="tile-label">Completed</div>
+          </button>
+          <button type="button" class="smart-tile submit-bar" id="tile-submit" onclick="selectView('submit')" aria-pressed="false" aria-label="To submit schoolwork">
+            <div class="tile-top">
+              <div class="submit-bar-left">
+                <span class="tile-icon" style="background:var(--accent-submit)" aria-hidden="true">🎓</span>
+                <span style="font-weight:700">To submit</span>
+              </div>
+              <span class="tile-count" id="count-submit">3</span>
+            </div>
+          </button>
+        </div>
+
+        <!-- PINNED LISTS -->
+        <section aria-label="Pinned lists">
+          <div class="nav-section-title">Pinned</div>
+          <div class="list-tree">
+            <button type="button" class="nav-row" onclick="selectView('list-math')" id="row-pinned-math" aria-label="Pinned Math 101">
+              <div class="nav-row-left"><span aria-hidden="true">📌</span><span class="nav-row-title">Math 101</span></div>
+              <span class="nav-row-badge" id="badge-pinned-math">1</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- MY LISTS / GROUPS -->
+        <section aria-label="My lists and groups">
+          <div class="nav-section-title">My Lists</div>
+          <div class="list-tree">
+            <button type="button" class="group-header" id="btn-group-fall" onclick="toggleGroup('fall')" aria-expanded="true" aria-controls="group-items-fall">
+              <div class="group-header-left">
+                <span class="chevron" id="chevron-group-fall" aria-hidden="true">▼</span>
+                <span>Fall Semester</span>
+              </div>
+              <span id="badge-group-fall" style="font-size:.78rem">3</span>
+            </button>
+            <div id="group-items-fall" class="group-items">
+              <button type="button" class="nav-row" onclick="selectView('list-math')" id="row-list-math" style="padding-left:1.3rem">
+                <div class="nav-row-left"><span aria-hidden="true">📘</span><span class="nav-row-title">Math 101</span></div>
+                <span class="nav-row-badge" id="badge-list-math">1</span>
+              </button>
+              <button type="button" class="nav-row" onclick="selectView('list-physics')" id="row-list-physics" style="padding-left:1.3rem">
+                <div class="nav-row-left"><span aria-hidden="true">🔬</span><span class="nav-row-title">Physics 204</span></div>
+                <span class="nav-row-badge" id="badge-list-physics">1</span>
+              </button>
+              <button type="button" class="nav-row" onclick="selectView('list-history')" id="row-list-history" style="padding-left:1.3rem">
+                <div class="nav-row-left"><span aria-hidden="true">📜</span><span class="nav-row-title">History Essay</span></div>
+                <span class="nav-row-badge" id="badge-list-history">1</span>
+              </button>
+            </div>
+
+            <!-- PERSONAL & PAIRED LISTS -->
+            <button type="button" class="nav-row" onclick="selectView('list-general')" id="row-list-general">
+              <div class="nav-row-left"><span aria-hidden="true">📝</span><span class="nav-row-title">Reminders (General)</span></div>
+              <span class="nav-row-badge" id="badge-list-general">1</span>
+            </button>
+            <button type="button" class="nav-row" onclick="selectView('list-iphone')" id="row-list-iphone">
+              <div class="nav-row-left"><span aria-hidden="true">📱</span><span class="nav-row-title">iPhone Reminders (Paired)</span></div>
+              <span class="nav-row-badge" id="badge-list-iphone">1</span>
+            </button>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- MAIN PANE -->
+    <main class="main-pane">
+      <header class="main-header">
+        <div class="header-info">
+          <div class="header-title-row">
+            <h1 class="main-title" id="page-title">Today</h1>
+            <span class="main-count" id="page-count">2</span>
+          </div>
+          <p class="main-subtitle" id="page-subtitle">Due today and overdue reminders</p>
+          <div id="source-badge-wrap"></div>
+        </div>
+        <div class="header-actions">
+          <button type="button" class="btn" id="header-add-btn" onclick="focusQuickAdd()">+ New Reminder</button>
+        </div>
+      </header>
+
+      <!-- IN-PLACE QUICK ADD BAR -->
+      <div class="quick-add-box" id="quick-add-box">
+        <form class="quick-add-form" id="quick-add-form" onsubmit="handleQuickAdd(event)">
+          <input type="text" id="quick-add-input" class="quick-add-input" placeholder="Quick add reminder (press Enter)" aria-label="Quick add reminder in current view">
+          <button type="submit" class="btn primary" id="quick-add-btn">Add</button>
+        </form>
+        <div id="quick-add-notice" class="quick-add-notice" style="display:none"></div>
+      </div>
+
+      <!-- SCROLLABLE TASKS VIEW -->
+      <div class="task-scroll" id="task-container" role="region" aria-label="Task list" tabindex="0">
+        <!-- Rendered dynamically -->
+      </div>
+    </main>
+  </div>
+
+  <script>
+    const FIXTURES = [
+      {
+        id: "task-1",
+        title: "Calculus Problem Set #4",
+        course: "Math 101",
+        listId: "list-math",
+        listName: "Math 101",
+        section: "Assignments",
+        dueDate: "2026-11-28",
+        dueTime: "17:00",
+        priority: "high",
+        flagged: true,
+        submitted: false,
+        source: "pc",
+        notes: "Complete odd questions 1 to 27.\nShow work for chain rule derivations.",
+        tags: ["math", "homework"],
+        links: ["https://canvas.university.edu/math101/ps4"],
+        subtasks: [
+          { title: "Review lecture notes", completed: true },
+          { title: "Solve questions 1-15", completed: true },
+          { title: "Solve questions 17-27", completed: false }
+        ]
+      },
+      {
+        id: "task-2",
+        title: "Submit Physics Lab Report Draft",
+        course: "Physics 204",
+        listId: "list-physics",
+        listName: "Physics 204",
+        section: "Lab Reports",
+        dueDate: "2026-11-28",
+        dueTime: "23:59",
+        priority: "medium",
+        flagged: false,
+        submitted: false,
+        source: "pc",
+        notes: "Include error analysis table and uncertainty graphs.",
+        tags: ["physics", "lab"],
+        links: ["https://physics.org/lab-manual"],
+        subtasks: []
+      },
+      {
+        id: "task-3",
+        title: "Primary Source Bibliography",
+        course: "History Essay",
+        listId: "list-history",
+        listName: "History Essay",
+        section: "Research",
+        dueDate: "2026-12-02",
+        dueTime: null,
+        priority: "none",
+        flagged: true,
+        submitted: false,
+        source: "pc",
+        notes: "At least 5 peer-reviewed sources.",
+        tags: ["essay"],
+        links: [],
+        subtasks: [
+          { title: "Find library book archives", completed: true },
+          { title: "Format in Chicago style", completed: false }
+        ]
+      },
+      {
+        id: "task-4",
+        title: "Buy graphing calculator batteries",
+        course: "Personal",
+        listId: "list-general",
+        listName: "Reminders (General)",
+        section: "Errands",
+        dueDate: null,
+        dueTime: null,
+        priority: "low",
+        flagged: false,
+        submitted: false,
+        source: "pc",
+        notes: "AAA batteries from campus bookstore.",
+        tags: ["shopping"],
+        links: [],
+        subtasks: []
+      },
+      {
+        id: "task-5",
+        title: "Grocery: Milk, Olive oil, and Coffee beans",
+        course: "Personal",
+        listId: "list-iphone",
+        listName: "iPhone Reminders (Paired)",
+        section: "Shopping",
+        dueDate: "2026-11-28",
+        dueTime: null,
+        priority: "none",
+        flagged: false,
+        submitted: false,
+        source: "apple",
+        notes: "Synced directly from iPhone Apple Reminders app over Wi-Fi.",
+        tags: ["groceries"],
+        links: [],
+        subtasks: [
+          { title: "Milk", completed: false },
+          { title: "Olive oil", completed: false },
+          { title: "Coffee beans", completed: false }
+        ]
+      },
+      {
+        id: "task-6",
+        title: "Linear Algebra Quiz #2",
+        course: "Math 101",
+        listId: "list-math",
+        listName: "Math 101",
+        section: "Quizzes",
+        dueDate: "2026-11-25",
+        dueTime: "10:00",
+        priority: "none",
+        flagged: false,
+        submitted: true,
+        source: "pc",
+        notes: "Completed on paper in class. Grade posted: 19/20.",
+        tags: ["quiz"],
+        links: [],
+        subtasks: []
+      }
+    ];
+
+    let currentView = 'today';
+    const collapsedSections = new Set();
+    let groupFallExpanded = true;
+
+    function selectView(view) {
+      currentView = view;
+      document.querySelectorAll('.smart-tile').forEach(el => {
+        el.classList.remove('active');
+        el.setAttribute('aria-pressed', 'false');
+      });
+      document.querySelectorAll('.nav-row').forEach(el => el.classList.remove('active'));
+
+      const tile = document.getElementById('tile-' + view);
+      if (tile) {
+        tile.classList.add('active');
+        tile.setAttribute('aria-pressed', 'true');
+      }
+      const row = document.getElementById('row-' + view);
+      if (row) row.classList.add('active');
+      if (view === 'list-math') {
+        const pinned = document.getElementById('row-pinned-math');
+        if (pinned) pinned.classList.add('active');
+      }
+
+      const quickBox = document.getElementById('quick-add-box');
+      const quickForm = document.getElementById('quick-add-form');
+      const quickNotice = document.getElementById('quick-add-notice');
+      const headerAddBtn = document.getElementById('header-add-btn');
+      const quickInput = document.getElementById('quick-add-input');
+
+      if (view === 'completed') {
+        quickBox.style.display = 'none';
+        if (headerAddBtn) headerAddBtn.style.display = 'none';
+      } else if (view === 'list-iphone') {
+        quickBox.style.display = 'block';
+        quickForm.style.display = 'none';
+        quickNotice.style.display = 'block';
+        quickNotice.innerHTML = `<span>📱 This list is synced from iPhone (Apple Reminders is authoritative). Add new reminders in Apple Reminders on iPhone, or <button type="button" class="btn" style="display:inline; padding:.15rem .45rem; font-size:.78rem; margin-left:.35rem;" onclick="selectView('list-general')">Switch to General (PC)</button> to add locally.</span>`;
+        if (headerAddBtn) headerAddBtn.style.display = 'none';
+      } else {
+        quickBox.style.display = 'block';
+        quickForm.style.display = 'flex';
+        quickNotice.style.display = 'none';
+        if (headerAddBtn) headerAddBtn.style.display = 'inline-flex';
+        const targetName = getTargetName(view);
+        quickInput.placeholder = `Quick add reminder in "${targetName}" (press Enter)`;
+      }
+
+      renderView();
+    }
+
+    function getTargetName(view) {
+      if (view === 'today') return 'Today';
+      if (view === 'scheduled') return 'Scheduled';
+      if (view === 'all') return 'All';
+      if (view === 'flagged') return 'Flagged';
+      if (view === 'completed') return 'Completed';
+      if (view === 'submit') return 'To submit';
+      const f = FIXTURES.find(t => t.listId === view);
+      return f ? f.listName : 'List';
+    }
+
+    function toggleGroup(groupName) {
+      if (groupName === 'fall') {
+        groupFallExpanded = !groupFallExpanded;
+        const items = document.getElementById('group-items-fall');
+        const chevron = document.getElementById('chevron-group-fall');
+        const btn = document.getElementById('btn-group-fall');
+        if (groupFallExpanded) {
+          items.style.display = 'flex';
+          chevron.textContent = '▼';
+          btn.setAttribute('aria-expanded', 'true');
+        } else {
+          items.style.display = 'none';
+          chevron.textContent = '▶';
+          btn.setAttribute('aria-expanded', 'false');
+        }
+      }
+    }
+
+    function toggleSection(secName, secBtn) {
+      const isCollapsed = collapsedSections.has(secName);
+      if (isCollapsed) {
+        collapsedSections.delete(secName);
+      } else {
+        collapsedSections.add(secName);
+      }
+      if (secBtn) {
+        const parentBlock = secBtn.closest('.section-block');
+        const tasksEl = parentBlock ? parentBlock.querySelector('.section-tasks') : null;
+        const chevronEl = secBtn.querySelector('.chevron');
+        const nowCollapsed = collapsedSections.has(secName);
+        if (tasksEl) {
+          tasksEl.style.display = nowCollapsed ? 'none' : 'flex';
+        }
+        if (chevronEl) {
+          chevronEl.textContent = nowCollapsed ? '▶' : '▼';
+        }
+        secBtn.setAttribute('aria-expanded', String(!nowCollapsed));
+      } else {
+        renderView();
+      }
+    }
+
+    function focusQuickAdd() {
+      const input = document.getElementById('quick-add-input');
+      if (input) input.focus();
+    }
+
+    function handleQuickAdd(e) {
+      e.preventDefault();
+      if (currentView === 'completed' || currentView === 'list-iphone') return;
+
+      const input = document.getElementById('quick-add-input');
+      const val = input.value.trim();
+      if (!val) return;
+
+      let targetListId = 'list-general';
+      let targetListName = 'Reminders (General)';
+      let targetCourse = 'Personal';
+      let targetDueDate = null;
+
+      if (currentView === 'today') {
+        targetDueDate = '2026-11-28';
+      } else if (currentView === 'scheduled') {
+        targetDueDate = '2026-11-29';
+      } else if (currentView === 'submit') {
+        targetListId = 'list-math';
+        targetListName = 'Math 101';
+        targetCourse = 'Math 101';
+        targetDueDate = '2026-11-28';
+      } else if (currentView.startsWith('list-')) {
+        targetListId = currentView;
+        const match = FIXTURES.find(t => t.listId === currentView);
+        if (match) {
+          targetListName = match.listName;
+          targetCourse = match.course;
+        }
+      }
+
+      const newTask = {
+        id: "task-" + Date.now(),
+        title: val,
+        course: targetCourse,
+        listId: targetListId,
+        listName: targetListName,
+        section: "General",
+        dueDate: targetDueDate,
+        dueTime: null,
+        priority: "none",
+        flagged: currentView === 'flagged',
+        submitted: false,
+        source: 'pc',
+        notes: "",
+        tags: [],
+        links: [],
+        subtasks: []
+      };
+
+      FIXTURES.unshift(newTask);
+      input.value = "";
+      updateCounts();
+      renderView();
+    }
+
+    function toggleTask(id) {
+      const task = FIXTURES.find(t => t.id === id);
+      if (!task) return;
+      if (task.source === 'apple') {
+        // Synced from iPhone: Apple Reminders is authoritative; completion state cannot be changed on PC
+        return;
+      }
+      task.submitted = !task.submitted;
+      updateCounts();
+      renderView();
+    }
+
+    function updateCounts() {
+      // Smart tile counts
+      const todayCount = FIXTURES.filter(t => !t.submitted && (t.dueDate === "2026-11-28" || (t.dueDate && t.dueDate < "2026-11-28"))).length;
+      const scheduledCount = FIXTURES.filter(t => !t.submitted && t.dueDate !== null).length;
+      const allCount = FIXTURES.filter(t => !t.submitted).length;
+      const flaggedCount = FIXTURES.filter(t => !t.submitted && t.flagged).length;
+      const completedCount = FIXTURES.filter(t => t.submitted).length;
+      const submitCount = FIXTURES.filter(t => !t.submitted && t.course && t.course !== "Personal").length;
+
+      document.getElementById('count-today').textContent = todayCount;
+      document.getElementById('count-scheduled').textContent = scheduledCount;
+      document.getElementById('count-all').textContent = allCount;
+      document.getElementById('count-flagged').textContent = flaggedCount;
+      document.getElementById('count-completed').textContent = completedCount;
+      document.getElementById('count-submit').textContent = submitCount;
+
+      // List and group badges (reactive across both pinned and trees)
+      const mathActive = FIXTURES.filter(t => t.listId === 'list-math' && !t.submitted).length;
+      const physicsActive = FIXTURES.filter(t => t.listId === 'list-physics' && !t.submitted).length;
+      const historyActive = FIXTURES.filter(t => t.listId === 'list-history' && !t.submitted).length;
+      const generalActive = FIXTURES.filter(t => t.listId === 'list-general' && !t.submitted).length;
+      const iphoneActive = FIXTURES.filter(t => t.listId === 'list-iphone' && !t.submitted).length;
+
+      document.getElementById('badge-pinned-math').textContent = mathActive;
+      document.getElementById('badge-list-math').textContent = mathActive;
+      document.getElementById('badge-list-physics').textContent = physicsActive;
+      document.getElementById('badge-list-history').textContent = historyActive;
+      document.getElementById('badge-list-general').textContent = generalActive;
+      document.getElementById('badge-list-iphone').textContent = iphoneActive;
+      document.getElementById('badge-group-fall').textContent = mathActive + physicsActive + historyActive;
+    }
+
+    function renderView() {
+      const container = document.getElementById('task-container');
+      const titleEl = document.getElementById('page-title');
+      const countEl = document.getElementById('page-count');
+      const subtitleEl = document.getElementById('page-subtitle');
+      const sourceWrap = document.getElementById('source-badge-wrap');
+
+      let filtered = [];
+      let title = "";
+      let subtitle = "";
+      let isPaired = false;
+
+      if (currentView === 'today') {
+        title = "Today";
+        subtitle = "Due today and overdue reminders";
+        filtered = FIXTURES.filter(t => !t.submitted && (t.dueDate === "2026-11-28" || (t.dueDate && t.dueDate < "2026-11-28")));
+      } else if (currentView === 'scheduled') {
+        title = "Scheduled";
+        subtitle = "All dated upcoming reminders";
+        filtered = FIXTURES.filter(t => !t.submitted && t.dueDate !== null);
+      } else if (currentView === 'all') {
+        title = "All";
+        subtitle = "All active reminders including undated";
+        filtered = FIXTURES.filter(t => !t.submitted);
+      } else if (currentView === 'flagged') {
+        title = "Flagged";
+        subtitle = "Flagged reminders across all lists";
+        filtered = FIXTURES.filter(t => !t.submitted && t.flagged);
+      } else if (currentView === 'completed') {
+        title = "Completed";
+        subtitle = "Checked off reminders";
+        filtered = FIXTURES.filter(t => t.submitted);
+      } else if (currentView === 'submit') {
+        title = "To submit";
+        subtitle = "Schoolwork course assignments requiring submission";
+        filtered = FIXTURES.filter(t => !t.submitted && t.course && t.course !== "Personal");
+      } else if (currentView.startsWith('list-')) {
+        const item = FIXTURES.find(t => t.listId === currentView);
+        title = item ? item.listName : "List";
+        subtitle = "Reminders in this list";
+        isPaired = currentView === 'list-iphone';
+        filtered = FIXTURES.filter(t => t.listId === currentView && !t.submitted);
+      }
+
+      titleEl.textContent = title;
+      countEl.textContent = filtered.length;
+      subtitleEl.textContent = subtitle;
+
+      if (isPaired) {
+        sourceWrap.innerHTML = `<span class="source-badge">📱 Paired from iPhone (Apple Reminders is authoritative)</span>`;
+      } else {
+        sourceWrap.innerHTML = "";
+      }
+
+      // Group by section
+      const sections = {};
+      filtered.forEach(task => {
+        const sec = task.section || "General";
+        if (!sections[sec]) sections[sec] = [];
+        sections[sec].push(task);
+      });
+
+      if (filtered.length === 0) {
+        container.innerHTML = `
+          <div style="text-align:center; padding: 4rem 1rem; color: var(--quiet);">
+            <div style="font-size:2.5rem; margin-bottom:.5rem;">✓</div>
+            <h2 style="font-size:1.15rem; font-weight:700; color:var(--ink);">No Reminders</h2>
+            <p style="font-size:.85rem;">Nothing in this view right now.</p>
+          </div>
+        `;
+        return;
+      }
+
+      let html = "";
+      for (const [secName, tasks] of Object.entries(sections)) {
+        const isCollapsed = collapsedSections.has(secName);
+        html += `
+          <div class="section-block">
+            <button type="button" class="section-header-btn" data-section-name="${escapeHtml(secName)}" aria-expanded="${!isCollapsed}" aria-label="Toggle ${escapeHtml(secName)} section">
+              <span class="section-title-wrap">
+                <span class="chevron" aria-hidden="true">${isCollapsed ? '▶' : '▼'}</span>
+                <span>${escapeHtml(secName)}</span>
+              </span>
+              <span>${tasks.length}</span>
+            </button>
+            <div class="section-tasks" style="display:${isCollapsed ? 'none' : 'flex'}">
+        `;
+        tasks.forEach(t => {
+          const isApple = t.source === 'apple';
+          const priorityPills = t.priority === 'high' ? '<span class="priority-badge">!!!</span>'
+            : t.priority === 'medium' ? '<span class="priority-badge" style="color:#f57c00">!!</span>'
+            : t.priority === 'low' ? '<span class="priority-badge" style="color:#1976d2">!</span>' : '';
+
+          let dueText = "";
+          let dueClass = "";
+          if (t.dueDate) {
+            dueText = t.dueTime ? `${t.dueDate} at ${t.dueTime}` : t.dueDate;
+            if (t.dueDate < "2026-11-28") dueClass = "overdue";
+            else if (t.dueDate === "2026-11-28") dueClass = "today";
+          }
+
+          const tagsHtml = t.tags.map(tag => `<span class="meta-pill tag">#${escapeHtml(tag)}</span>`).join('');
+          const linksHtml = t.links.map(l => `<a class="link-pill" href="${escapeHtml(l)}" target="_blank" rel="noreferrer">🔗 ${escapeHtml(l)}</a>`).join('');
+          const flagHtml = t.flagged ? `<span class="flag-icon" aria-label="Flagged">🚩</span>` : '';
+          const sourceBadge = isApple ? `<span class="meta-pill apple-readonly">📱 Synced (Apple)</span>` : '';
+
+          const subtasksHtml = t.subtasks.length > 0 ? `
+            <div class="subtask-box">
+              ${t.subtasks.map(st => `
+                <div class="subtask-row ${st.completed ? 'done' : ''}">
+                  <span aria-hidden="true">${st.completed ? '☑' : '☐'}</span>
+                  <span>${escapeHtml(st.title)}</span>
+                </div>
+              `).join('')}
+            </div>
+          ` : '';
+
+          const checkTitle = isApple
+            ? 'Synced from iPhone · Completion managed in Apple Reminders'
+            : (t.submitted ? 'Mark uncompleted' : 'Mark completed');
+          const checkAriaLabel = isApple
+            ? `Synced from iPhone · Completion managed in Apple Reminders: ${escapeHtml(t.title)}`
+            : `${t.submitted ? 'Mark uncompleted' : 'Mark completed'}: ${escapeHtml(t.title)}`;
+
+          html += `
+            <div class="task-card ${t.submitted ? 'completed' : ''}">
+              <button type="button"
+                class="task-check-btn ${isApple ? 'readonly-check' : ''}"
+                data-task-id="${escapeHtml(t.id)}"
+                ${isApple ? 'disabled aria-disabled="true"' : ''}
+                title="${checkTitle}"
+                aria-label="${checkAriaLabel}">
+                ${t.submitted ? '✓' : ''}
+              </button>
+              <div class="task-body">
+                <div class="task-title-line">
+                  ${priorityPills}
+                  <span class="task-title">${escapeHtml(t.title)}</span>
+                  ${flagHtml}
+                </div>
+                ${t.notes ? `<div class="task-notes">${escapeHtml(t.notes)}</div>` : ''}
+                <div class="task-meta-line">
+                  <span class="meta-pill" style="font-weight:600; background:#f0f2f8;">${escapeHtml(t.course || 'No course')}</span>
+                  ${dueText ? `<span class="meta-pill due ${dueClass}">⏰ ${escapeHtml(dueText)}</span>` : '<span class="meta-pill">No date</span>'}
+                  ${sourceBadge}
+                  ${tagsHtml}
+                  ${linksHtml}
+                </div>
+                ${subtasksHtml}
+              </div>
+            </div>
+          `;
+        });
+        html += `</div></div>`;
+      }
+      container.innerHTML = html;
+    }
+
+    function escapeHtml(str) {
+      if (!str) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    // Attach event delegation on task-container to handle clicks without focus loss or apostrophe issues
+    const taskContainer = document.getElementById('task-container');
+    taskContainer.addEventListener('click', (e) => {
+      const checkBtn = e.target.closest('.task-check-btn');
+      if (checkBtn && !checkBtn.disabled) {
+        const taskId = checkBtn.dataset.taskId;
+        if (taskId) toggleTask(taskId);
+        return;
+      }
+      const secBtn = e.target.closest('.section-header-btn');
+      if (secBtn) {
+        const secName = secBtn.dataset.sectionName;
+        if (secName) toggleSection(secName, secBtn);
+      }
+    });
+
+    // Initial render
+    updateCounts();
+    renderView();
+  </script>
+</body>
+</html>
