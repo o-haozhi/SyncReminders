@@ -15,7 +15,8 @@ mod sync;
 pub use sync::{AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
 mod organizer;
 pub use organizer::{
-    AssignmentExtra, OrganizationGroup, OrganizationList, OrganizationSection, OrganizeAction, OrganizerView, Priority, Subtask,
+    AssignmentExtra, EarlyAlert, EarlyUnit, EditScope, OrganizationGroup, OrganizationList, OrganizationSection,
+    OrganizeAction, OrganizerView, Priority, RecurrenceFrequency, RecurrenceRule, Subtask,
 };
 
 const STORE_VERSION: u8 = 3;
@@ -34,6 +35,7 @@ pub enum ReminderChoice {
 pub enum Slot {
     DayBefore,
     DueDay,
+    Early,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -112,25 +114,34 @@ impl Assignment {
         }
     }
 
-    fn schedule(&self) -> Option<[(Slot, NaiveDateTime); 2]> {
-        let deadline = self.details.deadline()?;
+    fn schedule(&self) -> Vec<(Slot, NaiveDateTime)> {
+        let Some(deadline) = self.details.deadline() else { return Vec::new(); };
         let date = deadline.date();
-        let evening_before = date.pred_opt().expect("validated date").and_time(clock(19, 0, 0));
+        let mut slots = Vec::new();
+        if let Some(pred) = date.pred_opt() {
+            slots.push((Slot::DayBefore, pred.and_time(clock(19, 0, 0))));
+        }
         let due_day = deadline.min(date.and_time(clock(8, 0, 0)));
-        Some([(Slot::DayBefore, evening_before), (Slot::DueDay, due_day)])
+        slots.push((Slot::DueDay, due_day));
+        if let Some(early) = self.extra.early_alert {
+            if let Some(trigger) = early_trigger(date, self.details.due_time, early) {
+                slots.push((Slot::Early, trigger));
+            }
+        }
+        slots
     }
 
     fn enabled(&self, slot: Slot) -> bool {
-        !self.submitted && matches!(
-            (self.details.reminders, slot),
-            (ReminderChoice::Both, _)
-                | (ReminderChoice::DayBefore, Slot::DayBefore)
-                | (ReminderChoice::DueDay, Slot::DueDay)
-        )
+        if self.submitted { return false; }
+        match slot {
+            Slot::DayBefore => matches!(self.details.reminders, ReminderChoice::Both | ReminderChoice::DayBefore),
+            Slot::DueDay => matches!(self.details.reminders, ReminderChoice::Both | ReminderChoice::DueDay),
+            Slot::Early => self.extra.early_alert.is_some(),
+        }
     }
 
     fn due(&self, now: NaiveDateTime) -> Vec<Slot> {
-        self.schedule().into_iter().flatten().filter_map(|(slot, scheduled)| {
+        self.schedule().into_iter().filter_map(|(slot, scheduled)| {
             (self.enabled(slot) && !self.dismissed.contains(&slot) && now >= scheduled).then_some(slot)
         }).collect()
     }
@@ -141,15 +152,93 @@ impl Assignment {
     }
 
     fn in_reminder_period(&self, now: NaiveDateTime) -> bool {
-        // Deadlines are entered to minute precision, including deadlines earlier than 8 a.m.
         let minute = now.date().and_time(clock(now.hour(), now.minute(), 0));
-        self.schedule().into_iter().flatten().any(|(slot, start)| {
+        let deadline = self.details.deadline();
+        self.schedule().into_iter().any(|(slot, start)| {
             self.enabled(slot) && minute >= start && match slot {
                 Slot::DayBefore => minute.date() == start.date(),
-                Slot::DueDay => self.details.deadline().is_some_and(|deadline| minute <= deadline),
+                Slot::DueDay => deadline.is_some_and(|dl| minute <= dl),
+                Slot::Early => deadline.is_some_and(|dl| minute <= dl),
             }
         })
     }
+}
+
+fn early_trigger(date: NaiveDate, time: Option<NaiveTime>, early: EarlyAlert) -> Option<NaiveDateTime> {
+    match time {
+        Some(t) => {
+            let deadline = date.and_time(t);
+            match early.unit {
+                EarlyUnit::Minutes => deadline.checked_sub_signed(chrono::Duration::minutes(early.amount as i64)),
+                EarlyUnit::Hours => deadline.checked_sub_signed(chrono::Duration::hours(early.amount as i64)),
+                EarlyUnit::Days => {
+                    let prev = date.checked_sub_signed(chrono::Duration::days(early.amount as i64))?;
+                    Some(prev.and_time(t))
+                }
+            }
+        }
+        None => {
+            let reference = date.and_time(clock(8, 0, 0));
+            match early.unit {
+                EarlyUnit::Minutes => reference.checked_sub_signed(chrono::Duration::minutes(early.amount as i64)),
+                EarlyUnit::Hours => reference.checked_sub_signed(chrono::Duration::hours(early.amount as i64)),
+                EarlyUnit::Days => {
+                    let prev = date.checked_sub_signed(chrono::Duration::days(early.amount as i64))?;
+                    Some(prev.and_time(clock(8, 0, 0)))
+                }
+            }
+        }
+    }
+}
+
+fn add_months_clamped(current: NaiveDate, anchor_day: u32, interval_months: u32) -> Option<NaiveDate> {
+    let current_months = current.year() as i64 * 12 + (current.month0() as i64);
+    let target_months = current_months.checked_add(interval_months as i64)?;
+    let target_year = (target_months / 12) as i32;
+    let target_month = (target_months % 12 + 1) as u32;
+    for day in (28..=anchor_day).rev() {
+        if let Some(date) = NaiveDate::from_ymd_opt(target_year, target_month, day) {
+            return Some(date);
+        }
+    }
+    None
+}
+
+fn add_years_clamped(current: NaiveDate, anchor_month: u32, anchor_day: u32, interval_years: u32) -> Option<NaiveDate> {
+    let target_year = current.year().checked_add(interval_years as i32)?;
+    for day in (28..=anchor_day).rev() {
+        if let Some(date) = NaiveDate::from_ymd_opt(target_year, anchor_month, day) {
+            return Some(date);
+        }
+    }
+    None
+}
+
+fn next_occurrence_date(
+    current_date: NaiveDate,
+    anchor_date: NaiveDate,
+    time: Option<NaiveTime>,
+    rule: &RecurrenceRule,
+    completed_at: NaiveDateTime,
+) -> Option<NaiveDate> {
+    let mut next = current_date;
+    let completed_deadline = current_date.and_time(time.unwrap_or(clock(23, 59, 59)));
+    loop {
+        next = match rule.frequency {
+            RecurrenceFrequency::Daily => next.checked_add_signed(chrono::Duration::days(rule.interval as i64))?,
+            RecurrenceFrequency::Weekly => next.checked_add_signed(chrono::Duration::days((7 * rule.interval) as i64))?,
+            RecurrenceFrequency::Monthly => add_months_clamped(next, anchor_date.day(), rule.interval)?,
+            RecurrenceFrequency::Yearly => add_years_clamped(next, anchor_date.month(), anchor_date.day(), rule.interval)?,
+        };
+        let next_deadline = next.and_time(time.unwrap_or(clock(23, 59, 59)));
+        if next_deadline > completed_deadline && next_deadline > completed_at {
+            break;
+        }
+    }
+    if let Some(end) = rule.end_date {
+        if next > end { return None; }
+    }
+    Some(next)
 }
 
 fn clock(hours: u32, minutes: u32, seconds: u32) -> NaiveTime {
@@ -372,15 +461,64 @@ impl Store {
     }
 
     pub fn set_submitted(&mut self, id: Uuid, submitted: bool) -> Result<(), String> {
+        let now = local_now();
         let mut next = self.data.clone();
-        let item = find(&mut next, id)?;
+        let item_idx = next.assignments.iter().position(|item| item.id == id)
+            .ok_or("That assignment could not be found.")?;
+        let item = &mut next.assignments[item_idx];
         if item.apple.is_some() && item.submitted != submitted {
             return Err("Change this reminder's completion on your iPhone.".into());
         }
-        item.submitted = submitted;
-        self.commit(next)?;
+
         if submitted {
+            item.submitted = true;
+            // Advance recurrence if configured
+            if let (Some(rule), Some(due_date)) = (&item.extra.recurrence, item.details.due_date) {
+                let series_id = item.extra.series_id.unwrap_or_else(Uuid::new_v4);
+                let anchor_date = item.extra.anchor_date.unwrap_or(due_date);
+                item.extra.series_id = Some(series_id);
+                item.extra.anchor_date = Some(anchor_date);
+
+                if let Some(next_date) = next_occurrence_date(due_date, anchor_date, item.details.due_time, rule, now) {
+                    let mut successor_extra = item.extra.clone();
+                    successor_extra.subtasks = successor_extra.subtasks.into_iter().map(|mut st| {
+                        st.completed = false;
+                        st
+                    }).collect();
+
+                    let mut successor_details = item.details.clone();
+                    successor_details.due_date = Some(next_date);
+
+                    let mut successor = Assignment {
+                        id: Uuid::new_v4(),
+                        details: successor_details,
+                        submitted: false,
+                        dismissed: HashSet::new(),
+                        reminder_source: None,
+                        apple: None,
+                        extra: successor_extra,
+                    };
+                    successor.skip_elapsed_reminders(now);
+                    next.assignments.push(successor);
+                }
+            }
+            self.commit(next)?;
             self.startup_pending.remove(&id);
+        } else {
+            // Un-submit (Undo completion)
+            if let Some(series_id) = item.extra.series_id {
+                let active_successor_idx = next.assignments.iter().position(|a| a.extra.series_id == Some(series_id) && !a.submitted);
+                if let Some(succ_idx) = active_successor_idx {
+                    let succ = &next.assignments[succ_idx];
+                    if !succ.dismissed.is_empty() {
+                        return Err("The recurring successor has been acknowledged and cannot be automatically rolled back.".into());
+                    }
+                    next.assignments.remove(succ_idx);
+                }
+            }
+            let item = &mut next.assignments[item_idx];
+            item.submitted = false;
+            self.commit(next)?;
         }
         Ok(())
     }

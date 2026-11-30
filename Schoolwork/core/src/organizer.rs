@@ -36,6 +36,46 @@ pub struct OrganizationSection {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecurrenceFrequency {
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RecurrenceRule {
+    pub frequency: RecurrenceFrequency,
+    pub interval: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<chrono::NaiveDate>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EarlyUnit {
+    Minutes,
+    Hours,
+    Days,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct EarlyAlert {
+    pub amount: u32,
+    pub unit: EarlyUnit,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EditScope {
+    ThisOccurrence,
+    ThisAndFuture,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AssignmentExtra {
@@ -47,6 +87,14 @@ pub struct AssignmentExtra {
     pub priority: Priority,
     pub links: Vec<String>,
     pub subtasks: Vec<Subtask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<RecurrenceRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_date: Option<chrono::NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_alert: Option<EarlyAlert>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -116,6 +164,22 @@ impl AssignmentExtra {
         }
         if self.subtasks.len() > 256 || self.subtasks.iter().any(|subtask| !valid_name(&subtask.title, 160)) {
             return Err("Add up to 256 subtasks with titles of 1 to 160 characters.".into());
+        }
+        if let Some(early) = self.early_alert {
+            if early.amount == 0 || early.amount > 1000 {
+                return Err("Enter an early alert interval of 1 to 1000.".into());
+            }
+        }
+        if let Some(recurrence) = &self.recurrence {
+            if recurrence.interval == 0 || recurrence.interval > 999 {
+                return Err("Enter a repeat interval of 1 to 999.".into());
+            }
+            if let Some(end) = recurrence.end_date {
+                use chrono::Datelike;
+                if !(1900..=9999).contains(&end.year()) {
+                    return Err("Enter an end date from 1900 through 9999.".into());
+                }
+            }
         }
         Ok(())
     }
@@ -247,9 +311,20 @@ impl Assignment {
         &mut self, extra: AssignmentExtra, organization: &OrganizerView,
     ) -> Result<(), String> {
         if self.apple.is_some() {
-            if self.visible_extra() != extra {
+            if extra.recurrence.is_some() {
+                return Err("Repeating reminders must be configured in Apple Reminders.".into());
+            }
+            let mut expected = self.visible_extra();
+            expected.early_alert = extra.early_alert;
+            if expected != extra {
                 return Err("Change this reminder's details or list on your iPhone.".into());
             }
+            if let Some(early) = extra.early_alert {
+                if early.amount == 0 || early.amount > 1000 {
+                    return Err("Enter an early alert interval of 1 to 1000.".into());
+                }
+            }
+            self.extra.early_alert = extra.early_alert;
             return Ok(());
         }
         extra.validate(organization)?;
