@@ -1,14 +1,14 @@
 # SyncReminders & Schoolwork
 
-A private, one-tap, local Wi-Fi synchronization bridge between **Apple Reminders** on iOS and **Schoolwork** on Windows—completely bypassing iCloud and third-party cloud services.
+A prototype for one-tap, one-way sync from **Apple Reminders** on iOS to **Schoolwork** on Windows. The companion sends reminders directly over local Wi-Fi without using a hosted sync service.
 
 ---
 
 ## 🌟 Overview
 
-**SyncReminders** enables seamless, private, one-way synchronization from an iPhone to a Windows PC. The project consists of two complementary components:
+The project consists of two components:
 
-1. **SyncReminders iOS Companion App** (`SyncReminders/`): A native SwiftUI app that accesses selected Apple Reminders lists via EventKit and pushes structured snapshots over local HTTPS to an awake Windows PC with a single tap.
+1. **SyncReminders iOS Companion App** (`SyncReminders/`): A native SwiftUI app that accesses selected Apple Reminders lists via EventKit and sends list snapshots over local HTTPS to an awake Windows PC with a single tap.
 2. **Schoolwork Desktop Application** (`Schoolwork/`): A high-performance desktop application built with **Tauri 2**, **safe Rust**, and modern **TypeScript/HTML/CSS**, featuring a list-first workspace modeled after Apple Reminders, local recurrence scheduling, custom early alerts, and background tray notifications.
 
 ---
@@ -18,12 +18,12 @@ A private, one-tap, local Wi-Fi synchronization bridge between **Apple Reminders
 Built with SwiftUI and targeted for iOS 16.0+, the companion app provides a streamlined foreground sync workflow and comprehensive EventKit diagnostics.
 
 ### Key Features
-- **One-Tap Foreground Sync**: Push updates to your PC in seconds over your local Wi-Fi network with live status indicators and instant commit receipts (`+added`, `~updated`, `=unchanged`, `-deleted`).
+- **One-Tap Foreground Sync**: Send updates to your PC over local Wi-Fi and see progress and commit receipts (`+added`, `~updated`, `=unchanged`, `-deleted`).
 - **Direct EventKit Integration**: Reads reminders directly from the device's event store without mutating Apple Reminders data.
 - **QR Code Pairing**: Instant pairing by scanning the on-screen QR code displayed in Schoolwork on PC via AVFoundation camera capture.
 - **Secure Keychain Storage**: Pairing tokens and receiver endpoints are encrypted and stored in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 - **List Switcher**: Easily switch between available Reminders lists or configure dedicated lists.
-- **EventKit Diagnostic Probe**: Built-in inspector tool to examine raw reminder metadata, stable identifiers, all-day vs. explicit midnight due dates, tags, notes, priorities, and export wire formats.
+- **EventKit Diagnostic Probe**: Inspect reminder identifiers, due dates, notes, priorities, and export text. Tags shown in the probe are extracted from reminder notes. Identifier stability and all-day versus explicit midnight handling still need real-device verification.
 
 ### Project Structure
 - `SyncReminders/App/`: SwiftUI application lifecycle and entry point.
@@ -49,8 +49,8 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
   - **In-Place Section Controls**: Sections with stable UUID keys, keyboard focus retention, and support for apostrophes (e.g., `Lab's work`).
   - **View-Specific Quick Add**: Smart defaulting for due dates, flags, classes, and PC list destinations.
 - **Embedded Local HTTPS Receiver**:
-  - Secure TLS server running on the PC with DPAPI-protected CA certificates.
-  - Two-step ticket authentication and SHA-256 commit receipts with duplicate delivery suppression and replay protection.
+  - Local HTTPS receiver with a CA signing key protected by Windows DPAPI.
+  - Two-step ticket authentication with SHA-256 digests, duplicate delivery suppression, and replay protection. Commit receipts include a UUID and change counts.
   - Dynamic on-screen QR code generation for instant iPhone pairing.
 - **PC-Local Recurrence (Repeat)**:
   - Daily, weekly, monthly, and yearly recurring schedules with custom intervals and optional end dates.
@@ -68,12 +68,12 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 ## 🔒 Security & Data Invariants
 
-1. **Zero Cloud Dependencies**: All data transfers occur strictly over private local Wi-Fi between the iPhone and the Windows PC.
+1. **Local Transport**: The companion sends reminder snapshots directly to Schoolwork over local Wi-Fi. Receiver identity verification is still open. The current iPhone client accepts certificates that fail standard trust validation for private IP addresses and .local hosts. Use synthetic reminders and an isolated Schoolwork test profile until pairing verifies the PC identity.
 2. **Authoritative Ownership**:
    - Apple Reminders is authoritative for synced task fields (title, deadline, completion).
    - Schoolwork on PC preserves local-only fields (course/class, PC alert preferences, notes).
    - PC-created reminders and unselected lists are never overwritten or deleted by sync.
-3. **Empty List Protection**: Sync transactions verify that an empty snapshot originates from a genuinely empty list rather than an unavailable list, preventing accidental data loss.
+3. **Empty Snapshot Protection**: The receiver rejects empty snapshots with HTTP 409 (empty_list_unverified). Deleting the last reminder from an Apple list leaves its existing Windows copy intact.
 
 ---
 
@@ -86,12 +86,12 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 4. Launch the app on your iPhone, grant **Reminders**, **Camera**, and **Local Network** permissions when prompted.
 
 ### 2. Running Schoolwork on Windows
-1. Ensure Node.js, Rust (MSVC toolchain), and WebView2 are installed on your Windows machine.
+1. Install Node.js, Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and WebView2.
 2. From the `Schoolwork/` directory, build the assets and standalone release binary:
    ```powershell
-   npm install
-   npm run build
-   cargo build --release --features custom-protocol --manifest-path .\src-tauri\Cargo.toml
+   npm.cmd ci
+   npm.cmd run build
+   cargo build --locked --release --features custom-protocol --manifest-path .\src-tauri\Cargo.toml
    ```
 3. Run the resulting executable from `src-tauri\target\release\schoolwork.exe`.
 
@@ -100,3 +100,10 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 2. Pair a new Reminders list name. An on-screen QR code and pairing credentials will appear.
 3. In the **SyncReminders** app on your iPhone, tap **Settings** → **Scan Pairing QR Code** and point your camera at the PC screen.
 4. Tap **Sync Now** to perform your first synchronization.
+
+## Verification Status
+
+- The native Windows x64 release build passed, including the TypeScript check and Vite production bundle.
+- All five sync-server tests passed, including the authenticated Windows HTTPS loopback test.
+- All 26 Rust core tests passed after supplying defaults for new fields in an outdated organizer test fixture in the verification copy. The repository fixture still needs that update.
+- The Xcode build and native iPhone-to-Windows acceptance test remain pending.
