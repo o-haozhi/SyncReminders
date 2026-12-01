@@ -57,6 +57,7 @@ fn preserves_local_placement_and_metadata_when_reopening_or_editing_details() {
         tags: vec![" exam ".into()], flagged: true, priority: Priority::High,
         links: vec!["https://example.org/sources?q=a%20b".into()],
         subtasks: vec![Subtask { title: "Highlight sources".into(), completed: true }],
+        ..AssignmentExtra::default()
     };
     store.save_with_extra(None, draft(), local, now()).unwrap();
     let id = store.data.assignments[0].id;

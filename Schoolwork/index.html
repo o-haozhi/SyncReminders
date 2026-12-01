@@ -366,10 +366,15 @@
         <form id="pair-form">
           <label for="pair-list">Apple Reminders list name</label>
           <input id="pair-list" maxlength="100" required placeholder="Schoolwork Sync Test">
-          <button type="submit" class="button" id="pair-source" disabled>Pair list</button>
+          <button type="submit" class="button" id="pair-source" disabled>Generate pairing QR</button>
+          <button type="submit" class="button" id="pair-shortcut" disabled>Pair for Shortcut</button>
         </form>
+        <div id="pair-companion" hidden>
+          <div id="pair-qr-container"></div>
+          <p class="field-note">Scan in SyncReminders within five minutes. The code can be used once.</p>
+          <label for="pair-payload">Pairing data for manual entry</label><input id="pair-payload" readonly spellcheck="false">
+        </div>
         <div id="pair-credentials" hidden>
-          <div id="pair-qr-container" style="display:flex; justify-content:center; padding:10px; background:#fff; border-radius:8px; margin-bottom:10px;"></div>
           <h4 id="pair-credentials-name"></h4>
           <label for="pair-token">Pairing token</label><input id="pair-token" readonly spellcheck="false">
           <label for="pair-ticket-url">Sync ticket URL</label><input id="pair-ticket-url" readonly spellcheck="false">

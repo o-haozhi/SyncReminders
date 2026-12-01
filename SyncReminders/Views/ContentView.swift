@@ -76,22 +76,26 @@ public struct ContentView: View {
         }
     }
     
+    private var hasVerifiedPairing: Bool {
+        syncManager.pairingConfig?.isValid == true
+    }
+
     // MARK: - Connection Status Card
     private var connectionStatusCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Circle()
-                    .fill(syncManager.pairingConfig != nil ? Color.green : Color.orange)
+                    .fill(hasVerifiedPairing ? Color.green : Color.orange)
                     .frame(width: 10, height: 10)
                 
-                Text(syncManager.pairingConfig != nil ? "Paired with PC" : "Not Paired")
+                Text(hasVerifiedPairing ? "Paired with PC" : "Not Paired")
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundColor(.secondary)
                 
                 Spacer()
                 
-                Button(syncManager.pairingConfig != nil ? "Edit" : "Pair Now") {
+                Button(hasVerifiedPairing ? "Edit" : "Pair Now") {
                     showingPairing = true
                 }
                 .font(.subheadline)
@@ -203,11 +207,11 @@ public struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 56)
-                .background(syncManager.pairingConfig != nil ? Color.accentColor : Color.secondary.opacity(0.3))
+                .background(hasVerifiedPairing ? Color.accentColor : Color.secondary.opacity(0.3))
                 .foregroundColor(.white)
                 .cornerRadius(16)
             }
-            .disabled(syncManager.isSyncing || syncManager.pairingConfig == nil)
+            .disabled(syncManager.isSyncing || !hasVerifiedPairing)
             
             Text("Ensure your PC is awake and Schoolwork is running on the same Wi-Fi.")
                 .font(.caption)

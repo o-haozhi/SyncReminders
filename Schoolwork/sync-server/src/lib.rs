@@ -9,12 +9,13 @@ mod tests;
 use schoolwork_core::{SyncBatch, SyncReceipt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -24,6 +25,8 @@ pub type BatchHandler = Arc<dyn Fn(SyncBatch) -> Result<SyncReceipt, String> + S
 const FORMAT_VERSION: u32 = 1;
 const TICKET_TTL_SECONDS: u64 = 15 * 60;
 const MAX_TICKETS: usize = 256;
+const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_PAIRING_CODES: usize = 32;
 
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
@@ -39,6 +42,21 @@ struct Registry {
     version: u32,
     installation: Uuid,
     lists: Vec<Source>,
+    #[serde(skip)]
+    pairing_codes: HashMap<String, PairingCode>,
+}
+
+#[derive(Clone)]
+struct PairingCode {
+    digest: [u8; 32],
+    expires_at: Instant,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingRequest {
+    list_name: String,
+    code: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -118,7 +136,7 @@ impl Registry {
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let registry = Self { version: FORMAT_VERSION, installation: Uuid::new_v4(), lists: Vec::new() };
+                let registry = Self { version: FORMAT_VERSION, installation: Uuid::new_v4(), lists: Vec::new(), pairing_codes: HashMap::new() };
                 registry.write(path)?;
                 return Ok(registry);
             }
@@ -136,6 +154,14 @@ impl Registry {
         let bytes = serde_json::to_vec(self).map_err(|_| "Could not encode iPhone Sync configuration.")?;
         write_atomic(path, &bytes).map_err(|_| "Could not save iPhone Sync configuration.".into())
     }
+}
+
+fn valid_list_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control)
+}
+
+fn new_secret() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 impl Source {
@@ -172,14 +198,52 @@ impl Service {
         }).collect())
     }
 
-    pub fn pair(&self, name: &str) -> Result<Pairing, String> {
+    pub fn issue_pairing_code(&self, name: &str) -> Result<String, String> {
         let name = name.trim();
-        if name.is_empty() || name.len() > 512 || name.chars().any(char::is_control) {
+        if !valid_list_name(name) {
             return Err("Enter the exact Apple Reminders list name.".into());
         }
         let mut registry = self.registry()?;
+        let now = Instant::now();
+        registry.pairing_codes.retain(|_, entry| entry.expires_at > now);
+        if registry.pairing_codes.len() >= MAX_PAIRING_CODES && !registry.pairing_codes.contains_key(name) {
+            return Err("Too many pending pairing codes. Try again after they expire.".into());
+        }
+        let code = new_secret();
+        registry.pairing_codes.insert(name.to_owned(), PairingCode {
+            digest: digest(code.as_bytes()), expires_at: now + PAIRING_TTL,
+        });
+        Ok(code)
+    }
+
+    fn redeem_pairing_code(&self, body: &[u8]) -> Result<serde_json::Value, Reject> {
+        let request: PairingRequest = serde_json::from_slice(body)
+            .map_err(|_| Reject(422, "invalid_pairing_request"))?;
+        let mut registry = self.registry().map_err(|_| Reject(503, "pairing_service_unavailable"))?;
+        registry.pairing_codes.retain(|_, entry| entry.expires_at > Instant::now());
+        let authorized = request.code.len() == 64 && registry.pairing_codes.get(&request.list_name)
+            .is_some_and(|entry| bool::from(entry.digest.ct_eq(&digest(request.code.as_bytes()))));
+        if !authorized {
+            return Err(Reject(409, "pairing_code_invalid_or_expired"));
+        }
+        let pair = self.activate_pairing(&mut registry, &request.list_name)
+            .map_err(|_| Reject(503, "pairing_service_unavailable"))?;
+        Ok(serde_json::json!({ "ok": true, "pairing_token": pair.pairing_token }))
+    }
+
+    pub fn pair(&self, name: &str) -> Result<Pairing, String> {
+        let name = name.trim();
+        if !valid_list_name(name) {
+            return Err("Enter the exact Apple Reminders list name.".into());
+        }
+        let mut registry = self.registry()?;
+        self.activate_pairing(&mut registry, name)
+    }
+
+    fn activate_pairing(&self, registry: &mut Registry, name: &str) -> Result<Pairing, String> {
         let mut next = registry.clone();
-        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        next.pairing_codes.remove(name);
+        let token = new_secret();
         let token_digest = digest(token.as_bytes());
         let source_id = if let Some(source) = next.lists.iter_mut().find(|source| source.name == name) {
             source.token_digest = token_digest;
@@ -205,6 +269,7 @@ impl Service {
         // Keep the original ID and ordering if the same source is paired again.
         source.token_digest = [0; 32];
         source.tickets.clear();
+        next.pairing_codes.remove(&source.name);
         next.write(&self.path())?;
         *registry = next;
         Ok(())

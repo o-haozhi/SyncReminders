@@ -82,6 +82,46 @@ fn windows_start_restores_root_from_user_protected_key() {
 }
 
 #[test]
+fn pairing_code_is_single_use_and_expires_without_rotating_token() {
+    let folder = tempfile::tempdir().unwrap();
+    let service = Service::open(folder.path()).unwrap();
+    let existing = service.pair(LIST).unwrap();
+    let handle: BatchHandler = Arc::new(|_| panic!("No snapshot expected"));
+    let (listener, client) = start(&service, folder.path(), handle);
+    let redeem = |list: &str, code: &str| {
+        request(&listener, &client, "/v1/pair", json!({ "list_name": list, "code": code }))
+    };
+    let ticket = |token: &str| {
+        request(&listener, &client, "/v1/sync-ticket", json!({ "list_name": LIST, "pairing_token": token })).0
+    };
+
+    let expired = service.issue_pairing_code(LIST).unwrap();
+    service.registry().unwrap().pairing_codes.get_mut(LIST).unwrap().expires_at = Instant::now();
+    assert_eq!(redeem(LIST, &expired), (409, json!({ "ok": false, "error": "pairing_code_invalid_or_expired" })));
+    assert_eq!(ticket(&existing.pairing_token), 200);
+
+    let superseded = service.issue_pairing_code(LIST).unwrap();
+    let code = service.issue_pairing_code(LIST).unwrap();
+    assert_eq!(redeem(LIST, &superseded).0, 409);
+    assert_eq!(redeem("Other", &code).0, 409);
+    assert_eq!(ticket(&code), 401);
+    let (status, reply) = redeem(LIST, &code);
+    assert_eq!(status, 200);
+    let token = reply["pairing_token"].as_str().unwrap();
+    assert_ne!(token, code);
+    assert_eq!(ticket(&existing.pairing_token), 401);
+    assert_eq!(ticket(token), 200);
+    assert_eq!(redeem(LIST, &code).0, 409);
+    assert_eq!(ticket(token), 200);
+
+    assert_eq!(service.list().unwrap()[0].source_id, existing.source_id);
+    let pending = service.issue_pairing_code(LIST).unwrap();
+    service.revoke(existing.source_id).unwrap();
+    assert_eq!(redeem(LIST, &pending).0, 409);
+    assert_eq!(ticket(token), 401);
+}
+
+#[test]
 fn trusted_loopback_replay_stale_tickets_and_empty_gate() {
     let folder = tempfile::tempdir().unwrap();
     let service = Service::open(folder.path()).unwrap();

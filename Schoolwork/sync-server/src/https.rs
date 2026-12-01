@@ -167,6 +167,7 @@ impl Write for DeadlineSocket {
 
 #[derive(Clone, Copy)]
 enum Route {
+    Pair,
     Ticket,
     Sync,
 }
@@ -189,6 +190,7 @@ fn handle_client(
     let mut stream = StreamOwned::new(tls, DeadlineSocket { socket, deadline: Instant::now() + CONNECTION_TIMEOUT });
     let result = match read_request(&mut stream) {
         Ok(_) if stop.load(Ordering::Acquire) => Err(Reject(503, "sync_paused")),
+        Ok((Route::Pair, body)) => service.redeem_pairing_code(&body),
         Ok((Route::Ticket, body)) => service.ticket(&body),
         Ok((Route::Sync, body)) => service.sync(&body, handle, stop),
         Err(error) => Err(error),
@@ -236,6 +238,7 @@ fn read_request(stream: &mut impl Read) -> Result<(Route, Vec<u8>), Reject> {
         return Err(Reject(400, "invalid_request"));
     }
     let (route, limit) = match request.path {
+        Some("/v1/pair") => (Route::Pair, MAX_TICKET_BODY),
         Some("/v1/sync-ticket") => (Route::Ticket, MAX_TICKET_BODY),
         Some("/v1/sync-text") => (Route::Sync, MAX_BODY),
         _ => return Err(Reject(404, "unknown_path")),

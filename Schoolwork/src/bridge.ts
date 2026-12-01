@@ -469,6 +469,23 @@ export const api = {
     const result = object(await invoke('pair_source', { name }), 'pairing details');
     return { ...decodeSyncSource(result), token: text(result.token, 'pairing token') };
   },
+  issueCompanionPairing: async (name: string) => {
+    const pairing = object(await invoke('issue_companion_pairing', { name }), 'companion pairing');
+    const certificate = list(pairing.certificate, 'receiver certificate').map(byte => {
+      if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 255) {
+        return invalid('receiver certificate');
+      }
+      return byte;
+    });
+    return {
+      version: 1,
+      host: text(pairing.host, 'receiver address'),
+      port: count(pairing.port, 'receiver port'),
+      list: text(pairing.list, 'list name'),
+      code: text(pairing.code, 'pairing code'),
+      certificate: btoa(String.fromCharCode(...certificate)),
+    };
+  },
   revokeSource: (id: string) => invoke<void>('revoke_source', { id }),
   acceptSyncLinks: (id: string, deliveryId: string, revision: string) =>
     invoke<void>('accept_sync_links', { id, deliveryId, revision }),

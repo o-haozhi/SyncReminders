@@ -65,78 +65,33 @@ public final class SyncManager: ObservableObject {
         }
     }
     
-    public func pair(host: String, port: Int, listName: String, token: String) throws {
-        let config = PairingConfig(host: host, port: port, listName: listName, pairingToken: token)
-        guard config.isValid else {
-            throw NSError(domain: "SyncReminders", code: 10, userInfo: [NSLocalizedDescriptionKey: "Please enter a valid PC address, port (1-65535), list name, and pairing token."])
+    public func pairFromQR(content: String) async throws {
+        struct PairingPayload: Decodable {
+            let version: Int
+            let host: String
+            let port: Int
+            let list: String
+            let code: String
+            let certificate: Data
         }
-        
+
+        guard content.utf8.count <= 4096,
+              let payload = try? JSONDecoder().decode(PairingPayload.self, from: Data(content.utf8)),
+              payload.version == 1 else {
+            throw SchoolworkClientError.invalidPairingCode
+        }
+
+        var config = PairingConfig(host: payload.host, port: payload.port, listName: payload.list,
+                                   pairingToken: payload.code, receiverCertificate: payload.certificate)
+        guard config.isValid, let baseURL = config.baseURL else {
+            throw SchoolworkClientError.invalidPairingCode
+        }
+        config.pairingToken = try await client.redeemPairingCode(baseURL: baseURL, listName: config.listName,
+                                                               code: payload.code, certificate: payload.certificate)
         try keychain.savePairingConfig(config)
         self.pairingConfig = config
-        self.errorMessage = nil
     }
-    
-    public func pairFromQR(content: String) throws {
-        // Supported QR Formats:
-        // 1. JSON: {"host": "...", "port": 8443, "list": "...", "token": "..."} or {"url": "https://host:port", "token": "...", "list": "..."}
-        // 2. URL Scheme: schoolwork://pair?url=https://host:8443&token=...&list=...
-        // 3. Pipe/Delimiter: host|port|list|token
-        
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") {
-            guard let data = trimmed.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw NSError(domain: "SyncReminders", code: 11, userInfo: [NSLocalizedDescriptionKey: "Invalid JSON QR code payload."])
-            }
-            
-            var host = json["host"] as? String ?? ""
-            var port = json["port"] as? Int ?? 8443
-            let list = json["list"] as? String ?? json["list_name"] as? String ?? ""
-            let token = json["token"] as? String ?? json["pairing_token"] as? String ?? ""
-            
-            if host.isEmpty, let urlString = json["url"] as? String, let parsedURL = URL(string: urlString) {
-                host = parsedURL.host ?? ""
-                port = parsedURL.port ?? (parsedURL.scheme == "https" ? 8443 : 80)
-            }
-            
-            try pair(host: host, port: port, listName: list, token: token)
-            return
-        }
-        
-        if let url = URL(string: trimmed), let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            let queryItems = components.queryItems ?? []
-            let token = queryItems.first(where: { $0.name == "token" || $0.name == "pairing_token" })?.value ?? ""
-            let list = queryItems.first(where: { $0.name == "list" || $0.name == "list_name" })?.value ?? ""
-            
-            var host = components.host ?? ""
-            var port = components.port ?? 8443
-            
-            if let rawURL = queryItems.first(where: { $0.name == "url" })?.value, let targetURL = URL(string: rawURL) {
-                host = targetURL.host ?? host
-                port = targetURL.port ?? port
-            }
-            
-            if !host.isEmpty && !token.isEmpty {
-                try pair(host: host, port: port, listName: list, token: token)
-                return
-            }
-        }
-        
-        // Pipe separated: host|port|list|token
-        let parts = trimmed.components(separatedBy: "|")
-        if parts.count == 4 {
-            let host = parts[0]
-            let port = Int(parts[1]) ?? 8443
-            let list = parts[2]
-            let token = parts[3]
-            try pair(host: host, port: port, listName: list, token: token)
-            return
-        }
-        
-        throw NSError(domain: "SyncReminders", code: 12, userInfo: [NSLocalizedDescriptionKey: "Unrecognized QR code format. Please check the QR code in Schoolwork PC settings."])
-    }
-    
+
     public func setPairedList(_ listName: String) throws {
         guard var config = pairingConfig else { return }
         config.listName = listName
@@ -158,7 +113,8 @@ public final class SyncManager: ObservableObject {
     // MARK: - Sync Execution
     public func triggerSync() async {
         guard !isSyncing else { return } // Prevent duplicate taps
-        guard let config = pairingConfig, config.isValid, let baseURL = config.baseURL else {
+        guard let config = pairingConfig, config.isValid, let baseURL = config.baseURL,
+              let certificate = config.receiverCertificate else {
             self.errorMessage = "Please complete pairing setup before syncing."
             return
         }
@@ -192,6 +148,7 @@ public final class SyncManager: ObservableObject {
             let summary = try await client.sendSync(
                 baseURL: baseURL,
                 pairingToken: config.pairingToken,
+                certificate: certificate,
                 listName: config.listName,
                 items: items
             )

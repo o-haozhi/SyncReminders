@@ -11,10 +11,8 @@ public struct PairingView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var syncManager: SyncManager
     
-    @State private var host: String = ""
-    @State private var portString: String = "8443"
-    @State private var listName: String = ""
-    @State private var pairingToken: String = ""
+    @State private var pairingData = ""
+    @State private var isPairing = false
     @State private var showingScanner: Bool = false
     @State private var errorMessage: String?
     @State private var successAlert: Bool = false
@@ -28,17 +26,20 @@ public struct PairingView: View {
                     Section(header: Text("Current Pairing")) {
                         LabeledContent("PC Address", value: "\(current.host):\(current.port)")
                         LabeledContent("Paired List", value: current.listName)
-                        LabeledContent("Token", value: String(current.pairingToken.prefix(8)) + "…")
+                        if !current.isValid {
+                            Text("Scan a fresh pairing QR to verify this PC.")
+                        }
                         if let date = current.lastSyncDate {
                             LabeledContent("Last Synced", value: date.formatted(date: .abbreviated, time: .shortened))
                         }
                         
                         Button(role: .destructive) {
                             syncManager.unpair()
-                            populateFromCurrent()
+                            pairingData = ""
                         } label: {
                             Label("Unpair this PC", systemImage: "link.badge.xmark")
                         }
+                        .disabled(isPairing)
                     }
                 }
                 
@@ -60,44 +61,28 @@ public struct PairingView: View {
                         }
                         .padding(.vertical, 4)
                     }
+                    .disabled(isPairing)
                 } header: {
-                    Text("Automatic Setup")
+                    Text("Scan QR Code")
                 }
                 
                 Section {
-                    TextField("e.g. schoolwork-pc.local or 192.168.1.20", text: $host)
+                    TextField("Pairing data", text: $pairingData)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    
-                    TextField("Port (default 8443)", text: $portString)
-                        .keyboardType(.numberPad)
-                    
-                    if !syncManager.availableLists.isEmpty {
-                        Picker("Select List", selection: $listName) {
-                            Text("Choose a list…").tag("")
-                            ForEach(syncManager.availableLists) { list in
-                                Text(list.title).tag(list.title)
-                            }
-                        }
-                    } else {
-                        TextField("Apple Reminders List Name", text: $listName)
+                    Button("Pair") {
+                        handleScannedCode(pairingData)
                     }
-                    
-                    SecureField("Pairing Token (64 characters)", text: $pairingToken)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .font(.system(.body, design: .monospaced))
-                    
-                    Button("Save Pairing") {
-                        saveManualPairing()
+                    .disabled(pairingData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPairing)
+                    if isPairing {
+                        ProgressView("Pairing…")
                     }
-                    .disabled(host.isEmpty || listName.isEmpty || pairingToken.isEmpty)
                 } header: {
-                    Text("Manual Setup")
+                    Text("Enter Pairing Data")
                 } footer: {
-                    Text("Find these values in Schoolwork on your PC under Settings → iPhone Sync.")
+                    Text("Generate a pairing QR under iPhone Sync in Schoolwork, then paste its pairing data here.")
                 }
-                
+
                 if let error = errorMessage {
                     Section {
                         Text(error)
@@ -106,11 +91,12 @@ public struct PairingView: View {
                     }
                 }
             }
+            .interactiveDismissDisabled(isPairing)
             .navigationTitle("Pair with PC")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
+                    Button("Close") { dismiss() }.disabled(isPairing)
                 }
             }
             .sheet(isPresented: $showingScanner) {
@@ -121,47 +107,27 @@ public struct PairingView: View {
                     showingScanner = false
                 }
             }
-            .onAppear {
-                populateFromCurrent()
-            }
             .alert("Paired Successfully", isPresented: $successAlert) {
                 Button("OK") { dismiss() }
             } message: {
-                Text("SyncReminders is now paired with your Schoolwork PC for \"\(listName)\".")
+                Text("SyncReminders is now paired with your Schoolwork PC for \"\(syncManager.pairingConfig?.listName ?? "")\".")
             }
-        }
-    }
-    
-    private func populateFromCurrent() {
-        if let config = syncManager.pairingConfig {
-            host = config.host
-            portString = String(config.port)
-            listName = config.listName
-            pairingToken = config.pairingToken
-        } else if let first = syncManager.availableLists.first {
-            listName = first.title
-        }
-    }
-    
-    private func saveManualPairing() {
-        errorMessage = nil
-        let port = Int(portString.trimmingCharacters(in: .whitespaces)) ?? 8443
-        do {
-            try syncManager.pair(host: host, port: port, listName: listName, token: pairingToken)
-            successAlert = true
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
     
     private func handleScannedCode(_ code: String) {
+        guard !isPairing else { return }
         errorMessage = nil
-        do {
-            try syncManager.pairFromQR(content: code)
-            populateFromCurrent()
-            successAlert = true
-        } catch {
-            errorMessage = error.localizedDescription
+        isPairing = true
+        Task { @MainActor in
+            defer { isPairing = false }
+            do {
+                try await syncManager.pairFromQR(content: code.trimmingCharacters(in: .whitespacesAndNewlines))
+                pairingData = ""
+                successAlert = true
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

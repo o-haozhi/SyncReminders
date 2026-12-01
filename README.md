@@ -20,7 +20,7 @@ Built with SwiftUI and targeted for iOS 16.0+, the companion app provides a stre
 ### Key Features
 - **One-Tap Foreground Sync**: Send updates to your PC over local Wi-Fi and see progress and commit receipts (`+added`, `~updated`, `=unchanged`, `-deleted`).
 - **Direct EventKit Integration**: Reads reminders directly from the device's event store without mutating Apple Reminders data.
-- **QR Code Pairing**: Instant pairing by scanning the on-screen QR code displayed in Schoolwork on PC via AVFoundation camera capture.
+- **QR Code Pairing**: Scan the QR in Schoolwork to exchange a five-minute, single-use code for a revocable sync credential. The companion trusts the receiver certificate from the QR.
 - **Secure Keychain Storage**: Pairing tokens and receiver endpoints are encrypted and stored in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 - **List Switcher**: Easily switch between available Reminders lists or configure dedicated lists.
 - **EventKit Diagnostic Probe**: Inspect reminder identifiers, due dates, notes, priorities, and export text. Tags shown in the probe are extracted from reminder notes. Identifier stability and all-day versus explicit midnight handling still need real-device verification.
@@ -51,7 +51,7 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 - **Embedded Local HTTPS Receiver**:
   - Local HTTPS receiver with a CA signing key protected by Windows DPAPI.
   - Two-step ticket authentication with SHA-256 digests, duplicate delivery suppression, and replay protection. Commit receipts include a UUID and change counts.
-  - Dynamic on-screen QR code generation for instant iPhone pairing.
+  - Local QR code generation for companion pairing.
 - **PC-Local Recurrence (Repeat)**:
   - Daily, weekly, monthly, and yearly recurring schedules with custom intervals and optional end dates.
   - Single active occurrence model: advancing on completion skips missed cycles to eliminate backlogs.
@@ -68,7 +68,7 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 ## 🔒 Security & Data Invariants
 
-1. **Local Transport**: The companion sends reminder snapshots directly to Schoolwork over local Wi-Fi. Receiver identity verification is still open. The current iPhone client accepts certificates that fail standard trust validation for private IP addresses and .local hosts. Use synthetic reminders and an isolated Schoolwork test profile until pairing verifies the PC identity.
+1. **Local Transport**: The companion sends reminder snapshots directly to Schoolwork over local Wi-Fi. The companion validates HTTPS against the receiver certificate supplied during pairing. Generate a fresh QR to upgrade an older pairing or reconnect after the PC receiver identity changes.
 2. **Authoritative Ownership**:
    - Apple Reminders is authoritative for synced task fields (title, deadline, completion).
    - Schoolwork on PC preserves local-only fields (course/class, PC alert preferences, notes).
@@ -97,13 +97,13 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 ### 3. Pairing and Syncing
 1. In Schoolwork on PC, open **iPhone Sync** (`#sync-dialog`).
-2. Pair a new Reminders list name. An on-screen QR code and pairing credentials will appear.
-3. In the **SyncReminders** app on your iPhone, tap **Settings** → **Scan Pairing QR Code** and point your camera at the PC screen.
+2. Enable sync, enter the exact Reminders list name, and choose **Generate pairing QR**.
+3. In **SyncReminders**, tap **Settings** → **Scan Pairing QR Code** and point the camera at the PC screen. If camera scanning is unavailable, paste the pairing data into **Enter Pairing Data**. Keep that data private.
 4. Tap **Sync Now** to perform your first synchronization.
 
 ## Verification Status
 
-- The native Windows x64 release build passed, including the TypeScript check and Vite production bundle.
-- All five sync-server tests passed, including the authenticated Windows HTTPS loopback test.
-- All 26 Rust core tests passed after supplying defaults for new fields in an outdated organizer test fixture in the verification copy. The repository fixture still needs that update.
-- The Xcode build and native iPhone-to-Windows acceptance test remain pending.
+- The secure pairing changes passed the Windows x64 release compile check, TypeScript check, and Vite production bundle.
+- All six sync-server tests passed, including HTTPS loopback checks for code expiry, reuse, and revocation.
+- All 26 Rust core tests passed. The outdated organizer test fixture now supplies defaults for the new fields.
+- Earlier native iPhone tests verified sync with a synthetic list. The updated secure pairing flow still needs an Xcode build and real-device verification.

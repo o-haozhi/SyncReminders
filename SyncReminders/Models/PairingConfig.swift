@@ -12,6 +12,7 @@ public struct PairingConfig: Codable, Hashable, Sendable {
     public var port: Int
     public var listName: String
     public var pairingToken: String
+    public var receiverCertificate: Data?
     public var lastSyncDate: Date?
     public var lastDeliveryId: String?
     
@@ -20,6 +21,7 @@ public struct PairingConfig: Codable, Hashable, Sendable {
         port: Int = 8443,
         listName: String,
         pairingToken: String,
+        receiverCertificate: Data,
         lastSyncDate: Date? = nil,
         lastDeliveryId: String? = nil
     ) {
@@ -27,28 +29,24 @@ public struct PairingConfig: Codable, Hashable, Sendable {
         self.port = port
         self.listName = listName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.pairingToken = pairingToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.receiverCertificate = receiverCertificate
         self.lastSyncDate = lastSyncDate
         self.lastDeliveryId = lastDeliveryId
     }
     
     public var baseURL: URL? {
-        // Strip any leading https:// or trailing slashes if user entered them in host field
-        var cleanHost = host
-        if cleanHost.lowercased().hasPrefix("https://") {
-            cleanHost = String(cleanHost.dropFirst(8))
-        } else if cleanHost.lowercased().hasPrefix("http://") {
-            cleanHost = String(cleanHost.dropFirst(7))
-        }
-        cleanHost = cleanHost.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        
-        // Handle port if user included host:port in the host string
-        if cleanHost.contains(":") {
-            return URL(string: "https://\(cleanHost)")
-        }
-        return URL(string: "https://\(cleanHost):\(port)")
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        let octets = parts.compactMap { UInt8($0) }
+        guard parts.count == 4, octets.count == 4,
+              octets.map({ String($0) }).joined(separator: ".") == host,
+              (1...65535).contains(port) else { return nil }
+        guard octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1]))
+            || (octets[0] == 192 && octets[1] == 168) else { return nil }
+        return URL(string: "https://\(host):\(port)")
     }
-    
+
     public var isValid: Bool {
-        !host.isEmpty && port > 0 && port <= 65535 && !listName.isEmpty && !pairingToken.isEmpty && baseURL != nil
+        baseURL != nil && !listName.isEmpty && pairingToken.utf8.count == 64
+            && receiverCertificate?.isEmpty == false
     }
 }

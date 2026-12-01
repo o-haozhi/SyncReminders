@@ -235,7 +235,7 @@ pub(crate) fn refresh_listener(app: &AppHandle) {
             match result {
                 Ok(listener) => {
                     control.listener = Some(listener);
-                    control.message = "Listening for the paired iPhone Shortcut.".into();
+                    control.message = "Listening for iPhone sync.".into();
                 }
                 Err(error) => control.message = error,
             }
@@ -334,6 +334,24 @@ pub(crate) fn configure_sync(app: AppHandle, enabled: bool, hostname: String, ad
 pub(crate) fn pair_source(state: State<'_, SyncState>, name: String) -> Result<Pair, String> {
     let pair = state.service()?.pair(name.trim())?;
     Ok(Pair { id: pair.source_id, name: pair.list_name, token: pair.pairing_token })
+}
+
+#[tauri::command]
+pub(crate) fn issue_companion_pairing(state: State<'_, SyncState>, name: String) -> Result<serde_json::Value, String> {
+    let control = state.control()?;
+    let listener = control.listener.as_ref().filter(|listener| listener.is_running())
+        .ok_or("Enable iPhone Sync before generating a pairing code.")?;
+    let certificate = std::fs::read(listener.certificate_path())
+        .map_err(|_| "Could not read the Schoolwork receiver certificate.")?;
+    let name = name.trim();
+    let code = state.service()?.issue_pairing_code(name)?;
+    Ok(serde_json::json!({
+        "host": listener.address().ip().to_string(),
+        "port": listener.address().port(),
+        "list": name,
+        "code": code,
+        "certificate": certificate,
+    }))
 }
 
 #[tauri::command]

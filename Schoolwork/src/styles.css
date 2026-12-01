@@ -654,6 +654,13 @@ select {
 .sync-section details { margin-top: .4rem; }
 .sync-section summary { cursor: pointer; }
 .sync-section details .button, .sync-section form .button { margin-top: .45rem; }
+#pair-qr-container svg {
+  display: block;
+  width: min(100%, 320px);
+  height: auto;
+  margin: 0 auto;
+}
+
 .sync-list { list-style: none; padding: 0; margin: .5rem 0 0; }
 .sync-list li { padding: .55rem .65rem; border-top: 1px solid var(--line); }
 .sync-list .button { margin-top: .35rem; }

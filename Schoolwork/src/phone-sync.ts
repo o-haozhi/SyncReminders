@@ -19,6 +19,9 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
   const pairForm = element('pair-form', HTMLFormElement);
   const pairList = element('pair-list', HTMLInputElement);
   const pair = element('pair-source', HTMLButtonElement);
+  const shortcut = element('pair-shortcut', HTMLButtonElement);
+  const companion = element('pair-companion', HTMLDivElement);
+  const pairingData = element('pair-payload', HTMLInputElement);
   const credentials = element('pair-credentials', HTMLDivElement);
   const qrContainer = element('pair-qr-container', HTMLDivElement);
   const credentialsName = element('pair-credentials-name', HTMLHeadingElement);
@@ -36,7 +39,9 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
 
   function clearCredentials(): void {
     credentials.hidden = true;
-    qrContainer.innerHTML = '';
+    qrContainer.replaceChildren();
+    companion.hidden = true;
+    pairingData.value = '';
     credentialsName.textContent = '';
     token.value = '';
     ticketUrl.value = '';
@@ -47,6 +52,7 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
     enable.disabled = busy || !settings;
     pause.disabled = busy;
     pair.disabled = busy || !settings?.listening;
+    shortcut.disabled = pair.disabled;
     migrate.disabled = busy;
     sourceList.querySelectorAll('button').forEach(button => { button.disabled = busy; });
     pendingList.querySelectorAll<HTMLButtonElement>('button[data-approvable]').forEach(button => { button.disabled = busy; });
@@ -169,26 +175,27 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
     const name = pairList.value.trim();
     if (!current?.listening || !name) return;
     void run(async () => {
+      clearCredentials();
+      if (event.submitter !== shortcut) {
+        const payload = JSON.stringify(await api.issueCompanionPairing(name));
+        qrContainer.innerHTML = await renderQRCodeSVG(payload);
+        pairingData.value = payload;
+        companion.hidden = false;
+        return;
+      }
       const paired = await api.pairSource(name);
       const base = `https://${current.hostname}:${current.port}`;
       credentialsName.textContent = paired.name;
       token.value = paired.token;
       ticketUrl.value = `${base}/v1/sync-ticket`;
       syncUrl.value = `${base}/v1/sync-text`;
-      const qrPayload = JSON.stringify({
-        host: current.hostname,
-        port: current.port,
-        list: paired.name,
-        token: paired.token,
-      });
-      qrContainer.innerHTML = renderQRCodeSVG(qrPayload);
       credentials.hidden = false;
       pairList.value = '';
       token.focus();
       token.select();
     });
   });
-  for (const input of [certificatePath, token, ticketUrl, syncUrl]) {
+  for (const input of [certificatePath, pairingData, token, ticketUrl, syncUrl]) {
     input.addEventListener('focus', () => input.select());
   }
   migrate.addEventListener('click', () => void run(async () => {

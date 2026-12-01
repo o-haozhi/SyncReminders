@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, State, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use uuid::Uuid;
 mod sync_integration;
-use sync_integration::{accept_sync_links, configure_sync, migrate_v2, pair_source, revoke_source, sync_settings};
+use sync_integration::{accept_sync_links, configure_sync, migrate_v2, pair_source, issue_companion_pairing, revoke_source, sync_settings};
 
 struct Assignments(Mutex<Result<Store, String>>);
 
@@ -155,7 +155,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             snapshot, save, organize, set_submitted, delete_assignment, preview_apple_reminders, import_apple_reminders,
             dismiss_reminders, autostart_status, set_autostart,
-            accept_sync_links, configure_sync, migrate_v2, pair_source, revoke_source, sync_settings
+            accept_sync_links, configure_sync, migrate_v2, pair_source, issue_companion_pairing, revoke_source, sync_settings
         ])
         .setup(|app| {
             let local_data = app.path().local_data_dir()?;
