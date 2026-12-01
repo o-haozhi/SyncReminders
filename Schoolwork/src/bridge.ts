@@ -304,7 +304,7 @@ function taskDetails(raw: unknown): TaskDetails {
       return { title: text(task.title, 'subtask title'), completed: boolean(task.completed, 'subtask completion') };
     }),
     recurrence: recurrenceRule(details.recurrence),
-    seriesId: optionalId(details.seriesId),
+    seriesId: optionalId(details.seriesId ?? null),
     anchorDate: details.anchorDate ? date(details.anchorDate) : null,
     earlyAlert: earlyAlert(details.earlyAlert),
   };

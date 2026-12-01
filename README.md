@@ -77,6 +77,14 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 ---
 
+## 🌿 Branching & Build Governance Rules
+
+1. **One Canonical Build**: Do not compile or distribute different divergent versions of the build (e.g. ad-hoc fix binaries). Maintain one canonical build on the `main` branch in the Git repository.
+2. **Branch-Driven Phase Development**: Develop all new phases and features in dedicated Git branches (e.g., `phase-4c`, `phase-4d`).
+3. **Verification Before Merge**: Phase branches may only be merged into `main` after their acceptance criteria, automated test suites, and manual verification checks have passed and received approval.
+
+---
+
 ## 🚀 Getting Started
 
 ### 1. Running the iOS Companion App
