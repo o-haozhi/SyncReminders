@@ -45,3 +45,22 @@ target/
 .env
 .env.local
 Thumbs.db
+
+# Local Agent plans, rules, states, and review records
+*PLAN*.md
+*plan*.md
+*RULES*.md
+*rules*.md
+*DECISION*.md
+*decision*.md
+*STATE*.md
+*state*.md
+*REVIEW*.md
+*review*.md
+*ROADMAP*.md
+*roadmap*.md
+*AGENT*.md
+*agent*.md
+.claude/
+.codex/
+AGENTS.md
