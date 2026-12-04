@@ -69,6 +69,10 @@ public actor EventKitService {
         guard let calendar = calendars.first(where: { $0.title == listName }) else {
             return ([], false)
         }
+        guard calendar.allowsContentModifications else {
+            return ([], false)
+            return ([], false)
+        }
         
         let predicate = eventStore.predicateForReminders(in: [calendar])
         

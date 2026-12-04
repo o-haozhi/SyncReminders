@@ -3,8 +3,8 @@ use regex::Regex;
 use schoolwork_core::SyncItem;
 use std::sync::LazyLock;
 
-const FIELDS: [&str; 11] = [
-    "title", "list", "due", "completed", "created", "notes", "flag", "priority", "tags", "parent",
+const FIELDS: [&str; 12] = [
+    "id", "title", "list", "due", "completed", "created", "notes", "flag", "priority", "tags", "parent",
     "subtask",
 ];
 const MONTHS: [&str; 12] = [
@@ -62,8 +62,16 @@ fn boolean(text: &str) -> Option<bool> {
 }
 
 fn item(row: &[String], list_name: &str) -> Result<SyncItem, &'static str> {
-    let [title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask] =
-        row else { return Err("incomplete_row") };
+    let (external_id, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask) = match row {
+        [id, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask] => {
+            let ext = id.trim();
+            (if ext.is_empty() { None } else { Some(ext.to_owned()) }, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask)
+        }
+        [title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask] => {
+            (None, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask)
+        }
+        _ => return Err("incomplete_row"),
+    };
     if list.trim() != list_name || !parent.trim().is_empty() || title.trim().is_empty() {
         return Err("wrong_list_or_missing_title");
     }
@@ -75,6 +83,7 @@ fn item(row: &[String], list_name: &str) -> Result<SyncItem, &'static str> {
         .map(str::to_owned).collect();
     let (due_date, due_time) = deadline(due, &tags).ok_or("invalid_due_date")?;
     Ok(SyncItem {
+        external_id,
         created_at: created_at(creation).ok_or("invalid_creation_date")?,
         title: title.trim().to_owned(),
         due_date,
@@ -109,6 +118,9 @@ pub fn parse(text: &str, list_name: &str, count: usize) -> Result<Vec<SyncItem>,
         };
         if let Some((key, value)) = line.trim_start().split_once(':') {
             if FIELDS.contains(&key) {
+                if row.is_empty() && key == "title" {
+                    row.push(String::new()); // No ID provided, insert empty slot
+                }
                 if FIELDS.get(row.len()) != Some(&key) {
                     return Err("unexpected_export_field");
                 }

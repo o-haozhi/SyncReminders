@@ -11,6 +11,7 @@ const MAX_ITEMS: usize = 5_000;
 pub struct SyncBatch {
     pub source_id: Uuid,
     pub list_name: String,
+    pub calendar_id: Option<String>,
     pub delivery_id: String,
     pub sequence: u64,
     pub digest: String,
@@ -19,6 +20,7 @@ pub struct SyncBatch {
 
 #[derive(Clone, Debug)]
 pub struct SyncItem {
+    pub external_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub title: String,
     pub due_date: Option<NaiveDate>,
@@ -46,6 +48,8 @@ pub struct AppleDetails {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct AppleSource {
     pub(super) source_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) external_id: Option<String>,
     created_at: DateTime<Utc>,
     pub(super) details: AppleDetails,
 }
@@ -313,31 +317,46 @@ impl Store {
         }
         let mut next = self.data.clone();
         let legacy = preview.links.into_iter().map(|link| (link.id, link.created_at)).collect::<HashMap<_, _>>();
-        let mut incoming = batch.items.iter().map(|item| (item.created_at, item)).collect::<HashMap<_, _>>();
+        let mut incoming_by_ext_id = HashMap::<String, &SyncItem>::new();
+        let mut incoming_by_timestamp = HashMap::<DateTime<Utc>, &SyncItem>::new();
+        for item in &batch.items {
+            if let Some(ref ext_id) = item.external_id {
+                incoming_by_ext_id.insert(ext_id.clone(), item);
+            }
+            incoming_by_timestamp.insert(item.created_at, item);
+        }
+        let mut matched_items = HashSet::<DateTime<Utc>>::new();
         let mut invalidate_startup = Vec::new();
         let mut receipt = SyncReceipt {
             ok: true, receipt: Uuid::new_v4(), delivery_id: batch.delivery_id.clone(),
             added: 0, updated: 0, unchanged: 0, deleted: 0,
         };
         next.assignments.retain_mut(|stored| {
-            let timestamp = if let Some(source) = stored.apple.as_ref() {
-                if source.source_id != batch.source_id { return true; }
-                source.created_at
-            } else if let Some(timestamp) = legacy.get(&stored.id) {
-                *timestamp
+            let Some(source) = stored.apple.as_mut() else { return true; };
+            if source.source_id != batch.source_id { return true; }
+            let item = if let Some(ref ext_id) = source.external_id {
+                incoming_by_ext_id.get(ext_id).copied()
+            } else if let Some(item) = incoming_by_timestamp.get(&source.created_at).copied() {
+                // Baseline linking: bind external_id to existing Windows record
+                source.external_id = item.external_id.clone();
+                Some(item)
             } else {
-                return true;
+                None
             };
-            let Some(item) = incoming.remove(&timestamp) else {
+            let Some(item) = item else {
                 receipt.deleted += 1;
                 invalidate_startup.push(stored.id);
                 return false;
             };
+            matched_items.insert(item.created_at);
             let details = item.draft(&stored.details.course, stored.details.reminders);
-            let source = AppleSource {
-                source_id: batch.source_id, created_at: item.created_at, details: item.metadata(&batch.list_name),
+            let updated_source = AppleSource {
+                source_id: batch.source_id,
+                external_id: source.external_id.clone(),
+                created_at: item.created_at,
+                details: item.metadata(&batch.list_name),
             };
-            if stored.details == details && stored.submitted == item.completed && stored.apple.as_ref() == Some(&source) {
+            if stored.details == details && stored.submitted == item.completed && stored.apple.as_ref() == Some(&updated_source) {
                 receipt.unchanged += 1;
                 return true;
             }
@@ -345,7 +364,7 @@ impl Store {
             let completion_changed = stored.submitted != item.completed;
             stored.details = details;
             stored.submitted = item.completed;
-            stored.apple = Some(source);
+            stored.apple = Some(updated_source);
             stored.reminder_source = None;
             if deadline_changed {
                 stored.dismissed.clear();
@@ -357,7 +376,7 @@ impl Store {
             receipt.updated += 1;
             true
         });
-        for item in batch.items.iter().filter(|item| incoming.contains_key(&item.created_at)) {
+        for item in batch.items.iter().filter(|item| !matched_items.contains(&item.created_at)) {
             let mut added = Assignment {
                 id: Uuid::new_v4(),
                 details: item.draft("", ReminderChoice::Both),
@@ -365,7 +384,10 @@ impl Store {
                 dismissed: HashSet::new(),
                 reminder_source: None,
                 apple: Some(AppleSource {
-                    source_id: batch.source_id, created_at: item.created_at, details: item.metadata(&batch.list_name),
+                    source_id: batch.source_id,
+                    external_id: item.external_id.clone(),
+                    created_at: item.created_at,
+                    details: item.metadata(&batch.list_name),
                 }),
                 extra: Default::default(),
             };

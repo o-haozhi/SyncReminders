@@ -285,7 +285,7 @@ public final class SchoolworkClient: Sendable {
         let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         
         for item in items {
-            lines.append("---")
+            lines.append("---\n   id: \(item.id)")
             lines.append("   title: \(item.title.trimmingCharacters(in: .whitespacesAndNewlines))")
             lines.append("   list: \(listName.trimmingCharacters(in: .whitespacesAndNewlines))")
             
