@@ -145,10 +145,12 @@ public struct ContentView: View {
                     Toggle("", isOn: Binding(
                         get: { config.isTwoWay },
                         set: { enabled in
-                            do {
-                                try syncManager.setTwoWayOptIn(enabled)
-                            } catch {
-                                syncManager.setErrorMessage(error.localizedDescription)
+                            Task {
+                                do {
+                                    try await syncManager.setTwoWayOptIn(enabled)
+                                } catch {
+                                    syncManager.setErrorMessage(error.localizedDescription)
+                                }
                             }
                         }
                     ))

@@ -17,6 +17,18 @@ public struct PairingConfig: Codable, Hashable, Sendable {
     public var receiverCertificate: Data?
     public var lastSyncDate: Date?
     public var lastDeliveryId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case host
+        case port
+        case listName
+        case calendarId
+        case isTwoWay
+        case pairingToken
+        case receiverCertificate
+        case lastSyncDate
+        case lastDeliveryId
+    }
     
     public init(
         host: String,
@@ -25,7 +37,7 @@ public struct PairingConfig: Codable, Hashable, Sendable {
         calendarId: String? = nil,
         isTwoWay: Bool = false,
         pairingToken: String,
-        receiverCertificate: Data,
+        receiverCertificate: Data? = nil,
         lastSyncDate: Date? = nil,
         lastDeliveryId: String? = nil
     ) {
@@ -38,6 +50,19 @@ public struct PairingConfig: Codable, Hashable, Sendable {
         self.receiverCertificate = receiverCertificate
         self.lastSyncDate = lastSyncDate
         self.lastDeliveryId = lastDeliveryId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.host = try container.decode(String.self, forKey: .host)
+        self.port = try container.decode(Int.self, forKey: .port)
+        self.listName = try container.decode(String.self, forKey: .listName)
+        self.calendarId = try container.decodeIfPresent(String.self, forKey: .calendarId)
+        self.isTwoWay = try container.decodeIfPresent(Bool.self, forKey: .isTwoWay) ?? false
+        self.pairingToken = try container.decode(String.self, forKey: .pairingToken)
+        self.receiverCertificate = try container.decodeIfPresent(Data.self, forKey: .receiverCertificate)
+        self.lastSyncDate = try container.decodeIfPresent(Date.self, forKey: .lastSyncDate)
+        self.lastDeliveryId = try container.decodeIfPresent(String.self, forKey: .lastDeliveryId)
     }
     
     public var baseURL: URL? {

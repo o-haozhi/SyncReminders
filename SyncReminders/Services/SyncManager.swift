@@ -121,7 +121,7 @@ public final class SyncManager: ObservableObject {
         self.pairingConfig = config
     }
 
-    public func setTwoWayOptIn(_ enabled: Bool) throws {
+    public func setTwoWayOptIn(_ enabled: Bool) async throws {
         guard var config = pairingConfig else {
             throw NSError(domain: "SyncReminders", code: 30, userInfo: [NSLocalizedDescriptionKey: "No active pairing found."])
         }
@@ -131,12 +131,17 @@ public final class SyncManager: ObservableObject {
                     NSLocalizedDescriptionKey: "Multiple lists share the name \"\(config.listName)\" or the list is not bound. Please tap 'Switch' to select the specific list before enabling Two-Way Sync."
                 ])
             }
-            if let matchedList = availableLists.first(where: { $0.id == calId }) {
-                guard matchedList.isWritable else {
-                    throw NSError(domain: "SyncReminders", code: 32, userInfo: [
-                        NSLocalizedDescriptionKey: "List \"\(config.listName)\" is read-only. Two-Way Sync requires an Apple Reminders list that allows modifications."
-                    ])
-                }
+            let lists = await eventKit.fetchAvailableLists()
+            self.availableLists = lists
+            guard let matchedList = lists.first(where: { $0.id == calId }) else {
+                throw NSError(domain: "SyncReminders", code: 33, userInfo: [
+                    NSLocalizedDescriptionKey: "List \"\(config.listName)\" could not be verified in Apple Reminders. Please select the list again."
+                ])
+            }
+            guard matchedList.isWritable else {
+                throw NSError(domain: "SyncReminders", code: 32, userInfo: [
+                    NSLocalizedDescriptionKey: "List \"\(config.listName)\" is read-only. Two-Way Sync requires an Apple Reminders list that allows modifications."
+                ])
             }
             config.isTwoWay = true
         } else {
@@ -184,28 +189,41 @@ public final class SyncManager: ObservableObject {
                 }
             }
             
-            // Fetch reminders from EventKit using bound calendarId when available
+            let isTwoWay = config.isTwoWay
+            if isTwoWay && (config.calendarId == nil || config.calendarId?.isEmpty == true) {
+                throw NSError(domain: "SyncReminders", code: 23, userInfo: [
+                    NSLocalizedDescriptionKey: "Multiple lists share the name \"\(config.listName)\" or the list is not bound. Please tap 'Switch' to bind the specific list before syncing two-way."
+                ])
+            }
+
+                        // Fetch reminders from EventKit using bound calendarId when available
             self.syncProgress = "Reading \"\(config.listName)\"…"
-            let (items, calendarFound, _) = await eventKit.fetchReminders(
+            let (items, calendarFound, isWritable) = await eventKit.fetchReminders(
                 in: config.listName,
                 calendarId: config.calendarId,
-                requireWritable: false
-            )
-            
+                requireWritable: isTwoWay
+                        )
+
             guard calendarFound else {
                 throw NSError(domain: "SyncReminders", code: 21, userInfo: [
                     NSLocalizedDescriptionKey: "List \"\(config.listName)\" was not found in Apple Reminders. To protect your Windows data, empty sync was prevented."
                 ])
             }
-            
-            // Send to Schoolwork PC
+
+            if isTwoWay && !isWritable {
+                throw NSError(domain: "SyncReminders", code: 22, userInfo: [
+                    NSLocalizedDescriptionKey: "List \"\(config.listName)\" is read-only and cannot be synced two-way. Please select a writable list or disable Two-Way Sync."
+                ])
+            }
+
+            // Send to Schoolwork PC: send calendarId only when two-way sync is opted in
             self.syncProgress = "Connecting to \(config.host)…"
             let summary = try await client.sendSync(
                 baseURL: baseURL,
                 pairingToken: config.pairingToken,
                 certificate: certificate,
                 listName: config.listName,
-                calendarId: config.calendarId,
+                calendarId: isTwoWay ? config.calendarId : nil,
                 items: items
             )
             

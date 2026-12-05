@@ -358,8 +358,8 @@ impl Store {
             if source.sequence >= batch.sequence {
                 return Err("stale_delivery".into());
             }
-            if let (Some(bound_cal), Some(incoming_cal)) = (source.calendar_id.as_deref(), batch.calendar_id.as_deref()) {
-                if bound_cal != incoming_cal {
+            if let Some(bound_cal) = source.calendar_id.as_deref() {
+                if batch.calendar_id.as_deref() != Some(bound_cal) {
                     return Err("calendar_mismatch".into());
                 }
             }
