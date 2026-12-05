@@ -114,9 +114,7 @@ public final class SyncManager: ObservableObject {
         guard var config = pairingConfig else { return }
         config.listName = list.title
         config.calendarId = list.id
-        if !list.isWritable && config.isTwoWay {
-            config.isTwoWay = false
-        }
+        config.isTwoWay = false
         try keychain.savePairingConfig(config)
         self.pairingConfig = config
     }
@@ -216,14 +214,14 @@ public final class SyncManager: ObservableObject {
                 ])
             }
 
-            // Send to Schoolwork PC: send calendarId only when two-way sync is opted in
+            // Send to Schoolwork PC: keep bound calendarId so one-way sync continues working after two-way opt-out
             self.syncProgress = "Connecting to \(config.host)…"
             let summary = try await client.sendSync(
                 baseURL: baseURL,
                 pairingToken: config.pairingToken,
                 certificate: certificate,
                 listName: config.listName,
-                calendarId: isTwoWay ? config.calendarId : nil,
+                calendarId: config.calendarId,
                 items: items
             )
             
