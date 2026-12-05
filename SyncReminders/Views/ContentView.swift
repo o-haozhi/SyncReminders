@@ -32,7 +32,9 @@ public struct ContentView: View {
                     syncActionCard
                     
                     // Last Sync Receipt Summary
-                    if let result = syncManager.lastResult {
+                    if let result = syncManager.lastResult,
+                       result.pairingToken == syncManager.pairingConfig?.pairingToken,
+                       result.calendarId == syncManager.pairingConfig?.calendarId {
                         lastSyncCard(result)
                     }
                     

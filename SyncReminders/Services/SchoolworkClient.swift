@@ -11,6 +11,8 @@ import Security
 public struct SyncResultSummary: Codable, Hashable, Sendable {
     public let ok: Bool
     public let deliveryId: String
+    public let pairingToken: String
+    public let calendarId: String?
     public let added: Int
     public let updated: Int
     public let unchanged: Int
@@ -21,6 +23,8 @@ public struct SyncResultSummary: Codable, Hashable, Sendable {
     public init(
         ok: Bool,
         deliveryId: String,
+        pairingToken: String = "",
+        calendarId: String? = nil,
         added: Int,
         updated: Int,
         unchanged: Int,
@@ -30,6 +34,8 @@ public struct SyncResultSummary: Codable, Hashable, Sendable {
     ) {
         self.ok = ok
         self.deliveryId = deliveryId
+        self.pairingToken = pairingToken
+        self.calendarId = calendarId
         self.added = added
         self.updated = updated
         self.unchanged = unchanged
@@ -244,6 +250,8 @@ public final class SchoolworkClient: Sendable {
         return SyncResultSummary(
             ok: true,
             deliveryId: deliveryId,
+            pairingToken: pairingToken,
+            calendarId: calendarId,
             added: added,
             updated: updated,
             unchanged: unchanged,

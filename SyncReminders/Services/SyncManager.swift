@@ -108,6 +108,7 @@ public final class SyncManager: ObservableObject {
                                                                code: payload.code, certificate: payload.certificate)
         try keychain.savePairingConfig(config)
         self.pairingConfig = config
+        self.lastResult = nil
     }
 
     public func setPairedList(_ list: ReminderListInfo) throws {
@@ -119,10 +120,14 @@ public final class SyncManager: ObservableObject {
                 NSLocalizedDescriptionKey: "List \"\(list.title)\" does not match the paired Windows list \"\(config.listName)\". To sync a different list, please generate a new pairing QR code in Schoolwork on PC."
             ])
         }
+        if config.calendarId == list.id {
+            return
+        }
         config.calendarId = list.id
         config.isTwoWay = false
         try keychain.savePairingConfig(config)
         self.pairingConfig = config
+        self.lastResult = nil
     }
 
     public func setTwoWayOptIn(_ enabled: Bool) async throws {
@@ -231,14 +236,17 @@ public final class SyncManager: ObservableObject {
                 items: items
             )
             
-            // Update state: preserve any configuration changes (such as opt-out) made while sync was running
-            if var currentConfig = self.pairingConfig, currentConfig.pairingToken == config.pairingToken {
+            // Update state: preserve any configuration changes (such as opt-out) made while sync was running.
+            // Show a sync receipt only for the pairing and calendar that produced it.
+            if var currentConfig = self.pairingConfig,
+               currentConfig.pairingToken == config.pairingToken,
+               currentConfig.calendarId == config.calendarId {
                 currentConfig.lastSyncDate = Date()
                 currentConfig.lastDeliveryId = summary.deliveryId
                 try? keychain.savePairingConfig(currentConfig)
                 self.pairingConfig = currentConfig
+                self.lastResult = summary
             }
-            self.lastResult = summary
             self.syncProgress = "Done"
             
         } catch {
