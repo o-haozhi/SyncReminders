@@ -123,6 +123,11 @@ public final class SyncManager: ObservableObject {
         if config.calendarId == list.id {
             return
         }
+        if let establishedId = config.calendarId, !establishedId.isEmpty {
+            throw NSError(domain: "SyncReminders", code: 35, userInfo: [
+                NSLocalizedDescriptionKey: "This pairing is already bound to a specific Apple Reminders list. To switch to a different list with the same name, please generate a fresh pairing QR code in Schoolwork on PC to rebind."
+            ])
+        }
         config.calendarId = list.id
         config.isTwoWay = false
         try keychain.savePairingConfig(config)
