@@ -111,8 +111,14 @@ public final class SyncManager: ObservableObject {
     }
 
     public func setPairedList(_ list: ReminderListInfo) throws {
-        guard var config = pairingConfig else { return }
-        config.listName = list.title
+        guard var config = pairingConfig else {
+            throw NSError(domain: "SyncReminders", code: 30, userInfo: [NSLocalizedDescriptionKey: "No active pairing found."])
+        }
+        guard list.title.trimmingCharacters(in: .whitespacesAndNewlines) == config.listName else {
+            throw NSError(domain: "SyncReminders", code: 34, userInfo: [
+                NSLocalizedDescriptionKey: "List \"\(list.title)\" does not match the paired Windows list \"\(config.listName)\". To sync a different list, please generate a new pairing QR code in Schoolwork on PC."
+            ])
+        }
         config.calendarId = list.id
         config.isTwoWay = false
         try keychain.savePairingConfig(config)
@@ -225,12 +231,13 @@ public final class SyncManager: ObservableObject {
                 items: items
             )
             
-            // Update state
-            var updatedConfig = config
-            updatedConfig.lastSyncDate = Date()
-            updatedConfig.lastDeliveryId = summary.deliveryId
-            try? keychain.savePairingConfig(updatedConfig)
-            self.pairingConfig = updatedConfig
+            // Update state: preserve any configuration changes (such as opt-out) made while sync was running
+            if var currentConfig = self.pairingConfig, currentConfig.pairingToken == config.pairingToken {
+                currentConfig.lastSyncDate = Date()
+                currentConfig.lastDeliveryId = summary.deliveryId
+                try? keychain.savePairingConfig(currentConfig)
+                self.pairingConfig = currentConfig
+            }
             self.lastResult = summary
             self.syncProgress = "Done"
             
