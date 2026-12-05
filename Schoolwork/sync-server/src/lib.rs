@@ -104,6 +104,8 @@ struct TicketRequest {
 struct SyncRequest {
     list_name: String,
     pairing_token: String,
+    #[serde(default)]
+    calendar_id: Option<String>,
     delivery_id: Uuid,
     count: usize,
     export: String,
@@ -330,6 +332,7 @@ impl Service {
         let result = handle(SyncBatch {
             source_id: source.id,
             list_name: source.name.clone(),
+            calendar_id: request.calendar_id,
             delivery_id: ticket.id.to_string(),
             sequence: ticket.sequence,
             digest: fingerprint,

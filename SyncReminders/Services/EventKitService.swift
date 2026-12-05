@@ -64,14 +64,20 @@ public actor EventKitService {
         }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
     
-    public func fetchReminders(in listName: String) async -> (items: [ExtractedReminderItem], calendarFound: Bool) {
+    public func fetchReminders(in listName: String, calendarId: String? = nil, requireWritable: Bool = false) async -> (items: [ExtractedReminderItem], calendarFound: Bool, isWritable: Bool) {
         let calendars = eventStore.calendars(for: .reminder)
-        guard let calendar = calendars.first(where: { $0.title == listName }) else {
-            return ([], false)
+        let calendar: EKCalendar?
+        if let calendarId = calendarId, let matched = calendars.first(where: { $0.calendarIdentifier == calendarId }) {
+            calendar = matched
+        } else {
+            calendar = calendars.first(where: { $0.title == listName })
         }
-        guard calendar.allowsContentModifications else {
-            return ([], false)
-            return ([], false)
+        guard let calendar = calendar else {
+            return ([], false, false)
+        }
+        let isWritable = calendar.allowsContentModifications
+        if requireWritable && !isWritable {
+            return ([], true, false)
         }
         
         let predicate = eventStore.predicateForReminders(in: [calendar])
@@ -105,7 +111,7 @@ public actor EventKitService {
             )
         }
         
-        return (extracted, true)
+        return (extracted, true, isWritable)
     }
     
     private func extractTags(from text: String) -> [String] {

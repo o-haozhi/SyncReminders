@@ -8,6 +8,7 @@ fn now() -> NaiveDateTime {
 
 fn item(title: &str, seconds: i64) -> SyncItem {
     SyncItem {
+        external_id: None,
         created_at: DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap(),
         title: title.into(), due_date: Some(now().date()), due_time: None,
         completed: false, notes: "test note".into(), flagged: true, priority: "low".into(),
@@ -17,7 +18,9 @@ fn item(title: &str, seconds: i64) -> SyncItem {
 
 fn batch(source_id: Uuid, list_name: &str, sequence: u64, items: Vec<SyncItem>) -> SyncBatch {
     SyncBatch {
-        source_id, list_name: list_name.into(), delivery_id: format!("delivery-{sequence}"),
+        source_id, list_name: list_name.into(),
+        calendar_id: None,
+        delivery_id: format!("delivery-{sequence}"),
         sequence, digest: format!("{sequence:064x}"), items,
     }
 }

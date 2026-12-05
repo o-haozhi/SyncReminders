@@ -31,9 +31,12 @@ fn add_group(store: &mut Store, name: &str) -> Uuid {
 
 fn batch(source_id: Uuid, sequence: u64) -> SyncBatch {
     SyncBatch {
-        source_id, list_name: "iPhone list".into(), delivery_id: format!("delivery-{sequence}"),
+        source_id, list_name: "iPhone list".into(),
+        calendar_id: None,
+        delivery_id: format!("delivery-{sequence}"),
         sequence, digest: format!("{sequence:064x}"),
         items: vec![SyncItem {
+            external_id: None,
             created_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
             title: "Source reminder".into(), due_date: None, due_time: None,
             completed: false, notes: "Apple notes".into(), flagged: true, priority: "high".into(),

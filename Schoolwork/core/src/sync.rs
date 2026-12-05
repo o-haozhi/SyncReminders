@@ -317,49 +317,83 @@ impl Store {
         }
         let mut next = self.data.clone();
         let legacy = preview.links.into_iter().map(|link| (link.id, link.created_at)).collect::<HashMap<_, _>>();
-        let mut incoming_by_ext_id = HashMap::<String, &SyncItem>::new();
-        let mut incoming_by_timestamp = HashMap::<DateTime<Utc>, &SyncItem>::new();
-        for item in &batch.items {
+        let mut incoming_by_ext_id = HashMap::<&str, usize>::new();
+        let mut incoming_by_timestamp = HashMap::<DateTime<Utc>, usize>::new();
+        for (idx, item) in batch.items.iter().enumerate() {
             if let Some(ref ext_id) = item.external_id {
-                incoming_by_ext_id.insert(ext_id.clone(), item);
+                incoming_by_ext_id.insert(ext_id.as_str(), idx);
             }
-            incoming_by_timestamp.insert(item.created_at, item);
+            incoming_by_timestamp.insert(item.created_at, idx);
         }
-        let mut matched_items = HashSet::<DateTime<Utc>>::new();
+
+        let mut stored_matches = HashMap::<Uuid, usize>::new();
+        let mut matched_incoming = HashMap::<usize, Uuid>::new();
+
+        for stored in &next.assignments {
+            let (stored_time, stored_ext_id) = if let Some(source) = stored.apple.as_ref() {
+                if source.source_id != batch.source_id { continue; }
+                (source.created_at, source.external_id.as_deref())
+            } else if let Some(&timestamp) = legacy.get(&stored.id) {
+                (timestamp, None)
+            } else {
+                continue;
+            };
+
+            let match_by_id = stored_ext_id.and_then(|id| incoming_by_ext_id.get(id).copied());
+            let match_by_time = incoming_by_timestamp.get(&stored_time).copied();
+
+            let matched_idx = match (match_by_id, match_by_time) {
+                (Some(i), Some(j)) if i == j => Some(i),
+                (Some(_), Some(_)) => return Err("ambiguous_identity".into()),
+                (Some(i), None) => Some(i),
+                (None, Some(j)) => Some(j),
+                (None, None) => None,
+            };
+
+            if let Some(idx) = matched_idx {
+                if matched_incoming.insert(idx, stored.id).is_some() {
+                    return Err("ambiguous_identity".into()),
+                }
+                stored_matches.insert(stored.id, idx);
+            }
+        }
+
         let mut invalidate_startup = Vec::new();
         let mut receipt = SyncReceipt {
             ok: true, receipt: Uuid::new_v4(), delivery_id: batch.delivery_id.clone(),
             added: 0, updated: 0, unchanged: 0, deleted: 0,
         };
+
         next.assignments.retain_mut(|stored| {
-            let Some(source) = stored.apple.as_mut() else { return true; };
-            if source.source_id != batch.source_id { return true; }
-            let item = if let Some(ref ext_id) = source.external_id {
-                incoming_by_ext_id.get(ext_id).copied()
-            } else if let Some(item) = incoming_by_timestamp.get(&source.created_at).copied() {
-                // Baseline linking: bind external_id to existing Windows record
-                source.external_id = item.external_id.clone();
-                Some(item)
-            } else {
-                None
-            };
-            let Some(item) = item else {
+            let is_this_source = stored.apple.as_ref().is_some_and(|a| a.source_id == batch.source_id);
+            let is_legacy = legacy.contains_key(&stored.id);
+            if !is_this_source && !is_legacy {
+                return true;
+            }
+
+            let Some(&idx) = stored_matches.get(&stored.id) else {
                 receipt.deleted += 1;
                 invalidate_startup.push(stored.id);
                 return false;
             };
-            matched_items.insert(item.created_at);
+
+            let item = &batch.items[idx];
             let details = item.draft(&stored.details.course, stored.details.reminders);
+            let external_id = item.external_id.clone().or_else(|| {
+                stored.apple.as_ref().and_then(|a| a.external_id.clone())
+            });
             let updated_source = AppleSource {
                 source_id: batch.source_id,
-                external_id: source.external_id.clone(),
+                external_id,
                 created_at: item.created_at,
                 details: item.metadata(&batch.list_name),
             };
+
             if stored.details == details && stored.submitted == item.completed && stored.apple.as_ref() == Some(&updated_source) {
                 receipt.unchanged += 1;
                 return true;
             }
+
             let deadline_changed = stored.details.deadline() != details.deadline();
             let completion_changed = stored.submitted != item.completed;
             stored.details = details;
@@ -376,7 +410,9 @@ impl Store {
             receipt.updated += 1;
             true
         });
-        for item in batch.items.iter().filter(|item| !matched_items.contains(&item.created_at)) {
+
+        for (idx, item) in batch.items.iter().enumerate() {
+            if !matched_incoming.contains_key(&idx) {
             let mut added = Assignment {
                 id: Uuid::new_v4(),
                 details: item.draft("", ReminderChoice::Both),
