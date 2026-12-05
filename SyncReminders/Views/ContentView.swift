@@ -129,6 +129,37 @@ public struct ContentView: View {
                             .cornerRadius(8)
                     }
                 }
+
+                Divider()
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Two-Way Sync (Beta)")
+                            .font(.subheadline)
+                            .fontWeight(.semibold)
+                        Text(config.isTwoWay ? "Edits sync between iPhone and PC" : "One-way sync from iPhone to PC")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { config.isTwoWay },
+                        set: { enabled in
+                            do {
+                                try syncManager.setTwoWayOptIn(enabled)
+                            } catch {
+                                syncManager.setErrorMessage(error.localizedDescription)
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                }
+
+                if config.calendarId == nil {
+                    Text("Multiple lists share this name. Tap 'Switch' to choose which specific list to bind.")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                }
                 
                 HStack {
                     Label(config.host, systemImage: "desktopcomputer")

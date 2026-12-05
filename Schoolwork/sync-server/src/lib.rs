@@ -340,6 +340,7 @@ impl Service {
         }).map_err(|error| match error.as_str() {
             "link_review_required" => Reject(409, "link_review_required"),
             "link_preview_stale" => Reject(409, "link_preview_stale"),
+            "calendar_mismatch" => Reject(409, "calendar_mismatch"),
             "delivery_conflict" => Reject(409, "delivery_conflict"),
             "stale_delivery" => Reject(409, "stale_delivery"),
             "ambiguous_identity" => Reject(409, "ambiguous_identity"),

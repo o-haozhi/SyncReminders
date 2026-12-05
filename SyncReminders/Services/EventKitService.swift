@@ -60,7 +60,12 @@ public actor EventKitService {
                 let b = Float(components[2])
                 return String(format: "#%02lX%02lX%02lX", lroundf(r * 255), lroundf(g * 255), lroundf(b * 255))
             }
-            return ReminderListInfo(id: calendar.calendarIdentifier, title: calendar.title, colorHex: hex)
+            return ReminderListInfo(
+                id: calendar.calendarIdentifier,
+                title: calendar.title,
+                colorHex: hex,
+                isWritable: calendar.allowsContentModifications
+            )
         }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
     
@@ -71,7 +76,8 @@ public actor EventKitService {
             // When bound to a calendarId, look up strictly by that ID to prevent collision across lists with identical titles
             calendar = calendars.first(where: { $0.calendarIdentifier == calendarId })
         } else {
-            calendar = calendars.first(where: { $0.title == listName })
+            let matching = calendars.filter { $0.title == listName }
+            calendar = matching.count == 1 ? matching.first : nil
         }
         guard let calendar = calendar else {
             return ([], false, false)

@@ -228,3 +228,47 @@ fn calendar_id_binding_rejects_mismatched_calendar() {
     mismatch_batch.calendar_id = Some("cal-uuid-2".into());
     assert_eq!(store.apply_sync(mismatch_batch, now()).unwrap_err(), "calendar_mismatch");
 }
+
+#[test]
+fn bound_source_rejects_name_only_snapshot_and_preserves_windows_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path.clone()).unwrap();
+
+    // 1. Explicitly enroll source with bound calendar ID
+    let mut first_batch = batch(source, "Biology", 1, vec![item("Task A", 0), item("Task B", 1)]);
+    first_batch.calendar_id = Some("cal-bound".into());
+    assert_eq!(store.apply_sync(first_batch, now()).unwrap().added, 2);
+    assert_eq!(store.data.assignments.len(), 2);
+
+    // 2. An older client or legacy snapshot arrives without calendar_id (name-only) and missing Task B
+    let name_only_batch = batch(source, "Biology", 2, vec![item("Task A", 0)]);
+    // Must be rejected with calendar_mismatch
+    assert_eq!(store.apply_sync(name_only_batch, now()).unwrap_err(), "calendar_mismatch");
+
+    // 3. Verify Windows records were NOT deleted
+    assert_eq!(store.data.assignments.len(), 2);
+    assert!(store.data.assignments.iter().any(|item| item.details.title == "Task B"));
+}
+
+#[test]
+fn one_way_source_without_calendar_id_retains_legacy_behavior() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path.clone()).unwrap();
+
+    // One-way source sync without calendar_id
+    let first_batch = batch(source, "Biology", 1, vec![item("Task A", 0), item("Task B", 1)]);
+    assert_eq!(store.apply_sync(first_batch, now()).unwrap().added, 2);
+    assert_eq!(store.data.assignments.len(), 2);
+
+    // One-way source missing Task B: deletes Task B per existing complete-snapshot rules
+    let second_batch = batch(source, "Biology", 2, vec![item("Task A", 0)]);
+    let receipt = store.apply_sync(second_batch, now()).unwrap();
+    assert_eq!(receipt.deleted, 1);
+    assert_eq!(store.data.assignments.len(), 1);
+    assert_eq!(store.data.assignments[0].details.title, "Task A");
+}
+

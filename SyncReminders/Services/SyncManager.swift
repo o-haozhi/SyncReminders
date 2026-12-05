@@ -81,15 +81,23 @@ public final class SyncManager: ObservableObject {
             throw SchoolworkClientError.invalidPairingCode
         }
 
-        // Lookup matching list to bind calendarId if available
+        // Lookup matching lists by title
         let lists = await eventKit.fetchAvailableLists()
-        let matchingList = lists.first(where: { $0.title == payload.list })
+        let matchingLists = lists.filter { $0.title == payload.list }
+
+        let boundCalendarId: String?
+        if matchingLists.count == 1 {
+            boundCalendarId = matchingLists[0].id
+        } else {
+            boundCalendarId = nil
+        }
 
         var config = PairingConfig(
             host: payload.host,
             port: payload.port,
             listName: payload.list,
-            calendarId: matchingList?.id,
+            calendarId: boundCalendarId,
+            isTwoWay: false,
             pairingToken: payload.code,
             receiverCertificate: payload.certificate
         )
@@ -106,8 +114,40 @@ public final class SyncManager: ObservableObject {
         guard var config = pairingConfig else { return }
         config.listName = list.title
         config.calendarId = list.id
+        if !list.isWritable && config.isTwoWay {
+            config.isTwoWay = false
+        }
         try keychain.savePairingConfig(config)
         self.pairingConfig = config
+    }
+
+    public func setTwoWayOptIn(_ enabled: Bool) throws {
+        guard var config = pairingConfig else {
+            throw NSError(domain: "SyncReminders", code: 30, userInfo: [NSLocalizedDescriptionKey: "No active pairing found."])
+        }
+        if enabled {
+            guard let calId = config.calendarId, !calId.isEmpty else {
+                throw NSError(domain: "SyncReminders", code: 31, userInfo: [
+                    NSLocalizedDescriptionKey: "Multiple lists share the name \"\(config.listName)\" or the list is not bound. Please tap 'Switch' to select the specific list before enabling Two-Way Sync."
+                ])
+            }
+            if let matchedList = availableLists.first(where: { $0.id == calId }) {
+                guard matchedList.isWritable else {
+                    throw NSError(domain: "SyncReminders", code: 32, userInfo: [
+                        NSLocalizedDescriptionKey: "List \"\(config.listName)\" is read-only. Two-Way Sync requires an Apple Reminders list that allows modifications."
+                    ])
+                }
+            }
+            config.isTwoWay = true
+        } else {
+            config.isTwoWay = false
+        }
+        try keychain.savePairingConfig(config)
+        self.pairingConfig = config
+    }
+
+    public func setErrorMessage(_ message: String?) {
+        self.errorMessage = message
     }
     
     public func unpair() {

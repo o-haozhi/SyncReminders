@@ -13,11 +13,13 @@ public struct ReminderListInfo: Identifiable, Hashable, Codable, Sendable {
     public let id: String // EKCalendar.calendarIdentifier
     public let title: String
     public let colorHex: String?
+    public let isWritable: Bool
     
-    public init(id: String, title: String, colorHex: String? = nil) {
+    public init(id: String, title: String, colorHex: String? = nil, isWritable: Bool = true) {
         self.id = id
         self.title = title
         self.colorHex = colorHex
+        self.isWritable = isWritable
     }
 }
 

@@ -42,6 +42,7 @@ public struct SyncResultSummary: Codable, Hashable, Sendable {
 public enum SchoolworkClientError: LocalizedError, Sendable {
     case invalidPairingCode
     case receiverIdentityMismatch
+    case calendarMismatch
     case invalidBaseURL
     case connectionFailed(String)
     case unauthorized // 401: bad token or list name mismatch
@@ -58,6 +59,8 @@ public enum SchoolworkClientError: LocalizedError, Sendable {
             return "This pairing code is invalid, expired, or already used. Generate a fresh QR code in Schoolwork."
         case .receiverIdentityMismatch:
             return "The receiver certificate does not match your paired Schoolwork PC."
+        case .calendarMismatch:
+            return "This list is bound to a different Apple Reminders list on PC. Please re-pair or select the matching list."
         case .invalidBaseURL:
             return "Invalid Schoolwork PC address or port."
         case .connectionFailed(let message):
@@ -269,6 +272,8 @@ public final class SchoolworkClient: Sendable {
                 throw SchoolworkClientError.emptyListUnverified
             } else if serverReason == "link_review_required" {
                 throw SchoolworkClientError.linkReviewRequired
+            } else if serverReason == "calendar_mismatch" {
+                throw SchoolworkClientError.calendarMismatch
             }
             throw SchoolworkClientError.serverUnavailable(code, serverReason)
         case 503:

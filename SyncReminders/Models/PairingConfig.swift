@@ -12,6 +12,7 @@ public struct PairingConfig: Codable, Hashable, Sendable {
     public var port: Int
     public var listName: String
     public var calendarId: String?
+    public var isTwoWay: Bool
     public var pairingToken: String
     public var receiverCertificate: Data?
     public var lastSyncDate: Date?
@@ -22,6 +23,7 @@ public struct PairingConfig: Codable, Hashable, Sendable {
         port: Int = 8443,
         listName: String,
         calendarId: String? = nil,
+        isTwoWay: Bool = false,
         pairingToken: String,
         receiverCertificate: Data,
         lastSyncDate: Date? = nil,
@@ -31,6 +33,7 @@ public struct PairingConfig: Codable, Hashable, Sendable {
         self.port = port
         self.listName = listName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.calendarId = calendarId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.isTwoWay = isTwoWay
         self.pairingToken = pairingToken.trimmingCharacters(in: .whitespacesAndNewlines)
         self.receiverCertificate = receiverCertificate
         self.lastSyncDate = lastSyncDate
