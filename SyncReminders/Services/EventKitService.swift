@@ -67,8 +67,9 @@ public actor EventKitService {
     public func fetchReminders(in listName: String, calendarId: String? = nil, requireWritable: Bool = false) async -> (items: [ExtractedReminderItem], calendarFound: Bool, isWritable: Bool) {
         let calendars = eventStore.calendars(for: .reminder)
         let calendar: EKCalendar?
-        if let calendarId = calendarId, let matched = calendars.first(where: { $0.calendarIdentifier == calendarId }) {
-            calendar = matched
+        if let calendarId = calendarId, !calendarId.isEmpty {
+            // When bound to a calendarId, look up strictly by that ID to prevent collision across lists with identical titles
+            calendar = calendars.first(where: { $0.calendarIdentifier == calendarId })
         } else {
             calendar = calendars.first(where: { $0.title == listName })
         }
@@ -96,7 +97,7 @@ public actor EventKitService {
             return ExtractedReminderItem(
                 id: rem.calendarItemIdentifier,
                 title: rem.title ?? "",
-                listName: listName,
+                listName: calendar.title,
                 creationDate: rem.creationDate,
                 dueDateComponents: rem.dueDateComponents,
                 isCompleted: rem.isCompleted,

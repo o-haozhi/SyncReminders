@@ -179,6 +179,7 @@ public final class SchoolworkClient: Sendable {
         pairingToken: String,
         certificate: Data,
         listName: String,
+        calendarId: String? = nil,
         items: [ExtractedReminderItem]
     ) async throws -> SyncResultSummary {
         let session = try makeSession(baseURL: baseURL, certificate: certificate)
@@ -213,13 +214,16 @@ public final class SchoolworkClient: Sendable {
         syncReq.httpMethod = "POST"
         syncReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         
-        let syncPayload: [String: Any] = [
+        var syncPayload: [String: Any] = [
             "list_name": listName,
             "pairing_token": pairingToken,
             "delivery_id": deliveryId,
             "count": items.count,
             "export": exportText
         ]
+        if let calId = calendarId, !calId.isEmpty {
+            syncPayload["calendar_id"] = calId
+        }
         syncReq.httpBody = try JSONSerialization.data(withJSONObject: syncPayload)
         
         let (syncData, syncHttp) = try await send(syncReq, using: session)

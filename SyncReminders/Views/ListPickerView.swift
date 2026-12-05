@@ -11,7 +11,7 @@ public struct ListPickerView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var syncManager: SyncManager
     
-    @State private var selectedList: String = ""
+    @State private var selectedListId: String = ""
     
     public init() {}
     
@@ -21,8 +21,8 @@ public struct ListPickerView: View {
                 Section {
                     ForEach(syncManager.availableLists) { list in
                         Button {
-                            selectedList = list.title
-                            try? syncManager.setPairedList(list.title)
+                            selectedListId = list.id
+                            try? syncManager.setPairedList(list)
                             dismiss()
                         } label: {
                             HStack {
@@ -35,7 +35,8 @@ public struct ListPickerView: View {
                                 
                                 Spacer()
                                 
-                                if list.title == (syncManager.pairingConfig?.listName ?? selectedList) {
+                                if list.id == (syncManager.pairingConfig?.calendarId ?? selectedListId)
+                                    || (syncManager.pairingConfig?.calendarId == nil && list.title == syncManager.pairingConfig?.listName) {
                                     Image(systemName: "checkmark")
                                         .foregroundColor(.accentColor)
                                         .fontWeight(.semibold)
@@ -59,7 +60,7 @@ public struct ListPickerView: View {
                 }
             }
             .onAppear {
-                selectedList = syncManager.pairingConfig?.listName ?? ""
+                selectedListId = syncManager.pairingConfig?.calendarId ?? ""
             }
         }
     }

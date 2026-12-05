@@ -151,7 +151,7 @@ public struct EventKitProbeView: View {
     
     private func runProbe() async {
         isLoading = true
-        let (items, found) = await EventKitService.shared.fetchReminders(in: selectedList)
+        let (items, found, _) = await EventKitService.shared.fetchReminders(in: selectedList)
         self.probedItems = items
         self.calendarFound = found
         self.isLoading = false

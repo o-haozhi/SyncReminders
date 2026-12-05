@@ -81,8 +81,18 @@ public final class SyncManager: ObservableObject {
             throw SchoolworkClientError.invalidPairingCode
         }
 
-        var config = PairingConfig(host: payload.host, port: payload.port, listName: payload.list,
-                                   pairingToken: payload.code, receiverCertificate: payload.certificate)
+        // Lookup matching list to bind calendarId if available
+        let lists = await eventKit.fetchAvailableLists()
+        let matchingList = lists.first(where: { $0.title == payload.list })
+
+        var config = PairingConfig(
+            host: payload.host,
+            port: payload.port,
+            listName: payload.list,
+            calendarId: matchingList?.id,
+            pairingToken: payload.code,
+            receiverCertificate: payload.certificate
+        )
         guard config.isValid, let baseURL = config.baseURL else {
             throw SchoolworkClientError.invalidPairingCode
         }
@@ -92,9 +102,10 @@ public final class SyncManager: ObservableObject {
         self.pairingConfig = config
     }
 
-    public func setPairedList(_ listName: String) throws {
+    public func setPairedList(_ list: ReminderListInfo) throws {
         guard var config = pairingConfig else { return }
-        config.listName = listName
+        config.listName = list.title
+        config.calendarId = list.id
         try keychain.savePairingConfig(config)
         self.pairingConfig = config
     }
@@ -133,9 +144,13 @@ public final class SyncManager: ObservableObject {
                 }
             }
             
-            // Fetch reminders from EventKit
+            // Fetch reminders from EventKit using bound calendarId when available
             self.syncProgress = "Reading \"\(config.listName)\"…"
-            let (items, calendarFound) = await eventKit.fetchReminders(in: config.listName)
+            let (items, calendarFound, _) = await eventKit.fetchReminders(
+                in: config.listName,
+                calendarId: config.calendarId,
+                requireWritable: false
+            )
             
             guard calendarFound else {
                 throw NSError(domain: "SyncReminders", code: 21, userInfo: [
@@ -150,6 +165,7 @@ public final class SyncManager: ObservableObject {
                 pairingToken: config.pairingToken,
                 certificate: certificate,
                 listName: config.listName,
+                calendarId: config.calendarId,
                 items: items
             )
             

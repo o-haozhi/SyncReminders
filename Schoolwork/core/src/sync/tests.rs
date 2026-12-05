@@ -175,3 +175,56 @@ fn migration_leaves_legacy_bytes_intact_if_a_source_or_destination_is_invalid() 
     assert!(!v3.exists());
     assert_eq!(fs::read(&legacy).unwrap(), original);
 }
+
+#[test]
+fn changed_eventkit_id_with_matching_timestamp_requires_link_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path.clone()).unwrap();
+
+    let mut first_item = item("Linked task", 0);
+    first_item.external_id = Some("ek-id-original".into());
+    let first_batch = batch(source, "Biology", 1, vec![first_item.clone()]);
+    assert_eq!(store.apply_sync(first_batch, now()).unwrap().added, 1);
+
+    // Verify item has original external_id
+    assert_eq!(store.data.assignments[0].apple.as_ref().unwrap().external_id.as_deref(), Some("ek-id-original"));
+
+    // Phone sends new EventKit ID for same timestamp (ID reassignment / replaced reminder)
+    let mut replaced_item = first_item.clone();
+    replaced_item.external_id = Some("ek-id-replacement".into());
+    replaced_item.title = "Replaced task title".into();
+    let second_batch = batch(source, "Biology", 2, vec![replaced_item.clone()]);
+
+    // Must NOT silently rebind or overwrite: requires explicit link review
+    let err = store.apply_sync(second_batch.clone(), now()).unwrap_err();
+    assert_eq!(err, "link_review_required");
+
+    // Preview shows proposed link without deleting or re-binding silently
+    let preview = store.preview_sync_links(&second_batch).unwrap();
+    assert_eq!(preview.links.len(), 1);
+    assert_eq!(preview.links[0].id, store.data.assignments[0].id);
+
+    // Approving the link review cleanly updates the external_id
+    let receipt = store.approve_sync_links(&second_batch, preview.revision, now()).unwrap();
+    assert_eq!(receipt.updated, 1);
+    assert_eq!(store.data.assignments[0].apple.as_ref().unwrap().external_id.as_deref(), Some("ek-id-replacement"));
+    assert_eq!(store.data.assignments[0].details.title, "Replaced task title");
+}
+
+#[test]
+fn calendar_id_binding_rejects_mismatched_calendar() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path.clone()).unwrap();
+
+    let mut first_batch = batch(source, "Biology", 1, vec![item("Task", 0)]);
+    first_batch.calendar_id = Some("cal-uuid-1".into());
+    assert_eq!(store.apply_sync(first_batch, now()).unwrap().added, 1);
+
+    let mut mismatch_batch = batch(source, "Biology", 2, vec![item("Task", 0)]);
+    mismatch_batch.calendar_id = Some("cal-uuid-2".into());
+    assert_eq!(store.apply_sync(mismatch_batch, now()).unwrap_err(), "calendar_mismatch");
+}
