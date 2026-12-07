@@ -962,7 +962,7 @@ function openEditor(item?: Assignment): void {
     message(appleEditNote, note);
   } else if (linked) {
     const hasPending = Boolean(item?.apple?.pendingFields && item.apple.pendingFields.length > 0);
-    message(appleEditNote, hasPending ? 'Saved on this PC. Pending sync.' : 'Two-way sync active. Edits to title or deadline will be synced on next connection.');
+    message(appleEditNote, hasPending ? 'Saved on this PC. Pending sync.' : 'Edits are saved on this PC.');
   } else {
     message(appleEditNote, null);
   }

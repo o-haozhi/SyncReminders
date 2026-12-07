@@ -336,7 +336,7 @@ impl Service {
         fingerprint_hasher.update(request.calendar_id.as_deref().unwrap_or("").as_bytes());
         fingerprint_hasher.update(&[0]);
         fingerprint_hasher.update(if request.two_way { b"1" } else { b"0" });
-        let fingerprint = format!("{:064x}", fingerprint_hasher.finalize());
+        let fingerprint: String = fingerprint_hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         let result = handle(SyncBatch {
             source_id: source.id,
             list_name: source.name.clone(),
