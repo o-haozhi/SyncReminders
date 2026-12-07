@@ -161,5 +161,19 @@ fn trusted_loopback_replay_stale_tickets_and_empty_gate() {
     drop(service);
     let service = Service::open(folder.path()).unwrap();
     let (listener, client) = start(&service, folder.path(), open_store());
-    assert_eq!(request(&listener, &client, "/v1/sync-text", current), (200, receipt));
+    assert_eq!(request(&listener, &client, "/v1/sync-text", current.clone()), (200, receipt.clone()));
+
+    // Changing consent with the same delivery ID must produce a delivery conflict
+    let mut changed_consent = current.clone();
+    changed_consent["two_way"] = json!(true);
+    let (status, error) = request(&listener, &client, "/v1/sync-text", changed_consent);
+    assert_eq!(status, 409);
+    assert_eq!(error["error"], "delivery_conflict");
+
+    // Changing calendar ID with the same delivery ID must also produce a delivery conflict
+    let mut changed_cal = current;
+    changed_cal["calendar_id"] = json!("other-cal");
+    let (status, error) = request(&listener, &client, "/v1/sync-text", changed_cal);
+    assert_eq!(status, 409);
+    assert_eq!(error["error"], "delivery_conflict");
 }

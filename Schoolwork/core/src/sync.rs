@@ -171,7 +171,7 @@ impl SyncBatch {
         for item in &self.items {
             item.draft(&self.list_name, ReminderChoice::Both).validate()
                 .map_err(|_| String::from("invalid_snapshot"))?;
-            let details = item.metadata(&self.list_name, false);
+            let details = item.metadata(&self.list_name);
             if item.title.trim() != item.title || item.title.contains('\0') || !details.valid() {
                 return Err("invalid_snapshot".into());
             }
@@ -227,7 +227,7 @@ impl SyncItem {
         }
     }
 
-    fn metadata(&self, list_name: &str, editable: bool) -> AppleDetails {
+    fn metadata(&self, list_name: &str) -> AppleDetails {
         AppleDetails {
             list_name: list_name.to_owned(),
             notes: self.notes.clone(),
@@ -236,7 +236,7 @@ impl SyncItem {
             tags: self.tags.clone(),
             subtasks: self.subtasks.clone(),
             recurring: self.recurring,
-            editable,
+            editable: false,
             pending_fields: Vec::new(),
         }
     }
@@ -499,11 +499,9 @@ impl Store {
             };
 
             let item = &batch.items[idx];
-            let is_two_way = batch.two_way && batch.calendar_id.is_some();
             let external_id = item.external_id.clone().or_else(|| {
                 stored.apple.as_ref().and_then(|a| a.external_id.clone())
             });
-            let editable = is_two_way && external_id.is_some() && !item.recurring;
 
             let previous_agreed = stored.apple.as_ref().and_then(|a| a.agreed.clone());
             let mut pending = stored.apple.as_ref().and_then(|a| a.pending.clone()).unwrap_or_default();
@@ -546,13 +544,6 @@ impl Store {
                 Some(pending)
             };
 
-            let mut pending_fields = Vec::new();
-            if let Some(ref p) = pending_opt {
-                if p.title.is_some() { pending_fields.push("title".to_owned()); }
-                if p.deadline.is_some() { pending_fields.push("deadline".to_owned()); }
-                if p.completed.is_some() { pending_fields.push("completed".to_owned()); }
-            }
-
             // Preserve last agreed value for pending fields during independent phone edits (conflict)
             let agreed_title = if pending_opt.as_ref().is_some_and(|p| p.title.is_some()) {
                 previous_agreed.as_ref().map(|a| a.title.clone()).unwrap_or_else(|| item.title.clone())
@@ -579,8 +570,7 @@ impl Store {
                 completed: agreed_completed,
             };
 
-            let mut meta = item.metadata(&batch.list_name, editable);
-            meta.pending_fields = pending_fields;
+            let meta = item.metadata(&batch.list_name);
 
             let updated_source = AppleSource {
                 source_id: batch.source_id,
@@ -599,7 +589,14 @@ impl Store {
                 reminders: stored.details.reminders,
             };
 
-            if stored.details == details && stored.submitted == submitted && stored.apple.as_ref() == Some(&updated_source) {
+            let same_apple = stored.apple.as_ref().is_some_and(|prev| {
+                let mut normalized = prev.clone();
+                normalized.details.editable = false;
+                normalized.details.pending_fields.clear();
+                normalized == updated_source
+            });
+
+            if stored.details == details && stored.submitted == submitted && same_apple {
                 receipt.unchanged += 1;
                 return true;
             }
@@ -623,15 +620,13 @@ impl Store {
 
         for (idx, item) in batch.items.iter().enumerate() {
             if !matched_incoming.contains_key(&idx) {
-                let is_two_way = batch.two_way && batch.calendar_id.is_some();
-                let editable = is_two_way && item.external_id.is_some() && !item.recurring;
                 let agreed = AgreedState {
                     title: item.title.clone(),
                     due_date: item.due_date,
                     due_time: item.due_time,
                     completed: item.completed,
                 };
-                let meta = item.metadata(&batch.list_name, editable);
+                let meta = item.metadata(&batch.list_name);
                 let mut added = Assignment {
                     id: Uuid::new_v4(),
                     details: item.draft("", ReminderChoice::Both),
