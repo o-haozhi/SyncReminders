@@ -327,12 +327,15 @@ fn persists_pc_edits_for_eligible_two_way_reminders_and_preserves_agreed_baselin
     assert_eq!(snap_reopen.assignments[0].details.title, "Pending title on PC");
     assert_eq!(snap_reopen.assignments[0].details.due_time, Some(clock(14, 30, 0)));
 
-    // 5. Repeat sync with unchanged phone state does NOT clobber pending PC edits
+    let op_id_before = store.data.assignments[0].apple.as_ref().unwrap().pending.as_ref().unwrap().title.as_ref().unwrap().op_id;
+    // 5. Repeat sync with unchanged phone state does NOT clobber pending PC edits and preserves op_id
     let mut batch2 = batch(source, "Biology", 2, vec![first_item.clone()]);
     batch2.calendar_id = Some("cal-uuid-1".into());
     batch2.two_way = true;
     let receipt = store.apply_sync(batch2, now()).unwrap();
     assert_eq!(receipt.unchanged, 1);
+    let op_id_after = store.data.assignments[0].apple.as_ref().unwrap().pending.as_ref().unwrap().title.as_ref().unwrap().op_id;
+    assert_eq!(op_id_before, op_id_after);
     let snap_after_sync = store.snapshot(now());
     assert_eq!(snap_after_sync.assignments[0].details.title, "Pending title on PC");
     assert_eq!(snap_after_sync.assignments[0].status, Status::Submitted);
@@ -358,4 +361,140 @@ fn persists_pc_edits_for_eligible_two_way_reminders_and_preserves_agreed_baselin
     rec_draft.title = "New recurring title".into();
     assert_eq!(store.save(Some(rec_id), rec_draft, now()).unwrap_err(), "Recurring Apple reminders are read-only on Windows.");
     assert_eq!(store.set_submitted(rec_id, true).unwrap_err(), "Recurring Apple reminders are read-only on Windows.");
+}
+
+#[test]
+fn two_way_opt_in_enables_edits_and_opt_out_disables_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path).unwrap();
+
+    let mut first_item = item("Task A", 0);
+    first_item.external_id = Some("ek-uuid-a".into());
+    // Start with two_way = false (one-way)
+    let mut batch1 = batch(source, "TestList", 1, vec![first_item.clone()]);
+    batch1.calendar_id = Some("cal-id".into());
+    batch1.two_way = false;
+    assert_eq!(store.apply_sync(batch1, now()).unwrap().added, 1);
+
+    let id = store.data.assignments[0].id;
+    let mut draft = store.data.assignments[0].details.clone();
+    draft.title = "Attempted edit".into();
+    // One-way: edits and completion rejected
+    assert_eq!(store.save(Some(id), draft.clone(), now()).unwrap_err(), "Change this reminder's title or deadline on your iPhone.");
+    assert_eq!(store.set_submitted(id, true).unwrap_err(), "Change this reminder's completion on your iPhone.");
+
+    // Companion opts in to two-way
+    let mut batch2 = batch(source, "TestList", 2, vec![first_item.clone()]);
+    batch2.calendar_id = Some("cal-id".into());
+    batch2.two_way = true;
+    assert_eq!(store.apply_sync(batch2, now()).unwrap().unchanged, 1);
+
+    // Two-way: edits and completion allowed
+    assert!(store.save(Some(id), draft.clone(), now()).is_ok());
+    assert!(store.set_submitted(id, true).is_ok());
+
+    // Companion opts out of two-way
+    let mut batch3 = batch(source, "TestList", 3, vec![first_item.clone()]);
+    batch3.calendar_id = Some("cal-id".into());
+    batch3.two_way = false;
+    assert_eq!(store.apply_sync(batch3, now()).unwrap().unchanged, 1);
+
+    // One-way again: further edits and completion rejected
+    draft.title = "Another edit attempt".into();
+    assert_eq!(store.save(Some(id), draft, now()).unwrap_err(), "Change this reminder's title or deadline on your iPhone.");
+    assert_eq!(store.set_submitted(id, false).unwrap_err(), "Change this reminder's completion on your iPhone.");
+}
+
+#[test]
+fn omitted_reminder_with_pending_edits_is_preserved_on_phone_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path).unwrap();
+
+    let mut item_a = item("Task A", 0);
+    item_a.external_id = Some("ek-a".into());
+    let mut item_b = item("Task B", 1);
+    item_b.external_id = Some("ek-b".into());
+
+    let mut batch1 = batch(source, "TestList", 1, vec![item_a.clone(), item_b.clone()]);
+    batch1.calendar_id = Some("cal-id".into());
+    batch1.two_way = true;
+    assert_eq!(store.apply_sync(batch1, now()).unwrap().added, 2);
+
+    let id_a = store.data.assignments.iter().find(|a| a.details.title == "Task A").unwrap().id;
+    let id_b = store.data.assignments.iter().find(|a| a.details.title == "Task B").unwrap().id;
+
+    // Task A has a pending edit on Windows
+    let mut draft_a = store.data.assignments.iter().find(|a| a.id == id_a).unwrap().details.clone();
+    draft_a.title = "Task A edited on PC".into();
+    store.save(Some(id_a), draft_a, now()).unwrap();
+    let op_id_a = store.data.assignments.iter().find(|a| a.id == id_a).unwrap().apple.as_ref().unwrap().pending.as_ref().unwrap().title.as_ref().unwrap().op_id;
+
+    // Next snapshot from phone has deleted Task A and Task B, but contains Task C
+    let mut item_c = item("Task C", 2);
+    item_c.external_id = Some("ek-c".into());
+    let mut batch2 = batch(source, "TestList", 2, vec![item_c]);
+    batch2.calendar_id = Some("cal-id".into());
+    batch2.two_way = true;
+
+    let receipt = store.apply_sync(batch2, now()).unwrap();
+    // Task B has no pending edits: ordinary deletion
+    assert_eq!(receipt.deleted, 1);
+    assert_eq!(receipt.added, 1);
+
+    // Task A had pending edits: must be preserved with its pending edits and operation ID!
+    let preserved_a = store.data.assignments.iter().find(|a| a.id == id_a);
+    assert!(preserved_a.is_some());
+    let a_rec = preserved_a.unwrap();
+    assert_eq!(a_rec.details.title, "Task A edited on PC");
+    assert_eq!(a_rec.apple.as_ref().unwrap().pending.as_ref().unwrap().title.as_ref().unwrap().op_id, op_id_a);
+
+    // Task B is deleted
+    assert!(store.data.assignments.iter().find(|a| a.id == id_b).is_none());
+}
+
+#[test]
+fn preserves_agreed_baseline_during_field_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path).unwrap();
+
+    let mut item_a = item("Title A", 0);
+    item_a.external_id = Some("ek-a".into());
+    let mut batch1 = batch(source, "TestList", 1, vec![item_a.clone()]);
+    batch1.calendar_id = Some("cal-id".into());
+    batch1.two_way = true;
+    assert_eq!(store.apply_sync(batch1, now()).unwrap().added, 1);
+
+    let id_a = store.data.assignments[0].id;
+
+    // Windows changes title A -> B
+    let mut draft_b = store.data.assignments[0].details.clone();
+    draft_b.title = "Title B".into();
+    store.save(Some(id_a), draft_b, now()).unwrap();
+
+    // Phone independently changes title A -> C and deadline to tomorrow
+    let mut item_c = item_a.clone();
+    item_c.title = "Title C".into();
+    item_c.due_date = Some(now().date().succ_opt().unwrap());
+    let mut batch2 = batch(source, "TestList", 2, vec![item_c]);
+    batch2.calendar_id = Some("cal-id".into());
+    batch2.two_way = true;
+
+    store.apply_sync(batch2, now()).unwrap();
+
+    let row = &store.data.assignments[0];
+    let apple = row.apple.as_ref().unwrap();
+    // Desired PC title B is preserved
+    assert_eq!(row.details.title, "Title B");
+    assert_eq!(apple.pending.as_ref().unwrap().title.as_ref().unwrap().value, "Title B");
+    // The agreed baseline for title MUST still be A (not overwritten by C), so conflict can be recognized
+    assert_eq!(apple.agreed.as_ref().unwrap().title, "Title A");
+    // Unrelated field (deadline) had no pending edit, so it advances independently
+    assert_eq!(row.details.due_date, Some(now().date().succ_opt().unwrap()));
+    assert_eq!(apple.agreed.as_ref().unwrap().due_date, Some(now().date().succ_opt().unwrap()));
 }

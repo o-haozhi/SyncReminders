@@ -230,7 +230,7 @@ public final class SyncManager: ObservableObject {
                 ])
             }
 
-            // Send to Schoolwork PC: keep bound calendarId so one-way sync continues working after two-way opt-out
+            // Send to Schoolwork PC: send explicit two-way consent and bound calendarId
             self.syncProgress = "Connecting to \(config.host)…"
             let summary = try await client.sendSync(
                 baseURL: baseURL,
@@ -238,6 +238,7 @@ public final class SyncManager: ObservableObject {
                 certificate: certificate,
                 listName: config.listName,
                 calendarId: config.calendarId,
+                twoWay: isTwoWay,
                 items: items
             )
             

@@ -171,7 +171,7 @@ impl SyncBatch {
         for item in &self.items {
             item.draft(&self.list_name, ReminderChoice::Both).validate()
                 .map_err(|_| String::from("invalid_snapshot"))?;
-            let details = item.metadata(&self.list_name);
+            let details = item.metadata(&self.list_name, false);
             if item.title.trim() != item.title || item.title.contains('\0') || !details.valid() {
                 return Err("invalid_snapshot".into());
             }
@@ -489,6 +489,10 @@ impl Store {
             }
 
             let Some(&idx) = stored_matches.get(&stored.id) else {
+                // If this reminder has pending PC edits, preserve the row and its operations
+                if stored.apple.as_ref().is_some_and(|a| a.pending.is_some()) {
+                    return true;
+                }
                 receipt.deleted += 1;
                 invalidate_startup.push(stored.id);
                 return false;
@@ -501,7 +505,8 @@ impl Store {
             });
             let editable = is_two_way && external_id.is_some() && !item.recurring;
 
-            let mut pending = stored.apple.as_mut().and_then(|a| a.pending.take()).unwrap_or_default();
+            let previous_agreed = stored.apple.as_ref().and_then(|a| a.agreed.clone());
+            let mut pending = stored.apple.as_ref().and_then(|a| a.pending.clone()).unwrap_or_default();
             let title = if let Some(ref p_title) = pending.title {
                 if p_title.value == item.title {
                     pending.title = None;
@@ -548,11 +553,30 @@ impl Store {
                 if p.completed.is_some() { pending_fields.push("completed".to_owned()); }
             }
 
+            // Preserve last agreed value for pending fields during independent phone edits (conflict)
+            let agreed_title = if pending_opt.as_ref().is_some_and(|p| p.title.is_some()) {
+                previous_agreed.as_ref().map(|a| a.title.clone()).unwrap_or_else(|| item.title.clone())
+            } else {
+                item.title.clone()
+            };
+
+            let (agreed_due_date, agreed_due_time) = if pending_opt.as_ref().is_some_and(|p| p.deadline.is_some()) {
+                previous_agreed.as_ref().map(|a| (a.due_date, a.due_time)).unwrap_or((item.due_date, item.due_time))
+            } else {
+                (item.due_date, item.due_time)
+            };
+
+            let agreed_completed = if pending_opt.as_ref().is_some_and(|p| p.completed.is_some()) {
+                previous_agreed.as_ref().map(|a| a.completed).unwrap_or(item.completed)
+            } else {
+                item.completed
+            };
+
             let agreed = AgreedState {
-                title: item.title.clone(),
-                due_date: item.due_date,
-                due_time: item.due_time,
-                completed: item.completed,
+                title: agreed_title,
+                due_date: agreed_due_date,
+                due_time: agreed_due_time,
+                completed: agreed_completed,
             };
 
             let mut meta = item.metadata(&batch.list_name, editable);
@@ -639,12 +663,17 @@ impl Store {
             if source.calendar_id.is_none() {
                 source.calendar_id = batch.calendar_id.clone();
             }
+            source.two_way = batch.two_way;
             source.sequence = batch.sequence;
             if source.deliveries.len() == RECEIPTS_PER_LIST { source.deliveries.pop_front(); }
             source.deliveries.push_back(delivery);
         } else {
             next.sync_sources.push(SyncSourceState {
-                status, calendar_id: batch.calendar_id.clone(), sequence: batch.sequence, deliveries: VecDeque::from([delivery]),
+                status,
+                calendar_id: batch.calendar_id.clone(),
+                two_way: batch.two_way,
+                sequence: batch.sequence,
+                deliveries: VecDeque::from([delivery]),
             });
         }
         next.organizer.apply_apple_list(batch.source_id, &batch.list_name)?;

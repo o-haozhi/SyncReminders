@@ -189,6 +189,7 @@ public final class SchoolworkClient: Sendable {
         certificate: Data,
         listName: String,
         calendarId: String? = nil,
+        twoWay: Bool = false,
         items: [ExtractedReminderItem]
     ) async throws -> SyncResultSummary {
         let session = try makeSession(baseURL: baseURL, certificate: certificate)
@@ -226,6 +227,7 @@ public final class SchoolworkClient: Sendable {
         var syncPayload: [String: Any] = [
             "list_name": listName,
             "pairing_token": pairingToken,
+            "two_way": twoWay,
             "delivery_id": deliveryId,
             "count": items.count,
             "export": exportText
@@ -360,7 +362,6 @@ public final class SchoolworkClient: Sendable {
             
             // Priority
             lines.append("   priority: \(item.schoolworkPriority)")
-            lines.append("   recurring: \(item.hasRecurrenceRules ? "Yes" : "No")")
             
             // Tags (include Schoolwork-midnight tag if midnight deadline was set)
             var tagList = item.tags
@@ -379,6 +380,8 @@ public final class SchoolworkClient: Sendable {
             } else {
                 lines.append("   subtask: ")
             }
+
+            lines.append("   recurring: \(item.hasRecurrenceRules ? "Yes" : "No")")
         }
         
         return lines.joined(separator: "\n")

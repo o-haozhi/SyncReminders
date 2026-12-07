@@ -961,7 +961,7 @@ function openEditor(item?: Assignment): void {
       : 'Update the title, deadline, and completion on your iPhone, or enable Two-Way Sync in the companion.';
     message(appleEditNote, note);
   } else if (linked) {
-    message(appleEditNote, 'Two-way sync active. Edits to title, deadline, or completion will be synced to your iPhone on next Sync.');
+    message(appleEditNote, 'Saved on this PC. Pending sync.');
   } else {
     message(appleEditNote, null);
   }

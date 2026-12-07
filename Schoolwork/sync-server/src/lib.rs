@@ -106,6 +106,8 @@ struct SyncRequest {
     pairing_token: String,
     #[serde(default)]
     calendar_id: Option<String>,
+    #[serde(default)]
+    two_way: bool,
     delivery_id: Uuid,
     count: usize,
     export: String,
@@ -333,7 +335,7 @@ impl Service {
             source_id: source.id,
             list_name: source.name.clone(),
             calendar_id: request.calendar_id,
-            two_way: request.calendar_id.is_some(),
+            two_way: request.two_way,
             delivery_id: ticket.id.to_string(),
             sequence: ticket.sequence,
             digest: fingerprint,
