@@ -642,14 +642,16 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
   card.id = `task-card-${item.id}`;
 
   // Checkbox button
-  const checkBtn = node('button', `task-check-btn${isApple ? ' readonly-check' : ''}`, isSubmitted ? '✓' : '');
+  const isReadOnlyApple = isApple && !apple?.editable;
+  const checkBtn = node('button', `task-check-btn${isReadOnlyApple ? ' readonly-check' : ''}`, isSubmitted ? '✓' : '');
   checkBtn.type = 'button';
   checkBtn.dataset.taskId = item.id;
-  if (isApple) {
+  if (isReadOnlyApple) {
     checkBtn.disabled = true;
     checkBtn.setAttribute('aria-disabled', 'true');
-    checkBtn.title = 'Synced from iPhone · Completion managed in Apple Reminders';
-    checkBtn.setAttribute('aria-label', `Synced from iPhone · Completion managed in Apple Reminders: ${title}`);
+    const reason = apple?.recurring ? 'Recurring Apple reminders are read-only on Windows' : 'Enable Two-Way Sync in the iPhone companion to edit this reminder';
+    checkBtn.title = `Synced from iPhone · ${reason}`;
+    checkBtn.setAttribute('aria-label', `Synced from iPhone: ${title} (${reason})`);
   } else {
     checkBtn.setAttribute('aria-label', `${isSubmitted ? 'Mark uncompleted' : 'Mark completed'}: ${title}`);
   }
@@ -705,6 +707,9 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
 
   if (isApple) {
     metaLine.append(node('span', 'meta-pill apple-readonly', `📱 ${apple!.listName}`));
+    if (apple!.pendingFields && apple!.pendingFields.length > 0) {
+      metaLine.append(node('span', 'meta-pill pending-sync', '⏳ Pending sync'));
+    }
   } else {
     const placement = snapshot.organizer.lists.find(l => l.id === extra.listId);
     if (placement) {
@@ -773,7 +778,7 @@ taskContainer.addEventListener('click', event => {
     const taskId = checkBtn.dataset.taskId;
     if (taskId && data) {
       const task = data.assignments.find(a => a.id === taskId);
-      if (task && !task.apple) {
+      if (task && (!task.apple || task.apple.editable)) {
         const card = checkBtn.closest<HTMLElement>('.task-card');
         const cards = Array.from(taskContainer.querySelectorAll('.task-card'));
         const index = card ? cards.indexOf(card) : -1;
@@ -946,10 +951,20 @@ function openEditor(item?: Assignment): void {
   const defaultList = currentView.startsWith('list:') ? currentView.slice(5) : '';
   taskEditor.open(data.organizer, item, defaultList);
 
-  title.readOnly = linked;
-  dueDate.readOnly = linked;
-  dueTime.readOnly = linked;
-  message(appleEditNote, linked ? 'Update the title, deadline, and completion on your iPhone.' : null);
+  const readOnlyApple = linked && !item?.apple?.editable;
+  title.readOnly = readOnlyApple;
+  dueDate.readOnly = readOnlyApple;
+  dueTime.readOnly = readOnlyApple;
+  if (readOnlyApple) {
+    const note = item?.apple?.recurring
+      ? 'Recurring Apple reminders are read-only on Windows.'
+      : 'Update the title, deadline, and completion on your iPhone, or enable Two-Way Sync in the companion.';
+    message(appleEditNote, note);
+  } else if (linked) {
+    message(appleEditNote, 'Two-way sync active. Edits to title, deadline, or completion will be synced to your iPhone on next Sync.');
+  } else {
+    message(appleEditNote, null);
+  }
   updateDeadlineControls();
   message(editorError, null);
   editor.showModal();

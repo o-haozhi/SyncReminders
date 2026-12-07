@@ -81,13 +81,16 @@ export type OrganizerAction =
   | { kind: 'addSection'; listId: string; name: string }
   | { kind: 'renameSection'; listId: string; id: string; name: string };
 
-interface AppleDetails {
+export interface AppleDetails {
   listName: string;
   notes: string;
   flagged: boolean;
   priority: string;
   tags: string[];
   subtasks: string[];
+  recurring: boolean;
+  editable: boolean;
+  pendingFields: string[];
 }
 
 export interface ReminderToken {
@@ -342,6 +345,9 @@ function appleDetails(raw: unknown): AppleDetails | null {
     priority: text(value.priority, 'priority'),
     tags: list(value.tags, 'tags').map(tag => text(tag, 'tag')),
     subtasks: list(value.subtasks, 'subtasks').map(task => text(task, 'subtask')),
+    recurring: boolean(value.recurring ?? false, 'Apple reminder recurrence'),
+    editable: boolean(value.editable ?? false, 'Apple reminder editable flag'),
+    pendingFields: list(value.pendingFields ?? [], 'pending fields').map(field => text(field, 'pending field')),
   };
 }
 

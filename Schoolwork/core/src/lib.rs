@@ -100,6 +100,22 @@ pub enum Status {
 }
 
 impl Assignment {
+    fn apple_view(&self, sources: &[sync::SyncSourceState]) -> Option<sync::AppleDetails> {
+        let source = self.apple.as_ref()?;
+        let mut details = source.details.clone();
+        let is_two_way = sources.iter().any(|s| s.status.source_id == source.source_id && s.two_way && s.calendar_id.is_some());
+        let editable = is_two_way && source.external_id.is_some() && !details.recurring;
+        details.editable = editable;
+        let mut pending_fields = Vec::new();
+        if let Some(ref p) = source.pending {
+            if p.title.is_some() { pending_fields.push("title".to_owned()); }
+            if p.deadline.is_some() { pending_fields.push("deadline".to_owned()); }
+            if p.completed.is_some() { pending_fields.push("completed".to_owned()); }
+        }
+        details.pending_fields = pending_fields;
+        Some(details)
+    }
+
     fn status(&self, now: NaiveDateTime) -> Status {
         if self.submitted { return Status::Submitted; }
         let Some(deadline) = self.details.deadline() else { return Status::Undated; };
@@ -394,10 +410,13 @@ impl Store {
                 status: item.status(now),
             })
         }).collect();
-        let assignments = ordered.into_iter().map(|item| AssignmentView {
-            id: item.id, details: item.details.clone(), status: item.status(now),
-            apple: item.apple.as_ref().map(|source| source.details.clone()),
-            extra: item.visible_extra(),
+        let assignments = ordered.into_iter().map(|item| {
+            let apple = item.apple_view(&self.data.sync_sources);
+            AssignmentView {
+                id: item.id, details: item.details.clone(), status: item.status(now),
+                apple,
+                extra: item.visible_extra(),
+            }
         }).collect();
         Snapshot { today: now.date(), assignments, notices, organizer: self.data.organizer.clone() }
     }
@@ -427,10 +446,58 @@ impl Store {
         if let Some(id) = id {
             let item = next.assignments.iter_mut().find(|item| item.id == id)
                 .ok_or("That assignment could not be found.")?;
-            if item.apple.is_some() && (item.details.title != details.title
-                || item.details.due_date != details.due_date || item.details.due_time != details.due_time)
-            {
-                return Err("Change this reminder's title or deadline on your iPhone.".into());
+            if let Some(ref mut source) = item.apple {
+                let title_changed = item.details.title != details.title;
+                let deadline_changed = item.details.due_date != details.due_date || item.details.due_time != details.due_time;
+                if title_changed || deadline_changed {
+                    let is_two_way = next.sync_sources.iter().any(|s| s.status.source_id == source.source_id && s.two_way && s.calendar_id.is_some());
+                    let has_ext_id = source.external_id.is_some();
+                    let is_recurring = source.details.recurring;
+
+                    if is_recurring {
+                        return Err("Recurring Apple reminders are read-only on Windows.".into());
+                    }
+                    if !is_two_way || !has_ext_id {
+                        return Err("Change this reminder's title or deadline on your iPhone.".into());
+                    }
+
+                    // Eligible: persist pending changes and track agreed baseline
+                    let agreed = source.agreed.get_or_insert_with(|| sync::AgreedState {
+                        title: item.details.title.clone(),
+                        due_date: item.details.due_date,
+                        due_time: item.details.due_time,
+                        completed: item.submitted,
+                    });
+                    let mut pending = source.pending.take().unwrap_or_default();
+
+                    if title_changed {
+                        if details.title == agreed.title {
+                            pending.title = None;
+                        } else {
+                            pending.title = Some(sync::PendingField {
+                                op_id: Uuid::new_v4(),
+                                value: details.title.clone(),
+                            });
+                        }
+                    }
+
+                    if deadline_changed {
+                        if (details.due_date, details.due_time) == (agreed.due_date, agreed.due_time) {
+                            pending.deadline = None;
+                        } else {
+                            pending.deadline = Some(sync::PendingField {
+                                op_id: Uuid::new_v4(),
+                                value: (details.due_date, details.due_time),
+                            });
+                        }
+                    }
+
+                    source.pending = if pending.title.is_none() && pending.deadline.is_none() && pending.completed.is_none() {
+                        None
+                    } else {
+                        Some(pending)
+                    };
+                }
             }
             if let Some(extra) = extra {
                 item.set_extra(extra, &next.organizer)?;
@@ -466,8 +533,43 @@ impl Store {
         let item_idx = next.assignments.iter().position(|item| item.id == id)
             .ok_or("That assignment could not be found.")?;
         let item = &mut next.assignments[item_idx];
-        if item.apple.is_some() && item.submitted != submitted {
-            return Err("Change this reminder's completion on your iPhone.".into());
+        if item.submitted == submitted {
+            return Ok(());
+        }
+        if let Some(ref mut source) = item.apple {
+            let is_two_way = next.sync_sources.iter().any(|s| s.status.source_id == source.source_id && s.two_way && s.calendar_id.is_some());
+            let has_ext_id = source.external_id.is_some();
+            let is_recurring = source.details.recurring;
+
+            if is_recurring {
+                return Err("Recurring Apple reminders are read-only on Windows.".into());
+            }
+            if !is_two_way || !has_ext_id {
+                return Err("Change this reminder's completion on your iPhone.".into());
+            }
+
+            let agreed = source.agreed.get_or_insert_with(|| sync::AgreedState {
+                title: item.details.title.clone(),
+                due_date: item.details.due_date,
+                due_time: item.details.due_time,
+                completed: item.submitted,
+            });
+            let mut pending = source.pending.take().unwrap_or_default();
+
+            if submitted == agreed.completed {
+                pending.completed = None;
+            } else {
+                pending.completed = Some(sync::PendingField {
+                    op_id: Uuid::new_v4(),
+                    value: submitted,
+                });
+            }
+
+            source.pending = if pending.title.is_none() && pending.deadline.is_none() && pending.completed.is_none() {
+                None
+            } else {
+                Some(pending)
+            };
         }
 
         if submitted {

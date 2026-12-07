@@ -33,6 +33,7 @@ fn batch(source_id: Uuid, sequence: u64) -> SyncBatch {
     SyncBatch {
         source_id, list_name: "iPhone list".into(),
         calendar_id: None,
+        two_way: false,
         delivery_id: format!("delivery-{sequence}"),
         sequence, digest: format!("{sequence:064x}"),
         items: vec![SyncItem {
@@ -41,6 +42,7 @@ fn batch(source_id: Uuid, sequence: u64) -> SyncBatch {
             title: "Source reminder".into(), due_date: None, due_time: None,
             completed: false, notes: "Apple notes".into(), flagged: true, priority: "high".into(),
             tags: vec!["Apple tag".into()], subtasks: vec!["Apple subtask".into()],
+            recurring: false,
         }],
     }
 }

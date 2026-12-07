@@ -485,26 +485,95 @@ impl Store {
             };
 
             let item = &batch.items[idx];
-            let details = item.draft(&stored.details.course, stored.details.reminders);
+            let is_two_way = batch.two_way && batch.calendar_id.is_some();
             let external_id = item.external_id.clone().or_else(|| {
                 stored.apple.as_ref().and_then(|a| a.external_id.clone())
             });
+            let editable = is_two_way && external_id.is_some() && !item.recurring;
+
+            let mut pending = stored.apple.as_mut().and_then(|a| a.pending.take()).unwrap_or_default();
+            let title = if let Some(ref p_title) = pending.title {
+                if p_title.value == item.title {
+                    pending.title = None;
+                    item.title.clone()
+                } else {
+                    p_title.value.clone()
+                }
+            } else {
+                item.title.clone()
+            };
+
+            let (due_date, due_time) = if let Some(ref p_dl) = pending.deadline {
+                if p_dl.value == (item.due_date, item.due_time) {
+                    pending.deadline = None;
+                    (item.due_date, item.due_time)
+                } else {
+                    p_dl.value
+                }
+            } else {
+                (item.due_date, item.due_time)
+            };
+
+            let submitted = if let Some(ref p_comp) = pending.completed {
+                if p_comp.value == item.completed {
+                    pending.completed = None;
+                    item.completed
+                } else {
+                    p_comp.value
+                }
+            } else {
+                item.completed
+            };
+
+            let pending_opt = if pending.title.is_none() && pending.deadline.is_none() && pending.completed.is_none() {
+                None
+            } else {
+                Some(pending)
+            };
+
+            let mut pending_fields = Vec::new();
+            if let Some(ref p) = pending_opt {
+                if p.title.is_some() { pending_fields.push("title".to_owned()); }
+                if p.deadline.is_some() { pending_fields.push("deadline".to_owned()); }
+                if p.completed.is_some() { pending_fields.push("completed".to_owned()); }
+            }
+
+            let agreed = AgreedState {
+                title: item.title.clone(),
+                due_date: item.due_date,
+                due_time: item.due_time,
+                completed: item.completed,
+            };
+
+            let mut meta = item.metadata(&batch.list_name, editable);
+            meta.pending_fields = pending_fields;
+
             let updated_source = AppleSource {
                 source_id: batch.source_id,
                 external_id,
                 created_at: item.created_at,
-                details: item.metadata(&batch.list_name),
+                details: meta,
+                agreed: Some(agreed),
+                pending: pending_opt,
             };
 
-            if stored.details == details && stored.submitted == item.completed && stored.apple.as_ref() == Some(&updated_source) {
+            let details = Draft {
+                title,
+                course: stored.details.course.clone(),
+                due_date,
+                due_time,
+                reminders: stored.details.reminders,
+            };
+
+            if stored.details == details && stored.submitted == submitted && stored.apple.as_ref() == Some(&updated_source) {
                 receipt.unchanged += 1;
                 return true;
             }
 
             let deadline_changed = stored.details.deadline() != details.deadline();
-            let completion_changed = stored.submitted != item.completed;
+            let completion_changed = stored.submitted != submitted;
             stored.details = details;
-            stored.submitted = item.completed;
+            stored.submitted = submitted;
             stored.apple = Some(updated_source);
             stored.reminder_source = None;
             if deadline_changed {
@@ -520,6 +589,15 @@ impl Store {
 
         for (idx, item) in batch.items.iter().enumerate() {
             if !matched_incoming.contains_key(&idx) {
+                let is_two_way = batch.two_way && batch.calendar_id.is_some();
+                let editable = is_two_way && item.external_id.is_some() && !item.recurring;
+                let agreed = AgreedState {
+                    title: item.title.clone(),
+                    due_date: item.due_date,
+                    due_time: item.due_time,
+                    completed: item.completed,
+                };
+                let meta = item.metadata(&batch.list_name, editable);
                 let mut added = Assignment {
                     id: Uuid::new_v4(),
                     details: item.draft("", ReminderChoice::Both),
@@ -530,7 +608,9 @@ impl Store {
                         source_id: batch.source_id,
                         external_id: item.external_id.clone(),
                         created_at: item.created_at,
-                        details: item.metadata(&batch.list_name),
+                        details: meta,
+                        agreed: Some(agreed),
+                        pending: None,
                     }),
                     extra: Default::default(),
                 };

@@ -545,6 +545,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .meta-pill.overdue { background: #ffebee; color: #d32f2f; }
 .meta-pill.today { background: #e8f5e9; color: #2e7d32; }
 .meta-pill.apple-readonly { background: #f3e5f5; color: #7b1fa2; font-weight: 600; }
+.meta-pill.pending-sync { background: #fff8e1; color: #f57f17; font-weight: 600; border: 1px dashed #fbc02d; }
 .flag-icon { color: #ff9500; font-size: .95rem; flex-shrink: 0; }
 .link-pill {
   font-size: .75rem;

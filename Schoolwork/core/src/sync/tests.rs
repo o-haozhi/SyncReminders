@@ -13,6 +13,7 @@ fn item(title: &str, seconds: i64) -> SyncItem {
         title: title.into(), due_date: Some(now().date()), due_time: None,
         completed: false, notes: "test note".into(), flagged: true, priority: "low".into(),
         tags: vec!["class".into()], subtasks: vec!["Scope".into()],
+        recurring: false,
     }
 }
 
@@ -20,6 +21,7 @@ fn batch(source_id: Uuid, list_name: &str, sequence: u64, items: Vec<SyncItem>) 
     SyncBatch {
         source_id, list_name: list_name.into(),
         calendar_id: None,
+        two_way: false,
         delivery_id: format!("delivery-{sequence}"),
         sequence, digest: format!("{sequence:064x}"), items,
     }
@@ -272,3 +274,88 @@ fn one_way_source_without_calendar_id_retains_legacy_behavior() {
     assert_eq!(store.data.assignments[0].details.title, "Task A");
 }
 
+
+#[test]
+fn persists_pc_edits_for_eligible_two_way_reminders_and_preserves_agreed_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignments-v3.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path.clone()).unwrap();
+
+    let mut first_item = item("Original title", 0);
+    first_item.external_id = Some("ek-uuid-1".into());
+    let mut batch1 = batch(source, "Biology", 1, vec![first_item.clone()]);
+    batch1.calendar_id = Some("cal-uuid-1".into());
+    batch1.two_way = true;
+    assert_eq!(store.apply_sync(batch1, now()).unwrap().added, 1);
+
+    let id = store.data.assignments[0].id;
+
+    // 1. Title edit on Windows
+    let mut draft1 = store.data.assignments[0].details.clone();
+    draft1.title = "Pending title on PC".into();
+    store.save(Some(id), draft1.clone(), now()).unwrap();
+
+    let snap1 = store.snapshot(now());
+    let apple_snap1 = snap1.assignments[0].apple.as_ref().unwrap();
+    assert!(apple_snap1.editable);
+    assert_eq!(apple_snap1.pending_fields, ["title"]);
+    assert_eq!(snap1.assignments[0].details.title, "Pending title on PC");
+
+    // 2. Completion edit on Windows
+    store.set_submitted(id, true).unwrap();
+    let snap2 = store.snapshot(now());
+    let apple_snap2 = snap2.assignments[0].apple.as_ref().unwrap();
+    assert_eq!(apple_snap2.pending_fields, ["title", "completed"]);
+    assert_eq!(snap2.assignments[0].status, Status::Submitted);
+
+    // 3. Deadline edit on Windows (undated -> timed)
+    let mut draft2 = store.data.assignments[0].details.clone();
+    draft2.due_date = Some(now().date().succ_opt().unwrap());
+    draft2.due_time = Some(clock(14, 30, 0));
+    store.save(Some(id), draft2, now()).unwrap();
+    let snap3 = store.snapshot(now());
+    let apple_snap3 = snap3.assignments[0].apple.as_ref().unwrap();
+    assert_eq!(apple_snap3.pending_fields, ["title", "deadline", "completed"]);
+
+    // 4. Persistence through restart
+    drop(store);
+    let mut store = Store::open(path.clone()).unwrap();
+    let snap_reopen = store.snapshot(now());
+    let apple_reopen = snap_reopen.assignments[0].apple.as_ref().unwrap();
+    assert_eq!(apple_reopen.pending_fields, ["title", "deadline", "completed"]);
+    assert_eq!(snap_reopen.assignments[0].details.title, "Pending title on PC");
+    assert_eq!(snap_reopen.assignments[0].details.due_time, Some(clock(14, 30, 0)));
+
+    // 5. Repeat sync with unchanged phone state does NOT clobber pending PC edits
+    let mut batch2 = batch(source, "Biology", 2, vec![first_item.clone()]);
+    batch2.calendar_id = Some("cal-uuid-1".into());
+    batch2.two_way = true;
+    let receipt = store.apply_sync(batch2, now()).unwrap();
+    assert_eq!(receipt.unchanged, 1);
+    let snap_after_sync = store.snapshot(now());
+    assert_eq!(snap_after_sync.assignments[0].details.title, "Pending title on PC");
+    assert_eq!(snap_after_sync.assignments[0].status, Status::Submitted);
+
+    // 6. Editing title back to agreed baseline clears pending.title
+    let mut draft_revert = store.data.assignments[0].details.clone();
+    draft_revert.title = "Original title".into();
+    store.save(Some(id), draft_revert, now()).unwrap();
+    let snap_revert = store.snapshot(now());
+    let apple_revert = snap_revert.assignments[0].apple.as_ref().unwrap();
+    assert_eq!(apple_revert.pending_fields, ["deadline", "completed"]);
+
+    // 7. Recurring Apple reminder is rejected
+    let mut rec_item = item("Recurring assignment", 10);
+    rec_item.external_id = Some("ek-rec-1".into());
+    rec_item.recurring = true;
+    let mut batch3 = batch(source, "Biology", 3, vec![first_item.clone(), rec_item]);
+    batch3.calendar_id = Some("cal-uuid-1".into());
+    batch3.two_way = true;
+    assert_eq!(store.apply_sync(batch3, now()).unwrap().added, 1);
+    let rec_id = store.data.assignments.iter().find(|a| a.apple.as_ref().unwrap().external_id.as_deref() == Some("ek-rec-1")).unwrap().id;
+    let mut rec_draft = store.data.assignments.iter().find(|a| a.id == rec_id).unwrap().details.clone();
+    rec_draft.title = "New recurring title".into();
+    assert_eq!(store.save(Some(rec_id), rec_draft, now()).unwrap_err(), "Recurring Apple reminders are read-only on Windows.");
+    assert_eq!(store.set_submitted(rec_id, true).unwrap_err(), "Recurring Apple reminders are read-only on Windows.");
+}
