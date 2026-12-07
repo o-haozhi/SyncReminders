@@ -360,6 +360,7 @@ public final class SchoolworkClient: Sendable {
             
             // Priority
             lines.append("   priority: \(item.schoolworkPriority)")
+            lines.append("   recurring: \(item.hasRecurrenceRules ? "Yes" : "No")")
             
             // Tags (include Schoolwork-midnight tag if midnight deadline was set)
             var tagList = item.tags

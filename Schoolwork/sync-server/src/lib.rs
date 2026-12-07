@@ -333,6 +333,7 @@ impl Service {
             source_id: source.id,
             list_name: source.name.clone(),
             calendar_id: request.calendar_id,
+            two_way: request.calendar_id.is_some(),
             delivery_id: ticket.id.to_string(),
             sequence: ticket.sequence,
             digest: fingerprint,

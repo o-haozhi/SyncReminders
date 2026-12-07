@@ -12,6 +12,7 @@ pub struct SyncBatch {
     pub source_id: Uuid,
     pub list_name: String,
     pub calendar_id: Option<String>,
+    pub two_way: bool,
     pub delivery_id: String,
     pub sequence: u64,
     pub digest: String,
@@ -31,6 +32,34 @@ pub struct SyncItem {
     pub priority: String,
     pub tags: Vec<String>,
     pub subtasks: Vec<String>,
+    pub recurring: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AgreedState {
+    pub title: String,
+    pub due_date: Option<NaiveDate>,
+    pub due_time: Option<NaiveTime>,
+    pub completed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PendingField<T> {
+    pub op_id: Uuid,
+    pub value: T,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PendingEdits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<PendingField<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<PendingField<(Option<NaiveDate>, Option<NaiveTime>)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<PendingField<bool>>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -42,6 +71,12 @@ pub struct AppleDetails {
     pub priority: String,
     pub tags: Vec<String>,
     pub subtasks: Vec<String>,
+    #[serde(default)]
+    pub recurring: bool,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub pending_fields: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -52,6 +87,10 @@ pub(super) struct AppleSource {
     pub(super) external_id: Option<String>,
     created_at: DateTime<Utc>,
     pub(super) details: AppleDetails,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agreed: Option<AgreedState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending: Option<PendingEdits>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -80,7 +119,9 @@ pub struct SyncStatus {
 pub(super) struct SyncSourceState {
     pub(super) status: SyncStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    calendar_id: Option<String>,
+    pub(super) calendar_id: Option<String>,
+    #[serde(default)]
+    pub(super) two_way: bool,
     sequence: u64,
     deliveries: VecDeque<Delivery>,
 }
@@ -186,7 +227,7 @@ impl SyncItem {
         }
     }
 
-    fn metadata(&self, list_name: &str) -> AppleDetails {
+    fn metadata(&self, list_name: &str, editable: bool) -> AppleDetails {
         AppleDetails {
             list_name: list_name.to_owned(),
             notes: self.notes.clone(),
@@ -194,6 +235,9 @@ impl SyncItem {
             priority: self.priority.clone(),
             tags: self.tags.clone(),
             subtasks: self.subtasks.clone(),
+            recurring: self.recurring,
+            editable,
+            pending_fields: Vec::new(),
         }
     }
 }

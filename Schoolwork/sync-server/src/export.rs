@@ -3,9 +3,9 @@ use regex::Regex;
 use schoolwork_core::SyncItem;
 use std::sync::LazyLock;
 
-const FIELDS: [&str; 12] = [
+const FIELDS: [&str; 13] = [
     "id", "title", "list", "due", "completed", "created", "notes", "flag", "priority", "tags", "parent",
-    "subtask",
+    "subtask", "recurring",
 ];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -62,13 +62,17 @@ fn boolean(text: &str) -> Option<bool> {
 }
 
 fn item(row: &[String], list_name: &str) -> Result<SyncItem, &'static str> {
-    let (external_id, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask) = match row {
+    let (external_id, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask, recurring_val) = match row {
+        [id, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask, rec] => {
+            let ext = id.trim();
+            (if ext.is_empty() { None } else { Some(ext.to_owned()) }, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask, boolean(rec).unwrap_or(false))
+        }
         [id, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask] => {
             let ext = id.trim();
-            (if ext.is_empty() { None } else { Some(ext.to_owned()) }, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask)
+            (if ext.is_empty() { None } else { Some(ext.to_owned()) }, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask, false)
         }
         [title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask] => {
-            (None, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask)
+            (None, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask, false)
         }
         _ => return Err("incomplete_row"),
     };
@@ -95,6 +99,7 @@ fn item(row: &[String], list_name: &str) -> Result<SyncItem, &'static str> {
         tags,
         subtasks: subtask.lines().map(str::trim).filter(|name| !name.is_empty())
             .map(str::to_owned).collect(),
+        recurring: recurring_val,
     })
 }
 
