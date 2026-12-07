@@ -744,9 +744,9 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
 
   // Row action buttons
   const actions = node('div', 'card-actions', '');
-  const editBtn = node('button', 'button small', isApple ? 'PC settings' : 'Edit');
+  const editBtn = node('button', 'button small', isReadOnlyApple ? 'PC settings' : 'Edit');
   editBtn.type = 'button';
-  editBtn.setAttribute('aria-label', isApple ? `Edit PC settings for ${title}` : `Edit ${title}`);
+  editBtn.setAttribute('aria-label', isReadOnlyApple ? `Edit PC settings for ${title}` : `Edit ${title}`);
   editBtn.addEventListener('click', () => openEditor(item));
   actions.append(editBtn);
 
@@ -941,7 +941,8 @@ function openEditor(item?: Assignment): void {
   if (!data || changing) return;
   editing = item?.id ?? null;
   const linked = Boolean(item?.apple);
-  editorHeading.textContent = linked ? 'Edit PC settings' : item ? 'Edit assignment' : 'Add reminder';
+  const readOnlyApple = linked && !item?.apple?.editable;
+  editorHeading.textContent = readOnlyApple ? 'Edit PC settings' : item ? 'Edit reminder' : 'Add reminder';
   title.value = item?.details.title ?? '';
   course.value = item?.details.course ?? '';
   dueDate.value = item ? item.details.dueDate ?? '' : (currentView === 'today' ? data.today : '');
@@ -951,7 +952,6 @@ function openEditor(item?: Assignment): void {
   const defaultList = currentView.startsWith('list:') ? currentView.slice(5) : '';
   taskEditor.open(data.organizer, item, defaultList);
 
-  const readOnlyApple = linked && !item?.apple?.editable;
   title.readOnly = readOnlyApple;
   dueDate.readOnly = readOnlyApple;
   dueTime.readOnly = readOnlyApple;

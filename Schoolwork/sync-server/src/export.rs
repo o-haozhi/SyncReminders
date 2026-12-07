@@ -168,6 +168,19 @@ mod tests {
         assert!(parse(&date_only, "Test", 1).unwrap()[0].due_time.is_none());
     }
 
+
+    #[test]
+    fn reads_export_with_id_and_recurring() {
+        const EXPORT_WITH_ID: &str = "Schoolwork export\n---\n   id: ek-uuid-abc\n   title: Recurring chore\n   list: Test\n   due: 29 Nov 2026 at 5:00 PM\n   completed: Yes\n   created: 28/11/26, 3:53:33 PM GMT+9\n   notes: Clean room\n   flag: No\n   priority: None\n   tags: home\n   parent:\n   subtask: Dust\n   recurring: Yes";
+        let items = parse(EXPORT_WITH_ID, "Test", 1).unwrap();
+        let item = &items[0];
+        assert_eq!(item.external_id.as_deref(), Some("ek-uuid-abc"));
+        assert_eq!(item.title, "Recurring chore");
+        assert!(item.completed);
+        assert!(item.recurring);
+        assert_eq!(item.subtasks, ["Dust"]);
+    }
+
     #[test]
     fn rejects_wrong_count_list_and_incomplete_export() {
         assert_eq!(parse(EXPORT, "Test", 2).err(), Some("row_count_mismatch"));

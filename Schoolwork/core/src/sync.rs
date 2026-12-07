@@ -271,9 +271,19 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
             let valid_ext = source.external_id.as_deref().is_none_or(|ext_id| {
                 valid_text(ext_id, 256) && ext_identities.insert((source.source_id, ext_id))
             });
+            let valid_agreed = source.agreed.as_ref().is_none_or(|agreed| {
+                valid_text(&agreed.title, 160)
+            });
+            let valid_pending = source.pending.as_ref().is_none_or(|pending| {
+                pending.title.as_ref().is_none_or(|p| !p.op_id.is_nil() && valid_text(&p.value, 160))
+                    && pending.deadline.as_ref().is_none_or(|p| !p.op_id.is_nil())
+                    && pending.completed.as_ref().is_none_or(|p| !p.op_id.is_nil())
+            });
             if item.reminder_source.is_some() || !sources.contains(&source.source_id)
                 || !source.details.valid()
                 || !valid_ext
+                || !valid_agreed
+                || !valid_pending
                 || !identities.insert((source.source_id, source.created_at))
             {
                 return Err("Invalid synced reminder in the saved assignment store.".into());
