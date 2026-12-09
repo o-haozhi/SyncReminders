@@ -166,7 +166,14 @@ enum ReminderWriteback {
             guard !FileManager.default.fileExists(atPath: url.path) else { return .conflict }
             try write(item, field.value)
             try Data().write(to: url, options: .atomic)
-            try store.save(item, commit: true)
+            do {
+                try store.save(item, commit: true)
+            } catch {
+                // EventKit returned a save error. Release this attempt so a later
+                // sync can re-read the field and retry against the agreed value.
+                try FileManager.default.removeItem(at: url)
+                return .failed
+            }
             guard let saved = store.calendarItem(withIdentifier: edit.externalId) as? EKReminder,
                   saved.refresh(), saved.calendar.calendarIdentifier == edit.calendarId,
                   read(saved) == field.value else { return .failed }
