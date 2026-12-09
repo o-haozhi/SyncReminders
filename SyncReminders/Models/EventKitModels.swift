@@ -83,6 +83,85 @@ public struct ExtractedReminderItem: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+// Due dates cross the wire as [date, time]. A date without a time is all-day.
+struct SyncDeadline: Decodable, Equatable, Sendable {
+    let date: String?
+    let time: String?
+
+    init(date: String?, time: String?) {
+        self.date = date
+        self.time = time
+    }
+
+    init(from decoder: Decoder) throws {
+        var values = try decoder.unkeyedContainer()
+        date = try values.decode(String?.self)
+        time = try values.decode(String?.self)
+        guard values.isAtEnd else { throw SchoolworkClientError.invalidResponse("Invalid deadline") }
+    }
+
+    init(_ value: DateComponents?) {
+        if let value, let y = value.year, let m = value.month, let d = value.day {
+            date = String(format: "%04d-%02d-%02d", y, m, d)
+            time = value.hour.map { String(format: "%02d:%02d:%02d", $0, value.minute ?? 0, value.second ?? 0) }
+        } else {
+            date = nil
+            time = nil
+        }
+    }
+
+    func components(timeZone: TimeZone?) throws -> DateComponents? {
+        guard let date else {
+            if time != nil { throw SchoolworkClientError.invalidResponse("Time without date") }
+            return nil
+        }
+        let parts = date.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { throw SchoolworkClientError.invalidResponse("Invalid date") }
+        var value = DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: timeZone,
+                                   year: parts[0], month: parts[1], day: parts[2])
+        if let time {
+            let clock = time.split(separator: ":").compactMap { Int($0) }
+            guard clock.count == 3, (0...23).contains(clock[0]), (0...59).contains(clock[1]), clock[2] == 0 else {
+                throw SchoolworkClientError.invalidResponse("Invalid time")
+            }
+            value.hour = clock[0]
+            value.minute = clock[1]
+            value.second = 0
+        }
+        guard value.isValidDate, SyncDeadline(value) == self else {
+            throw SchoolworkClientError.invalidResponse("Invalid deadline")
+        }
+        return value
+    }
+}
+
+struct PendingValue<Value: Decodable & Sendable>: Decodable, Sendable {
+    let opId: UUID
+    let value: Value
+}
+
+struct ReminderEdits: Decodable, Sendable {
+    struct Baseline: Decodable, Sendable {
+        let title: String
+        let dueDate: String?
+        let dueTime: String?
+        let completed: Bool
+    }
+    struct Pending: Decodable, Sendable {
+        let title: PendingValue<String>?
+        let deadline: PendingValue<SyncDeadline>?
+        let completed: PendingValue<Bool>?
+    }
+    let calendarId: String
+    let externalId: String
+    let agreed: Baseline
+    let pending: Pending
+}
+
+enum OperationOutcome: String, Sendable {
+    case applied, alreadyApplied, conflict, unavailable, failed
+}
+
 /// Structured export matching the Schoolwork export wire contract
 public struct SchoolworkExportPayload: Sendable {
     public let listName: String

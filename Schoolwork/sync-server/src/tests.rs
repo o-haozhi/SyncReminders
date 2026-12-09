@@ -177,3 +177,53 @@ fn trusted_loopback_replay_stale_tickets_and_empty_gate() {
     assert_eq!(status, 409);
     assert_eq!(error["error"], "delivery_conflict");
 }
+
+#[test]
+fn paired_https_writeback_delivers_then_confirms_edit_from_verified_phone_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::open(dir.path()).unwrap();
+    let pair = service.pair(LIST).unwrap();
+    let store = Arc::new(Mutex::new(Store::open(dir.path().join("store.json")).unwrap()));
+    let shared = store.clone();
+    let (listener, client) = start(&service, dir.path(), Arc::new(move |batch| {
+        shared.lock().unwrap().apply_sync(batch, local_now())
+    }));
+    let sync = |export: &str, outcomes: Option<Value>| {
+        let credentials = json!({"list_name": LIST, "pairing_token": pair.pairing_token});
+        let (code, ticket) = request(&listener, &client, "/v1/sync-ticket", credentials.clone());
+        assert_eq!(code, 200);
+        let mut body = credentials;
+        body["delivery_id"] = ticket["delivery_id"].clone();
+        body["calendar_id"] = json!("bound-calendar");
+        body["two_way"] = json!(true);
+        body["writeback"] = json!(true);
+        body["count"] = json!(1);
+        body["export"] = json!(export);
+        if let Some(results) = outcomes { body["outcomes"] = results; }
+        let (code, response) = request(&listener, &client, "/v1/sync-text", body);
+        assert_eq!(code, 200, "{response}");
+        response
+    };
+    let original = EXPORT.replace("---\ntitle:", "---\nid: ek-test\ntitle:");
+    assert_eq!(sync(&original, None)["added"], 1);
+    {
+        let mut state = store.lock().unwrap();
+        let row = &serde_json::to_value(state.snapshot(local_now())).unwrap()["assignments"][0];
+        let id = serde_json::from_value(row["id"].clone()).unwrap();
+        let mut draft: schoolwork_core::Draft = serde_json::from_value(row["details"].clone()).unwrap();
+        draft.title = "Shopping list".into();
+        state.save(Some(id), draft, local_now()).unwrap();
+    }
+    let response = sync(&original, None);
+    let proposal = &response["edits"][0];
+    assert_eq!(proposal["externalId"], "ek-test");
+    assert_eq!(proposal["calendarId"], "bound-calendar");
+    assert_eq!(proposal["agreed"]["title"], "Grocery");
+    let field = &proposal["pending"]["title"];
+    assert_eq!(field["value"], "Shopping list");
+    let op = field["opId"].as_str().unwrap();
+    let saved = original.replace("title: Grocery", "title: Shopping list");
+    let ack = sync(&saved, Some(json!({ (op): "applied" })));
+    assert_eq!(ack["confirmed"], json!([op]));
+    assert_eq!(sync(&saved, None)["edits"], json!([]));
+}

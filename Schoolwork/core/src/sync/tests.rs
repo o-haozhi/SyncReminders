@@ -19,6 +19,8 @@ fn item(title: &str, seconds: i64) -> SyncItem {
 
 fn batch(source_id: Uuid, list_name: &str, sequence: u64, items: Vec<SyncItem>) -> SyncBatch {
     SyncBatch {
+        writeback: false,
+        outcomes: None,
         source_id, list_name: list_name.into(),
         calendar_id: None,
         two_way: false,
@@ -497,4 +499,103 @@ fn preserves_agreed_baseline_during_field_conflict() {
     // Unrelated field (deadline) had no pending edit, so it advances independently
     assert_eq!(row.details.due_date, Some(now().date().succ_opt().unwrap()));
     assert_eq!(apple.agreed.as_ref().unwrap().due_date, Some(now().date().succ_opt().unwrap()));
+}
+
+#[test]
+fn writeback_confirms_only_current_operations_with_observed_saved_values() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let mut phone = item("Draft", 0);
+    phone.external_id = Some("ek-id".into());
+    let snapshot = |seq, entry: &SyncItem| {
+        let mut batch = batch(source, "Schoolwork", seq, vec![entry.clone()]);
+        batch.writeback = true;
+        batch.calendar_id = Some("calendar".into());
+        batch.two_way = true;
+        batch
+    };
+    store.apply_sync(snapshot(1, &phone), now()).unwrap();
+    let row = &store.data.assignments[0];
+    let id = row.id;
+    let mut desired = row.details.clone();
+    desired.title = "Edited draft".into();
+    store.save(Some(id), desired.clone(), now()).unwrap();
+    store.set_submitted(id, true).unwrap();
+    let delivery = snapshot(2, &phone);
+    let first = store.apply_sync(delivery.clone(), now()).unwrap();
+    let edit = &first.edits[0];
+    assert_eq!(edit.external_id, "ek-id");
+    assert_eq!(edit.calendar_id, "calendar");
+    assert_eq!(edit.agreed.title, "Draft");
+    let title_op = edit.pending.title.as_ref().unwrap().op_id;
+    let completion_op = edit.pending.completed.as_ref().unwrap().op_id;
+    assert!(store.apply_sync(delivery, now()).unwrap().edits.is_empty());
+
+    phone.title = desired.title.clone();
+    let mut partial = snapshot(3, &phone);
+    partial.outcomes = Some([(title_op, OperationOutcome::Applied),
+        (completion_op, OperationOutcome::AlreadyApplied)].into_iter().collect());
+    // Phone completion changed back before the verification read.
+    let receipt = store.apply_sync(partial.clone(), now()).unwrap();
+    assert_eq!(receipt.confirmed, [title_op]);
+    assert!(receipt.edits.is_empty());
+    drop(store);
+    let mut store = Store::open(path).unwrap();
+    assert_eq!(store.apply_sync(partial, now()).unwrap().confirmed, [title_op]);
+    let remaining = store.apply_sync(snapshot(4, &phone), now()).unwrap().edits;
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].pending.title.is_none());
+    assert_eq!(remaining[0].pending.completed.as_ref().unwrap().op_id, completion_op);
+
+    store.set_submitted(id, false).unwrap();
+    store.set_submitted(id, true).unwrap();
+    phone.completed = true;
+    let mut stale = snapshot(5, &phone);
+    stale.outcomes = Some([(completion_op, OperationOutcome::Applied)].into_iter().collect());
+    assert!(store.apply_sync(stale, now()).unwrap().confirmed.is_empty());
+    let pending = store.data.assignments[0].apple.as_ref().unwrap().pending.as_ref().unwrap();
+    assert_ne!(pending.completed.as_ref().unwrap().op_id, completion_op);
+
+    let mut opted_out = snapshot(6, &phone);
+    opted_out.two_way = false;
+    assert!(store.apply_sync(opted_out, now()).unwrap().edits.is_empty());
+}
+
+#[test]
+fn undo_while_phone_is_saving_survives_the_old_acknowledgment() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path.clone()).unwrap();
+    let sync = |seq, title| {
+        let mut phone = item(title, 0);
+        phone.external_id = Some("ek-draft".into());
+        let mut batch = batch(source, "Test", seq, vec![phone]);
+        batch.two_way = true;
+        batch.writeback = true;
+        batch.calendar_id = Some("cal".into());
+        batch
+    };
+    store.apply_sync(sync(1, "Original"), now()).unwrap();
+    let id = store.data.assignments[0].id;
+    let original = store.data.assignments[0].details.clone();
+    let mut draft = original.clone();
+    draft.title = "Changed".into();
+    store.save(Some(id), draft, now()).unwrap();
+    let offered = store.apply_sync(sync(2, "Original"), now()).unwrap().edits;
+    let old_op = offered[0].pending.title.as_ref().unwrap().op_id;
+
+    drop(store);
+    let mut store = Store::open(path).unwrap();
+    store.save(Some(id), original, now()).unwrap();
+    let mut ack = sync(3, "Changed");
+    ack.outcomes = Some([(old_op, OperationOutcome::Applied)].into_iter().collect());
+    store.apply_sync(ack, now()).unwrap();
+    let next = store.apply_sync(sync(4, "Changed"), now()).unwrap().edits;
+    let undo = next[0].pending.title.as_ref().unwrap();
+    assert_eq!(next[0].agreed.title, "Changed");
+    assert_eq!(undo.value, "Original");
+    assert_ne!(undo.op_id, old_op);
 }

@@ -18,7 +18,7 @@ public struct SyncResultSummary: Codable, Hashable, Sendable {
     public let unchanged: Int
     public let deleted: Int
     public let timestamp: Date
-    public let message: String
+    public var message: String
     
     public init(
         ok: Bool,
@@ -183,15 +183,16 @@ public final class SchoolworkClient: Sendable {
     }
 
     // MARK: - Sync Execution
-    public func sendSync(
+    func sendSync(
         baseURL: URL,
         pairingToken: String,
         certificate: Data,
         listName: String,
         calendarId: String? = nil,
         twoWay: Bool = false,
-        items: [ExtractedReminderItem]
-    ) async throws -> SyncResultSummary {
+        items: [ExtractedReminderItem],
+        outcomes: [UUID: OperationOutcome]? = nil
+    ) async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID]) {
         let session = try makeSession(baseURL: baseURL, certificate: certificate)
         defer { session.finishTasksAndInvalidate() }
         
@@ -235,6 +236,10 @@ public final class SchoolworkClient: Sendable {
         if let calId = calendarId, !calId.isEmpty {
             syncPayload["calendar_id"] = calId
         }
+        if twoWay { syncPayload["writeback"] = true }
+        if let outcomes {
+            syncPayload["outcomes"] = Dictionary(uniqueKeysWithValues: outcomes.map { ($0.key.uuidString, $0.value.rawValue) })
+        }
         syncReq.httpBody = try JSONSerialization.data(withJSONObject: syncPayload)
         
         let (syncData, syncHttp) = try await send(syncReq, using: session)
@@ -249,7 +254,16 @@ public final class SchoolworkClient: Sendable {
         let unchanged = syncJSON["unchanged"] as? Int ?? 0
         let deleted = syncJSON["deleted"] as? Int ?? 0
         
-        return SyncResultSummary(
+        struct Reply: Decodable {
+            let delivery_id: String
+            let edits: [ReminderEdits]?
+            let confirmed: [UUID]?
+        }
+        let reply = try JSONDecoder().decode(Reply.self, from: syncData)
+        guard reply.delivery_id == deliveryId else {
+            throw SchoolworkClientError.invalidResponse("Receipt belongs to another delivery")
+        }
+        let summary = SyncResultSummary(
             ok: true,
             deliveryId: deliveryId,
             pairingToken: pairingToken,
@@ -261,6 +275,7 @@ public final class SchoolworkClient: Sendable {
             timestamp: Date(),
             message: "Committed: \(added) added, \(updated) updated, \(unchanged) unchanged, \(deleted) deleted"
         )
+        return (summary, reply.edits ?? [], reply.confirmed ?? [])
     }
     
     private func handleCommonHTTPStatus(_ code: Int, data: Data) throws {

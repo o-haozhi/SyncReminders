@@ -1,6 +1,6 @@
 # SyncReminders & Schoolwork
 
-A prototype for one-tap, one-way sync from **Apple Reminders** on iOS to **Schoolwork** on Windows. The companion sends reminders directly over local Wi-Fi without using a hosted sync service.
+Sync **Apple Reminders** on iPhone with **Schoolwork** on Windows over local Wi-Fi. One tap sends the paired list to the PC. Enabling **Two-Way Sync (Beta)** also lets the companion apply pending PC edits to that list.
 
 ---
 
@@ -19,7 +19,7 @@ Built with SwiftUI and targeted for iOS 16.0+, the companion app provides a stre
 
 ### Key Features
 - **One-Tap Foreground Sync**: Send updates to your PC over local Wi-Fi and see progress and commit receipts (`+added`, `~updated`, `=unchanged`, `-deleted`).
-- **Direct EventKit Integration**: Reads reminders directly from the device's event store without mutating Apple Reminders data.
+- **EventKit write-back** saves title, deadline and completion edits to existing non-recurring reminders in the opted-in writable list. The companion checks the current phone value before saving each field and reports confirmed and outstanding edits.
 - **QR Code Pairing**: Scan the QR in Schoolwork to exchange a five-minute, single-use code for a revocable sync credential. The companion trusts the receiver certificate from the QR.
 - **Secure Keychain Storage**: Pairing tokens and receiver endpoints are encrypted and stored in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 - **List Switcher**: Easily switch between available Reminders lists or configure dedicated lists.
@@ -70,7 +70,7 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 1. **Local Transport**: The companion sends reminder snapshots directly to Schoolwork over local Wi-Fi. The companion validates HTTPS against the receiver certificate supplied during pairing. Generate a fresh QR to upgrade an older pairing or reconnect after the PC receiver identity changes.
 2. **Authoritative Ownership**:
-   - Apple Reminders is authoritative for synced task fields (title, deadline, completion).
+   - One-way lists follow the iPhone snapshot. For two-way lists, Windows keeps each pending edit until the phone value agrees. Conflicting phone edits and unavailable reminders can leave work pending for review.
    - Schoolwork on PC preserves local-only fields (course/class, PC alert preferences, notes).
    - PC-created reminders and unselected lists are never overwritten or deleted by sync.
 3. **Empty Snapshot Protection**: The receiver rejects empty snapshots with HTTP 409 (empty_list_unverified). Deleting the last reminder from an Apple list leaves its existing Windows copy intact.

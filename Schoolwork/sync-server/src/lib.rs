@@ -102,6 +102,10 @@ struct TicketRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SyncRequest {
+    #[serde(default)]
+    writeback: bool,
+    #[serde(default)]
+    outcomes: Option<std::collections::BTreeMap<Uuid, schoolwork_core::OperationOutcome>>,
     list_name: String,
     pairing_token: String,
     #[serde(default)]
@@ -312,6 +316,11 @@ impl Service {
         shutdown: &AtomicBool,
     ) -> Result<serde_json::Value, Reject> {
         let request: SyncRequest = serde_json::from_slice(body).map_err(|_| Reject(422, "invalid_snapshot"))?;
+        if request.export.len() > https::MAX_SNAPSHOT_BODY
+            || (request.outcomes.is_none() && body.len() > https::MAX_SNAPSHOT_BODY)
+        {
+            return Err(Reject(413, "snapshot_too_large"));
+        }
         let registry = self.registry().map_err(|_| Reject(503, "ticket_service_unavailable"))?;
         let source = registry.lists.iter().find(|source| source.authorizes(&request.list_name, &request.pairing_token))
             .ok_or(Reject(401, "unauthorized"))?;
@@ -336,8 +345,18 @@ impl Service {
         fingerprint_hasher.update(request.calendar_id.as_deref().unwrap_or("").as_bytes());
         fingerprint_hasher.update(&[0]);
         fingerprint_hasher.update(if request.two_way { b"1" } else { b"0" });
+        if request.writeback { fingerprint_hasher.update(b"writeback-v1"); }
+        if let Some(results) = &request.outcomes {
+            if !request.writeback || !request.two_way || request.calendar_id.is_none() || results.len() > 15_000 {
+                return Err(Reject(422, "invalid_writeback_results"));
+            }
+            fingerprint_hasher.update([0]);
+            fingerprint_hasher.update(serde_json::to_vec(results).map_err(|_| Reject(422, "invalid_writeback_results"))?);
+        }
         let fingerprint: String = fingerprint_hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         let result = handle(SyncBatch {
+            writeback: request.writeback,
+            outcomes: request.outcomes,
             source_id: source.id,
             list_name: source.name.clone(),
             calendar_id: request.calendar_id,
@@ -364,6 +383,8 @@ impl Service {
             "updated": result.updated,
             "unchanged": result.unchanged,
             "deleted": result.deleted,
+            "edits": result.edits,
+            "confirmed": result.confirmed,
         }))
     }
 }

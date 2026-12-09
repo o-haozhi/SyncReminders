@@ -12,7 +12,7 @@ use uuid::Uuid;
 mod reminders_import;
 pub use reminders_import::{ImportChoice, ImportPreview};
 mod sync;
-pub use sync::{AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
+pub use sync::{OperationOutcome, AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
 mod organizer;
 pub use organizer::{
     AssignmentExtra, EarlyAlert, EarlyUnit, EditScope, OrganizationGroup, OrganizationList, OrganizationSection,
@@ -471,7 +471,8 @@ impl Store {
                     let mut pending = source.pending.take().unwrap_or_default();
 
                     if title_changed {
-                        if details.title == agreed.title {
+                        if details.title == agreed.title
+                        && source.issued.as_ref().is_none_or(|sent| sent.title.is_none()) {
                             pending.title = None;
                         } else {
                             pending.title = Some(sync::PendingField {
@@ -482,7 +483,8 @@ impl Store {
                     }
 
                     if deadline_changed {
-                        if (details.due_date, details.due_time) == (agreed.due_date, agreed.due_time) {
+                        if (details.due_date, details.due_time) == (agreed.due_date, agreed.due_time)
+                        && source.issued.as_ref().is_none_or(|sent| sent.deadline.is_none()) {
                             pending.deadline = None;
                         } else {
                             pending.deadline = Some(sync::PendingField {
@@ -556,7 +558,9 @@ impl Store {
             });
             let mut pending = source.pending.take().unwrap_or_default();
 
-            if submitted == agreed.completed {
+            if submitted == agreed.completed
+                && source.issued.as_ref().is_none_or(|sent| sent.completed.is_none())
+            {
                 pending.completed = None;
             } else {
                 pending.completed = Some(sync::PendingField {

@@ -1,7 +1,7 @@
 use super::{Assignment, Data, Draft, ReminderChoice, Store};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 const RECEIPTS_PER_LIST: usize = 32;
@@ -9,6 +9,8 @@ const MAX_ITEMS: usize = 5_000;
 
 #[derive(Clone, Debug)]
 pub struct SyncBatch {
+    pub writeback: bool,
+    pub outcomes: Option<BTreeMap<Uuid, OperationOutcome>>,
     pub source_id: Uuid,
     pub list_name: String,
     pub calendar_id: Option<String>,
@@ -91,11 +93,38 @@ pub(super) struct AppleSource {
     pub(super) agreed: Option<AgreedState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pending: Option<PendingEdits>,
+    // The phone may still commit a previously issued operation while the PC edits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) issued: Option<PendingEdits>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OperationOutcome {
+    Applied,
+    AlreadyApplied,
+    Conflict,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderEdits {
+    pub calendar_id: String,
+    pub external_id: String,
+    pub agreed: AgreedState,
+    pub pending: PendingEdits,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SyncReceipt {
+    // Return commands only with a fresh commit. Cached receipt replays cannot issue writes.
+    #[serde(skip)]
+    pub edits: Vec<ReminderEdits>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed: Vec<Uuid>,
     pub ok: bool,
     pub receipt: Uuid,
     pub delivery_id: String,
@@ -155,6 +184,15 @@ pub struct LinkCandidate {
 }
 
 impl SyncBatch {
+    fn confirms(&self, id: Uuid) -> bool {
+        self.outcomes.as_ref().is_none_or(|results| matches!(results.get(&id),
+            Some(OperationOutcome::Applied | OperationOutcome::AlreadyApplied)))
+    }
+
+    fn observed_issued<T: PartialEq>(&self, field: Option<&PendingField<T>>, observed: &T) -> bool {
+        field.is_some_and(|p| self.confirms(p.op_id) && p.value == *observed)
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.source_id.is_nil() || self.sequence == 0
             || !valid_text(&self.list_name, 100)
@@ -477,6 +515,7 @@ impl Store {
 
         let mut invalidate_startup = Vec::new();
         let mut receipt = SyncReceipt {
+            edits: Vec::new(), confirmed: Vec::new(),
             ok: true, receipt: Uuid::new_v4(), delivery_id: batch.delivery_id.clone(),
             added: 0, updated: 0, unchanged: 0, deleted: 0,
         };
@@ -503,10 +542,12 @@ impl Store {
                 stored.apple.as_ref().and_then(|a| a.external_id.clone())
             });
 
+            let issued = stored.apple.as_ref().and_then(|a| a.issued.as_ref());
             let previous_agreed = stored.apple.as_ref().and_then(|a| a.agreed.clone());
             let mut pending = stored.apple.as_ref().and_then(|a| a.pending.clone()).unwrap_or_default();
             let title = if let Some(ref p_title) = pending.title {
-                if p_title.value == item.title {
+                if batch.confirms(p_title.op_id) && p_title.value == item.title {
+                    if batch.outcomes.is_some() { receipt.confirmed.push(p_title.op_id); }
                     pending.title = None;
                     item.title.clone()
                 } else {
@@ -517,7 +558,8 @@ impl Store {
             };
 
             let (due_date, due_time) = if let Some(ref p_dl) = pending.deadline {
-                if p_dl.value == (item.due_date, item.due_time) {
+                if batch.confirms(p_dl.op_id) && p_dl.value == (item.due_date, item.due_time) {
+                    if batch.outcomes.is_some() { receipt.confirmed.push(p_dl.op_id); }
                     pending.deadline = None;
                     (item.due_date, item.due_time)
                 } else {
@@ -528,7 +570,8 @@ impl Store {
             };
 
             let submitted = if let Some(ref p_comp) = pending.completed {
-                if p_comp.value == item.completed {
+                if batch.confirms(p_comp.op_id) && p_comp.value == item.completed {
+                    if batch.outcomes.is_some() { receipt.confirmed.push(p_comp.op_id); }
                     pending.completed = None;
                     item.completed
                 } else {
@@ -545,19 +588,22 @@ impl Store {
             };
 
             // Preserve last agreed value for pending fields during independent phone edits (conflict)
-            let agreed_title = if pending_opt.as_ref().is_some_and(|p| p.title.is_some()) {
+            let agreed_title = if pending_opt.as_ref().is_some_and(|p| p.title.is_some())
+                && !batch.observed_issued(issued.and_then(|p| p.title.as_ref()), &item.title) {
                 previous_agreed.as_ref().map(|a| a.title.clone()).unwrap_or_else(|| item.title.clone())
             } else {
                 item.title.clone()
             };
 
-            let (agreed_due_date, agreed_due_time) = if pending_opt.as_ref().is_some_and(|p| p.deadline.is_some()) {
+            let (agreed_due_date, agreed_due_time) = if pending_opt.as_ref().is_some_and(|p| p.deadline.is_some())
+                && !batch.observed_issued(issued.and_then(|p| p.deadline.as_ref()), &(item.due_date, item.due_time)) {
                 previous_agreed.as_ref().map(|a| (a.due_date, a.due_time)).unwrap_or((item.due_date, item.due_time))
             } else {
                 (item.due_date, item.due_time)
             };
 
-            let agreed_completed = if pending_opt.as_ref().is_some_and(|p| p.completed.is_some()) {
+            let agreed_completed = if pending_opt.as_ref().is_some_and(|p| p.completed.is_some())
+                && !batch.observed_issued(issued.and_then(|p| p.completed.as_ref()), &item.completed) {
                 previous_agreed.as_ref().map(|a| a.completed).unwrap_or(item.completed)
             } else {
                 item.completed
@@ -578,6 +624,7 @@ impl Store {
                 created_at: item.created_at,
                 details: meta,
                 agreed: Some(agreed),
+                issued: pending_opt.as_ref().and(issued).cloned(),
                 pending: pending_opt,
             };
 
@@ -640,6 +687,7 @@ impl Store {
                         details: meta,
                         agreed: Some(agreed),
                         pending: None,
+                        issued: None,
                     }),
                     extra: Default::default(),
                 };
@@ -672,6 +720,22 @@ impl Store {
             });
         }
         next.organizer.apply_apple_list(batch.source_id, &batch.list_name)?;
+        if batch.writeback && batch.two_way && batch.outcomes.is_none() {
+            if let Some(calendar_id) = &batch.calendar_id {
+                receipt.edits = next.assignments.iter_mut().filter_map(|row| {
+                    let apple = row.apple.as_mut()?;
+                    if apple.source_id != batch.source_id || apple.details.recurring { return None; }
+                    let edit = ReminderEdits {
+                        calendar_id: calendar_id.clone(),
+                        external_id: apple.external_id.clone()?,
+                        agreed: apple.agreed.clone()?,
+                        pending: apple.pending.clone()?,
+                    };
+                    apple.issued = Some(edit.pending.clone());
+                    Some(edit)
+                }).collect();
+            }
+        }
         self.commit(next)?;
         for id in invalidate_startup {
             self.startup_pending.remove(&id);

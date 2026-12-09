@@ -23,9 +23,9 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>SyncReminders reads your selected Apple Reminders list to synchronize them directly with your Schoolwork desktop application on PC.</string>
+	<string>SyncReminders reads the list you pair with Schoolwork. When you enable two-way sync, it also saves your PC edits to that list.</string>
 	<key>NSRemindersUsageDescription</key>
-	<string>SyncReminders reads your selected Apple Reminders list to synchronize them directly with your Schoolwork desktop application on PC.</string>
+	<string>SyncReminders reads the list you pair with Schoolwork. When you enable two-way sync, it also saves your PC edits to that list.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Camera access is required to scan the Schoolwork pairing QR code displayed on your PC screen.</string>
 	<key>NSLocalNetworkUsageDescription</key>

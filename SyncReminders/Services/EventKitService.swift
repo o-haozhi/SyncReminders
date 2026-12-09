@@ -69,7 +69,8 @@ public actor EventKitService {
         }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
     
-    public func fetchReminders(in listName: String, calendarId: String? = nil, requireWritable: Bool = false) async -> (items: [ExtractedReminderItem], calendarFound: Bool, isWritable: Bool) {
+    public func fetchReminders(in listName: String, calendarId: String? = nil, requireWritable: Bool = false, fresh: Bool = false) async -> (items: [ExtractedReminderItem], calendarFound: Bool, isWritable: Bool) {
+        let eventStore = fresh ? EKEventStore() : self.eventStore
         let calendars = eventStore.calendars(for: .reminder)
         let calendar: EKCalendar?
         if let calendarId = calendarId, !calendarId.isEmpty {
@@ -89,12 +90,13 @@ public actor EventKitService {
         
         let predicate = eventStore.predicateForReminders(in: [calendar])
         
-        let reminders: [EKReminder] = await withCheckedContinuation { continuation in
+        let fetched: [EKReminder]? = await withCheckedContinuation { continuation in
             eventStore.fetchReminders(matching: predicate) { found in
-                continuation.resume(returning: found ?? [])
+                continuation.resume(returning: found)
             }
         }
         
+        guard let reminders = fetched else { return ([], false, isWritable) }
         let extracted = reminders.map { rem in
             let subtasks: [String] = []
             let isFlagged = rem.notes?.contains("#flag") == true || rem.priority == 1
@@ -126,5 +128,78 @@ public actor EventKitService {
         let nsString = text as NSString
         let results = regex?.matches(in: text, range: NSRange(location: 0, length: nsString.length)) ?? []
         return results.map { nsString.substring(with: $0.range(at: 1)) }
+    }
+}
+
+@MainActor
+enum ReminderWriteback {
+    private static func marker(_ id: UUID) throws -> URL {
+        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+        let folder = support.appendingPathComponent("WritebackAttempts", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent(id.uuidString)
+    }
+
+    // Record the operation before committing. After an interruption, a different phone
+    // value might be a newer user edit, even if it now equals the original baseline.
+    private static func apply<Value: Equatable & Decodable & Sendable>(
+        _ field: PendingValue<Value>, expected: Value, edit: ReminderEdits,
+        read: (EKReminder) -> Value, write: (EKReminder, Value) throws -> Void
+    ) -> OperationOutcome {
+        let status = EKEventStore.authorizationStatus(for: .reminder)
+        if #available(iOS 17, *) {
+            guard status == .fullAccess else { return .unavailable }
+        } else {
+            guard status == .authorized else { return .unavailable }
+        }
+        let store = EKEventStore()
+        guard let item = store.calendarItem(withIdentifier: edit.externalId) as? EKReminder,
+              item.calendar.calendarIdentifier == edit.calendarId,
+              item.calendar.allowsContentModifications, !item.hasRecurrenceRules else { return .unavailable }
+        let current = read(item)
+        if current == field.value { return .alreadyApplied }
+        guard current == expected else { return .conflict }
+
+        do {
+            let url = try marker(field.opId)
+            guard !FileManager.default.fileExists(atPath: url.path) else { return .conflict }
+            try write(item, field.value)
+            try Data().write(to: url, options: .atomic)
+            try store.save(item, commit: true)
+            guard let saved = store.calendarItem(withIdentifier: edit.externalId) as? EKReminder,
+                  saved.refresh(), saved.calendar.calendarIdentifier == edit.calendarId,
+                  read(saved) == field.value else { return .failed }
+            return .applied
+        } catch {
+            return .failed
+        }
+    }
+
+    static func apply(_ edit: ReminderEdits) -> [UUID: OperationOutcome] {
+        var results: [UUID: OperationOutcome] = [:]
+        if let title = edit.pending.title {
+            results[title.opId] = apply(title, expected: edit.agreed.title, edit: edit,
+                                        read: { $0.title ?? "" }, write: { $0.title = $1 })
+        }
+        if let deadline = edit.pending.deadline {
+            let expected = SyncDeadline(date: edit.agreed.dueDate, time: edit.agreed.dueTime)
+            results[deadline.opId] = apply(deadline, expected: expected, edit: edit,
+                                           read: { SyncDeadline($0.dueDateComponents) },
+                                           write: { item, desired in
+                item.dueDateComponents = try desired.components(timeZone: item.dueDateComponents?.timeZone)
+            })
+        }
+        if let completion = edit.pending.completed {
+            results[completion.opId] = apply(completion, expected: edit.agreed.completed, edit: edit,
+                                             read: { $0.isCompleted }, write: { $0.isCompleted = $1 })
+        }
+        return results
+    }
+
+    static func forgetConfirmed(_ ids: [UUID]) {
+        for id in ids {
+            if let url = try? marker(id) { try? FileManager.default.removeItem(at: url) }
+        }
     }
 }

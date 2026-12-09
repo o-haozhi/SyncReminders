@@ -210,13 +210,13 @@ public final class SyncManager: ObservableObject {
                 ])
             }
 
-                        // Fetch reminders from EventKit using bound calendarId when available
+            // Fetch reminders from EventKit using bound calendarId when available
             self.syncProgress = "Reading \"\(config.listName)\"…"
             let (items, calendarFound, isWritable) = await eventKit.fetchReminders(
                 in: config.listName,
                 calendarId: config.calendarId,
                 requireWritable: isTwoWay
-                        )
+            )
 
             guard calendarFound else {
                 throw NSError(domain: "SyncReminders", code: 21, userInfo: [
@@ -232,7 +232,7 @@ public final class SyncManager: ObservableObject {
 
             // Send to Schoolwork PC: send explicit two-way consent and bound calendarId
             self.syncProgress = "Connecting to \(config.host)…"
-            let summary = try await client.sendSync(
+            let first = try await client.sendSync(
                 baseURL: baseURL,
                 pairingToken: config.pairingToken,
                 certificate: certificate,
@@ -242,6 +242,49 @@ public final class SyncManager: ObservableObject {
                 items: items
             )
             
+            var summary = first.summary
+            if !first.edits.isEmpty {
+                guard let calendarId = config.calendarId, config.isTwoWay,
+                      first.edits.allSatisfy({ $0.calendarId == calendarId }) else {
+                    throw SchoolworkClientError.calendarMismatch
+                }
+                func checkConsent() throws {
+                    guard let current = pairingConfig, current.isTwoWay,
+                          current.pairingToken == config.pairingToken,
+                          current.calendarId == calendarId else {
+                        throw SchoolworkClientError.invalidResponse("Pairing or two-way consent changed during sync.")
+                    }
+                }
+                syncProgress = "Applying PC edits…"
+                var results: [UUID: OperationOutcome] = [:]
+                for edit in first.edits {
+                    await Task.yield()
+                    try checkConsent()
+                    results.merge(ReminderWriteback.apply(edit)) { _, latest in latest }
+                }
+                try checkConsent()
+                let saved = await eventKit.fetchReminders(in: config.listName, calendarId: calendarId,
+                                                          requireWritable: true, fresh: true)
+                try checkConsent()
+                guard saved.calendarFound, saved.isWritable else {
+                    throw SchoolworkClientError.invalidResponse("Could not verify the saved reminders. Sync again.")
+                }
+                let acknowledgment = try await client.sendSync(
+                    baseURL: baseURL, pairingToken: config.pairingToken, certificate: certificate,
+                    listName: config.listName, calendarId: calendarId, twoWay: true,
+                    items: saved.items, outcomes: results)
+                ReminderWriteback.forgetConfirmed(acknowledgment.confirmed)
+                summary = acknowledgment.summary
+                let waiting = results.count - acknowledgment.confirmed.count
+                let conflicts = results.values.filter { $0 == .conflict }.count
+                let unavailable = results.values.filter { $0 == .unavailable }.count
+                let failed = results.values.filter { $0 == .failed }.count
+                summary.message = "PC edits confirmed: \(acknowledgment.confirmed.count). Unconfirmed: \(waiting)."
+                if waiting > 0 {
+                    summary.message += " Conflicts: \(conflicts). Unavailable: \(unavailable). Save failures: \(failed)."
+                }
+            }
+
             // Update state: preserve any configuration changes (such as opt-out) made while sync was running.
             // Show a sync receipt only for the pairing and calendar that produced it.
             if var currentConfig = self.pairingConfig,
