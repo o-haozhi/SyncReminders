@@ -379,11 +379,9 @@ public final class SchoolworkClient: Sendable {
             lines.append("   priority: \(item.schoolworkPriority)")
             
             // Tags (include Schoolwork-midnight tag if midnight deadline was set)
-            var tagList = item.tags
-            if let dc = item.dueDateComponents, dc.hour == 0 && dc.minute == 0 && (dc.second ?? 0) == 0 {
-                if !tagList.contains(where: { $0.caseInsensitiveCompare("Schoolwork-midnight") == .orderedSame }) {
-                    tagList.append("Schoolwork-midnight")
-                }
+            var tagList = item.tags.filter { $0.caseInsensitiveCompare("Schoolwork-midnight") != .orderedSame }
+            if SyncDeadline(item.dueDateComponents).time == "00:00:00" {
+                tagList.append("Schoolwork-midnight")
             }
             lines.append("   tags: \(tagList.joined(separator: ", "))")
             

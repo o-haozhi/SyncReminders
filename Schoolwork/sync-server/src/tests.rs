@@ -234,6 +234,51 @@ fn paired_https_writeback_delivers_then_confirms_edit_from_verified_phone_snapsh
 }
 
 #[test]
+fn paired_https_distinguishes_midnight_all_day_and_no_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::open(dir.path()).unwrap();
+    let pair = service.pair(LIST).unwrap();
+    let store = Arc::new(Mutex::new(Store::open(dir.path().join("store.json")).unwrap()));
+    let shared = store.clone();
+    let (listener, client) = start(&service, dir.path(), Arc::new(move |batch| {
+        shared.lock().unwrap().apply_sync(batch, local_now())
+    }));
+    let sync = |export: &str, outcomes: Option<Value>|
+        paired_snapshot(&listener, &client, &pair.pairing_token, export, outcomes);
+    let midnight = EXPORT.replace("---\ntitle:", "---\nid: lab\ntitle:");
+    let all_day = midnight.replace("tags: Schoolwork-midnight", "tags:");
+    let undated = all_day.replace("due: 29 Nov 2026 at 12:00 AM", "due:");
+    let day = json!("2026-11-29");
+    let mut phone = &all_day;
+    assert_eq!(sync(phone, None)["added"], 1);
+
+    for (date, time, next) in [
+        (day.clone(), json!("00:00:00"), &midnight),
+        (day, Value::Null, &all_day),
+        (Value::Null, Value::Null, &undated),
+    ] {
+        {
+            let mut state = store.lock().unwrap();
+            let row = &serde_json::to_value(state.snapshot(local_now())).unwrap()["assignments"][0];
+            let id = serde_json::from_value(row["id"].clone()).unwrap();
+            let mut draft = row["details"].clone();
+            draft["dueDate"] = date.clone();
+            draft["dueTime"] = time.clone();
+            state.save(Some(id), serde_json::from_value(draft).unwrap(), local_now()).unwrap();
+        }
+        let proposal = sync(phone, None);
+        let field = &proposal["edits"][0]["pending"]["deadline"];
+        assert_eq!(field["value"], json!([date, time]));
+        let op = field["opId"].as_str().unwrap();
+        let outcome = Some(json!({ (op): "applied" }));
+        assert_eq!(sync(phone, outcome.clone())["confirmed"], json!([]));
+        assert_eq!(sync(next, outcome)["confirmed"], json!([op]));
+        assert_eq!(sync(next, None)["edits"], json!([]));
+        phone = next;
+    }
+}
+
+#[test]
 fn paired_snapshot_isolates_replacement_and_preserves_retained_pc_copy() {
     use schoolwork_core::MissingChoice;
     let dir = tempfile::tempdir().unwrap();

@@ -1031,6 +1031,7 @@ function openEditor(item?: Assignment): void {
 }
 
 function updateDeadlineControls(): void {
+  if (!dueDate.value) dueTime.value = '';
   dueTime.disabled = !dueDate.value;
   reminders.disabled = !dueDate.value;
   reminderNote.textContent = dueDate.value
@@ -1110,7 +1111,7 @@ form.addEventListener('submit', async event => {
     title: title.value,
     course: course.value,
     dueDate: dueDate.value || null,
-    dueTime: dueDate.value && dueTime.value ? `${dueTime.value}:00` : null,
+    dueTime: dueDate.value && dueTime.value ? `${dueTime.value.slice(0, 5)}:00` : null,
     reminders: reminderChoice(reminders.value),
   };
   save.disabled = true;

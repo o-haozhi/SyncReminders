@@ -179,6 +179,7 @@ public struct EventKitProbeView: View {
             report += "ID: \(item.id)\n"
             report += "Title: \(item.title)\n"
             report += "Created: \(item.creationDate?.description ?? "none")\n"
+            report += "Start: \(item.startDateComponents.map(formatComponents) ?? "none")\n"
             report += "Due: \(item.dueDateComponents.map(formatComponents) ?? "none")\n"
             report += "Completed: \(item.isCompleted)\n"
             report += "Priority: \(item.priority) (\(item.schoolworkPriority))\n"

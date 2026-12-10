@@ -107,6 +107,7 @@ public actor EventKitService {
                 title: rem.title ?? "",
                 listName: calendar.title,
                 creationDate: rem.creationDate,
+                startDateComponents: rem.startDateComponents,
                 dueDateComponents: rem.dueDateComponents,
                 isCompleted: rem.isCompleted,
                 completionDate: rem.completionDate,
@@ -174,12 +175,53 @@ enum ReminderWriteback {
                 try FileManager.default.removeItem(at: url)
                 return .failed
             }
-            guard let saved = store.calendarItem(withIdentifier: edit.externalId) as? EKReminder,
-                  saved.refresh(), saved.calendar.calendarIdentifier == edit.calendarId,
+            let verificationStore = EKEventStore()
+            guard let saved = verificationStore.calendarItem(withIdentifier: edit.externalId) as? EKReminder,
+                  saved.calendar.calendarIdentifier == edit.calendarId,
                   read(saved) == field.value else { return .failed }
             return .applied
         } catch {
             return .failed
+        }
+    }
+
+    private static func timedDate(_ components: DateComponents?) -> Date? {
+        guard let components, components.hour != nil else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = components.timeZone ?? .current
+        return calendar.date(from: components)
+    }
+
+    private static func setDeadline(_ desired: SyncDeadline, on item: EKReminder) throws {
+        let oldDue = item.dueDateComponents
+        let oldStart = item.startDateComponents
+        let components = try desired.components(timeZone: oldDue?.timeZone)
+        let oldTime = timedDate(oldDue)
+        let newTime = timedDate(components)
+        // Capture the due-time alarms before changing the dates. Location
+        // alarms and separately scheduled early alerts have their own meaning.
+        let timeAlarms = (item.alarms ?? []).filter { $0.structuredLocation == nil && $0.proximity == .none }
+        let oldDueAlarms = timeAlarms.filter { alarm in
+            guard let oldTime else { return false }
+            if let date = alarm.absoluteDate { return date == oldTime }
+            return alarm.relativeOffset == 0
+        }
+        let tracksDue = oldStart == nil || (oldDue != nil
+            && SyncDeadline(oldStart) == SyncDeadline(oldDue)
+            && oldStart?.timeZone == oldDue?.timeZone)
+        if let components {
+            if tracksDue { item.startDateComponents = components }
+            item.dueDateComponents = components
+        } else {
+            item.dueDateComponents = nil
+            if tracksDue { item.startDateComponents = nil }
+        }
+        for alarm in oldDueAlarms {
+            if let newTime, alarm.absoluteDate == newTime { continue }
+            item.removeAlarm(alarm)
+        }
+        if let newTime, !timeAlarms.contains(where: { $0.absoluteDate == newTime }) {
+            item.addAlarm(EKAlarm(absoluteDate: newTime))
         }
     }
 
@@ -193,9 +235,7 @@ enum ReminderWriteback {
             let expected = SyncDeadline(date: edit.agreed.dueDate, time: edit.agreed.dueTime)
             results[deadline.opId] = apply(deadline, expected: expected, edit: edit,
                                            read: { SyncDeadline($0.dueDateComponents) },
-                                           write: { item, desired in
-                item.dueDateComponents = try desired.components(timeZone: item.dueDateComponents?.timeZone)
-            })
+                                           write: { try setDeadline($1, on: $0) })
         }
         if let completion = edit.pending.completed {
             results[completion.opId] = apply(completion, expected: edit.agreed.completed, edit: edit,

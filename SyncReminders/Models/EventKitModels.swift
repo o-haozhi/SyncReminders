@@ -29,6 +29,7 @@ public struct ExtractedReminderItem: Identifiable, Hashable, Codable, Sendable {
     public let title: String
     public let listName: String
     public let creationDate: Date?
+    public let startDateComponents: DateComponents?
     public let dueDateComponents: DateComponents?
     public let isCompleted: Bool
     public let completionDate: Date?
@@ -45,6 +46,7 @@ public struct ExtractedReminderItem: Identifiable, Hashable, Codable, Sendable {
         title: String,
         listName: String,
         creationDate: Date?,
+        startDateComponents: DateComponents? = nil,
         dueDateComponents: DateComponents?,
         isCompleted: Bool,
         completionDate: Date?,
@@ -60,6 +62,7 @@ public struct ExtractedReminderItem: Identifiable, Hashable, Codable, Sendable {
         self.title = title
         self.listName = listName
         self.creationDate = creationDate
+        self.startDateComponents = startDateComponents
         self.dueDateComponents = dueDateComponents
         self.isCompleted = isCompleted
         self.completionDate = completionDate
@@ -117,7 +120,12 @@ struct SyncDeadline: Decodable, Equatable, Sendable {
         }
         let parts = date.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { throw SchoolworkClientError.invalidResponse("Invalid date") }
-        var value = DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: timeZone,
+        // Date-only reminders float. Give a new timed deadline a concrete zone
+        // when the previous date was floating, including an explicit 00:00.
+        let zone: TimeZone? = time == nil ? nil : (timeZone ?? .current)
+        var calendar = Calendar(identifier: .gregorian)
+        if let zone { calendar.timeZone = zone }
+        var value = DateComponents(calendar: calendar, timeZone: zone,
                                    year: parts[0], month: parts[1], day: parts[2])
         if let time {
             let clock = time.split(separator: ":").compactMap { Int($0) }
