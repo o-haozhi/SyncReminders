@@ -12,7 +12,7 @@ use uuid::Uuid;
 mod reminders_import;
 pub use reminders_import::{ImportChoice, ImportPreview};
 mod sync;
-pub use sync::{ConflictChoice, OperationOutcome, AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
+pub use sync::{ConflictChoice, MissingChoice, OperationOutcome, AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
 mod organizer;
 pub use organizer::{
     AssignmentExtra, EarlyAlert, EarlyUnit, EditScope, OrganizationGroup, OrganizationList, OrganizationSection,
@@ -104,7 +104,7 @@ impl Assignment {
         let source = self.apple.as_ref()?;
         let mut details = source.details.clone();
         let is_two_way = sources.iter().any(|s| s.status.source_id == source.source_id && s.two_way && s.calendar_id.is_some());
-        let editable = is_two_way && source.external_id.is_some() && !details.recurring;
+        let editable = is_two_way && source.external_id.is_some() && !details.recurring && details.missing_review.is_none();
         details.editable = editable;
         let mut pending_fields = Vec::new();
         if let Some(ref p) = source.pending {
@@ -447,6 +447,9 @@ impl Store {
             let item = next.assignments.iter_mut().find(|item| item.id == id)
                 .ok_or("That assignment could not be found.")?;
             if let Some(ref mut source) = item.apple {
+                if source.details.missing_review.is_some() {
+                    return Err("Review the missing iPhone reminder before editing.".into());
+                }
                 let title_changed = item.details.title != details.title;
                 let deadline_changed = item.details.due_date != details.due_date || item.details.due_time != details.due_time;
                 if (title_changed && source.details.conflicts.title.is_some())
@@ -544,6 +547,9 @@ impl Store {
             return Ok(());
         }
         if let Some(ref mut source) = item.apple {
+            if source.details.missing_review.is_some() {
+                return Err("Review the missing iPhone reminder before changing completion.".into());
+            }
             if source.details.conflicts.completed.is_some() {
                 return Err("Resolve the completion conflict on the reminder first.".into());
             }
@@ -641,6 +647,9 @@ impl Store {
         let mut next = self.data.clone();
         let index = next.assignments.iter().position(|item| item.id == id)
             .ok_or("That assignment could not be found.")?;
+        if next.assignments[index].apple.as_ref().is_some_and(|a| a.details.missing_review.is_some()) {
+            return Err("Review the missing iPhone reminder before discarding its PC edits.".into());
+        }
         next.assignments.remove(index);
         self.commit(next)?;
         self.startup_pending.remove(&id);

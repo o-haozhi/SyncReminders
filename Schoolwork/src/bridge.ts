@@ -87,6 +87,7 @@ interface FieldConflict<T> {
 }
 
 export interface AppleDetails {
+  missingReview: string | null;
   conflicts: {
     title: FieldConflict<string> | null;
     deadline: FieldConflict<[string | null, string | null]> | null;
@@ -362,6 +363,7 @@ function appleDetails(raw: unknown): AppleDetails | null {
   const value = object(raw, 'Apple reminder details');
   const conflicts = object(value.conflicts ?? {}, 'sync conflicts');
   return {
+    missingReview: optionalId(value.missingReview ?? null),
     conflicts: {
       title: fieldConflict(conflicts.title, phone => text(phone, 'iPhone title')),
       deadline: fieldConflict(conflicts.deadline, conflictDeadline),
@@ -489,6 +491,8 @@ export const api = {
     decodeSnapshot(await invoke('save', { id, details, ...(extra ? { extra } : {}) })),
   organize: async (action: OrganizerAction) => decodeSnapshot(await invoke('organize', { action })),
   setSubmitted: async (id: string, submitted: boolean) => decodeSnapshot(await invoke('set_submitted', { id, submitted })),
+  resolveMissingReminder: async (id: string, reviewId: string, choice: 'keepCopy' | 'discard') =>
+    decodeSnapshot(await invoke('resolve_missing_reminder', { id, reviewId, choice })),
   resolveSyncConflict: async (id: string, conflictId: string, choice: 'keepPc' | 'usePhone') =>
     decodeSnapshot(await invoke('resolve_sync_conflict', { id, conflictId, choice })),
   deleteAssignment: async (id: string) => decodeSnapshot(await invoke('delete_assignment', { id })),

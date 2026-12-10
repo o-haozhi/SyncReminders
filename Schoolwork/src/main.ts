@@ -83,6 +83,7 @@ const save = element('save', HTMLButtonElement);
 const deleteDialog = element('delete-dialog', HTMLDialogElement);
 const deleteDescription = element('delete-description', HTMLParagraphElement);
 const deleteError = element('delete-error', HTMLParagraphElement);
+const deleteHeading = element('delete-heading', HTMLHeadingElement);
 const confirmDelete = element('confirm-delete', HTMLButtonElement);
 const cancelDelete = element('cancel-delete', HTMLButtonElement);
 
@@ -641,7 +642,7 @@ function addConflictChoices(body: HTMLElement, item: Assignment): void {
     group.append(node('legend', '', field + ' needs review'));
     for (const [choice, label, value] of [['keepPc', 'Keep PC', pc], ['usePhone', 'Use iPhone', phone]] as const) {
       const option = node('div', 'conflict-option', '');
-      const button = node('button', 'button small', label);
+      const button = node('button', 'button small sync-review-action', label);
       button.type = 'button';
       button.setAttribute('aria-label', label + ' ' + field + ' for ' + item.details.title + ': ' + value);
       button.addEventListener('click', () => void mutate(pageError,
@@ -683,7 +684,7 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
   } else if (isReadOnlyApple) {
     checkBtn.disabled = true;
     checkBtn.setAttribute('aria-disabled', 'true');
-    const reason = apple?.recurring ? 'Recurring Apple reminders are read-only on Windows' : 'Enable Two-Way Sync in the iPhone companion to edit this reminder';
+    const reason = apple?.missingReview ? 'This reminder is missing from the paired list' : apple?.recurring ? 'Recurring Apple reminders are read-only on Windows' : 'Enable Two-Way Sync in the iPhone companion to edit this reminder';
     checkBtn.title = `Synced from iPhone · ${reason}`;
     checkBtn.setAttribute('aria-label', `Synced from iPhone: ${title} (${reason})`);
   } else {
@@ -741,7 +742,9 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
 
   if (isApple) {
     metaLine.append(node('span', 'meta-pill apple-readonly', `📱 ${apple!.listName}`));
-    if (apple!.pendingFields && apple!.pendingFields.length > 0) {
+    if (apple!.missingReview) {
+      metaLine.append(node('span', 'meta-pill pending-sync', 'Missing from iPhone list'));
+    } else if (apple!.pendingFields && apple!.pendingFields.length > 0) {
       metaLine.append(node('span', 'meta-pill pending-sync', '⏳ Pending sync'));
     }
   } else {
@@ -779,21 +782,37 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
 
   // Row action buttons
   const actions = node('div', 'card-actions', '');
-  const editBtn = node('button', 'button small', isReadOnlyApple ? 'PC settings' : 'Edit');
-  editBtn.type = 'button';
-  editBtn.setAttribute('aria-label', isReadOnlyApple ? `Edit PC settings for ${title}` : `Edit ${title}`);
-  editBtn.addEventListener('click', () => openEditor(item));
-  actions.append(editBtn);
+  const reviewId = apple?.missingReview;
+  if (reviewId) {
+    body.append(node('p', 'task-notes',
+      'Your PC edits are still here. Keep this reminder as a separate PC task or discard it.'));
+    const keep = node('button', 'button small sync-review-action', 'Keep PC-only copy');
+    keep.type = 'button';
+    keep.addEventListener('click', () => void mutate(pageError,
+      () => api.resolveMissingReminder(item.id, reviewId, 'keepCopy')));
+    actions.append(keep);
+  } else {
+    const editBtn = node('button', 'button small', isReadOnlyApple ? 'PC settings' : 'Edit');
+    editBtn.type = 'button';
+    editBtn.setAttribute('aria-label', isReadOnlyApple ? `Edit PC settings for ${title}` : `Edit ${title}`);
+    editBtn.addEventListener('click', () => openEditor(item));
+    actions.append(editBtn);
+  }
 
-  const deleteBtn = node('button', 'button small', 'Delete');
+  const deleteBtn = node('button', 'button small', reviewId ? 'Discard PC edits' : 'Delete');
   deleteBtn.type = 'button';
-  deleteBtn.setAttribute('aria-label', `Delete ${title}`);
+  if (reviewId) deleteBtn.classList.add('sync-review-action');
+  deleteBtn.setAttribute('aria-label', (reviewId ? 'Discard PC edits for ' : 'Delete ') + title);
   deleteBtn.addEventListener('click', () => {
     if (changing) return;
     deleting = item;
-    deleteDescription.textContent = isApple
-      ? `Delete “${title}” from this PC? If it’s still on your iPhone, the next sync will add it back.`
-      : `“${title}” and its reminders will be permanently removed from Schoolwork.`;
+    deleteHeading.textContent = reviewId ? 'Discard PC edits?' : 'Delete assignment?';
+    confirmDelete.textContent = reviewId ? 'Discard PC edits' : 'Delete assignment';
+    deleteDescription.textContent = reviewId
+      ? 'This removes the retained reminder and its edits from this PC. Any reminder on your iPhone stays in place.'
+      : isApple
+        ? `Delete “${title}” from this PC? If it’s still on your iPhone, the next sync will add it back.`
+        : `“${title}” and its reminders will be permanently removed from Schoolwork.`;
     message(deleteError, null);
     deleteDialog.showModal();
   });
@@ -883,6 +902,8 @@ async function mutate(
 ): Promise<boolean> {
   if (changing) return false;
   changing = true;
+  const reviewActions = taskContainer.querySelectorAll<HTMLButtonElement>('button.sync-review-action');
+  reviewActions.forEach(button => { button.disabled = true; });
   version++;
   message(output, null);
   try {
@@ -893,6 +914,7 @@ async function mutate(
     return false;
   } finally {
     changing = false;
+    reviewActions.forEach(button => { button.disabled = false; });
     if (queuedRefresh && !document.hidden && !loading) {
       void refresh();
     }
@@ -973,7 +995,7 @@ quickAddForm.addEventListener('submit', async event => {
 });
 
 function openEditor(item?: Assignment): void {
-  if (!data || changing) return;
+  if (!data || changing || item?.apple?.missingReview) return;
   editing = item?.id ?? null;
   const linked = Boolean(item?.apple);
   const readOnlyApple = linked && !item?.apple?.editable;
@@ -1057,7 +1079,10 @@ element('delete-form', HTMLFormElement).addEventListener('submit', async event =
   confirmDelete.disabled = true;
   cancelDelete.disabled = true;
   try {
-    if (await mutate(deleteError, () => api.deleteAssignment(item.id))) {
+    const reviewId = item.apple?.missingReview;
+    if (await mutate(deleteError, () => reviewId
+      ? api.resolveMissingReminder(item.id, reviewId, 'discard')
+      : api.deleteAssignment(item.id))) {
       deleteDialog.close();
     }
   } finally {

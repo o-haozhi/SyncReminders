@@ -178,6 +178,25 @@ fn trusted_loopback_replay_stale_tickets_and_empty_gate() {
     assert_eq!(error["error"], "delivery_conflict");
 }
 
+fn paired_snapshot(
+    listener: &Listener, client: &ClientConfig, token: &str, export: &str, outcomes: Option<Value>,
+) -> Value {
+    let credentials = json!({"list_name": LIST, "pairing_token": token});
+    let (code, ticket) = request(listener, client, "/v1/sync-ticket", credentials.clone());
+    assert_eq!(code, 200);
+    let mut body = credentials;
+    body["delivery_id"] = ticket["delivery_id"].clone();
+    body["calendar_id"] = json!("bound-calendar");
+    body["two_way"] = json!(true);
+    body["writeback"] = json!(true);
+    body["count"] = json!(export.lines().filter(|line| *line == "---").count());
+    body["export"] = json!(export);
+    if let Some(results) = outcomes { body["outcomes"] = results; }
+    let (code, response) = request(listener, client, "/v1/sync-text", body);
+    assert_eq!(code, 200, "{response}");
+    response
+}
+
 #[test]
 fn paired_https_writeback_delivers_then_confirms_edit_from_verified_phone_snapshot() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,22 +207,8 @@ fn paired_https_writeback_delivers_then_confirms_edit_from_verified_phone_snapsh
     let (listener, client) = start(&service, dir.path(), Arc::new(move |batch| {
         shared.lock().unwrap().apply_sync(batch, local_now())
     }));
-    let sync = |export: &str, outcomes: Option<Value>| {
-        let credentials = json!({"list_name": LIST, "pairing_token": pair.pairing_token});
-        let (code, ticket) = request(&listener, &client, "/v1/sync-ticket", credentials.clone());
-        assert_eq!(code, 200);
-        let mut body = credentials;
-        body["delivery_id"] = ticket["delivery_id"].clone();
-        body["calendar_id"] = json!("bound-calendar");
-        body["two_way"] = json!(true);
-        body["writeback"] = json!(true);
-        body["count"] = json!(1);
-        body["export"] = json!(export);
-        if let Some(results) = outcomes { body["outcomes"] = results; }
-        let (code, response) = request(&listener, &client, "/v1/sync-text", body);
-        assert_eq!(code, 200, "{response}");
-        response
-    };
+    let sync = |export: &str, outcomes: Option<Value>|
+        paired_snapshot(&listener, &client, &pair.pairing_token, export, outcomes);
     let original = EXPORT.replace("---\ntitle:", "---\nid: ek-test\ntitle:");
     assert_eq!(sync(&original, None)["added"], 1);
     {
@@ -226,4 +231,48 @@ fn paired_https_writeback_delivers_then_confirms_edit_from_verified_phone_snapsh
     let ack = sync(&saved, Some(json!({ (op): "applied" })));
     assert_eq!(ack["confirmed"], json!([op]));
     assert_eq!(sync(&saved, None)["edits"], json!([]));
+}
+
+#[test]
+fn paired_snapshot_isolates_replacement_and_preserves_retained_pc_copy() {
+    use schoolwork_core::MissingChoice;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let service = Service::open(dir.path()).unwrap();
+    let pair = service.pair(LIST).unwrap();
+    let store = Arc::new(Mutex::new(Store::open(path.clone()).unwrap()));
+    let shared = store.clone();
+    let (listener, client) = start(&service, dir.path(), Arc::new(move |batch| {
+        shared.lock().unwrap().apply_sync(batch, local_now())
+    }));
+    let sync = |export: &str| paired_snapshot(&listener, &client, &pair.pairing_token, export, None);
+    let original = EXPORT.replace("---\ntitle:", "---\nid: original\ntitle:");
+    assert_eq!(sync(&original)["added"], 1);
+    let id = {
+        let mut state = store.lock().unwrap();
+        let row = &serde_json::to_value(state.snapshot(local_now())).unwrap()["assignments"][0];
+        let id = serde_json::from_value(row["id"].clone()).unwrap();
+        state.set_submitted(id, true).unwrap();
+        id
+    };
+    let replacement = original.replace("id: original", "id: replacement");
+    let receipt = sync(&replacement);
+    assert_eq!(receipt["added"], 1);
+    assert_eq!(receipt["edits"], json!([]));
+    {
+        let mut state = store.lock().unwrap();
+        *state = Store::open(path).unwrap();
+        let view = serde_json::to_value(state.snapshot(local_now())).unwrap();
+        let kept = view["assignments"].as_array().unwrap().iter().find(|r| r["id"] == json!(id)).unwrap();
+        let review = serde_json::from_value(kept["apple"]["missingReview"].clone()).unwrap();
+        state.resolve_missing_reminder(id, review, MissingChoice::KeepCopy).unwrap();
+    }
+    let repeat = sync(&replacement);
+    assert_eq!(repeat["unchanged"], 1);
+    assert_eq!(repeat["edits"], json!([]));
+    let view = serde_json::to_value(store.lock().unwrap().snapshot(local_now())).unwrap();
+    let rows = view["assignments"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r["id"] == json!(id) && r["apple"].is_null() && r["status"] == "submitted"));
+    assert!(rows.iter().any(|r| r["id"] != json!(id) && r["status"] != "submitted"));
 }

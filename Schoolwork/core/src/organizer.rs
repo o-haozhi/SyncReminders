@@ -138,7 +138,7 @@ impl AssignmentExtra {
         }
     }
 
-    fn validate(&self, organization: &OrganizerView) -> Result<(), String> {
+    fn validate(&self, organization: &OrganizerView, previous: &Self) -> Result<(), String> {
         match (self.list_id, self.section_id) {
             (None, Some(_)) => return Err("Select a list for the section.".into()),
             (Some(id), section) => {
@@ -153,16 +153,21 @@ impl AssignmentExtra {
             }
             (None, None) => {}
         }
-        if self.notes.len() > 32 * 1024 || self.notes.contains('\0') {
+        if self.notes.len() > 32 * 1024 || (self.notes.contains('\0') && self.notes != previous.notes) {
             return Err("Enter notes of up to 32 KB.".into());
         }
-        if self.tags.len() > 128 || self.tags.iter().any(|tag| !valid_name(tag, 100)) {
+        if self.tags.len() > 128 || self.tags.iter().any(|tag| {
+            !valid_name(tag, 100) && !(crate::sync::valid_text(tag, 512) && previous.tags.contains(tag))
+        }) {
             return Err("Add up to 128 tags of 1 to 100 characters each.".into());
         }
         if self.links.len() > 32 || self.links.iter().any(|link| !valid_link(link)) {
             return Err("Add up to 32 valid HTTP or HTTPS links.".into());
         }
-        if self.subtasks.len() > 256 || self.subtasks.iter().any(|subtask| !valid_name(&subtask.title, 160)) {
+        if self.subtasks.len() > 256 || self.subtasks.iter().any(|subtask| {
+            !valid_name(&subtask.title, 160) && !(crate::sync::valid_text(&subtask.title, 2048)
+                && previous.subtasks.iter().any(|old| old.title == subtask.title))
+        }) {
             return Err("Add up to 256 subtasks with titles of 1 to 160 characters.".into());
         }
         if let Some(early) = self.early_alert {
@@ -327,7 +332,7 @@ impl Assignment {
             self.extra.early_alert = extra.early_alert;
             return Ok(());
         }
-        extra.validate(organization)?;
+        extra.validate(organization, &self.extra)?;
         self.extra = extra;
         Ok(())
     }
@@ -366,7 +371,9 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
         return Err("A paired list is missing from the saved assignment store.".into());
     }
     for assignment in &data.assignments {
-        assignment.extra.validate(organization)?;
+        // A detached iPhone copy can contain labels longer than PC entry limits.
+        // Preserve those values on disk and when editing other fields.
+        assignment.extra.validate(organization, &assignment.extra)?;
     }
     Ok(())
 }

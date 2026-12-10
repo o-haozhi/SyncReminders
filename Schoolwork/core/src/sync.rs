@@ -65,11 +65,13 @@ pub struct PendingEdits {
 }
 
 mod conflicts;
-pub use conflicts::{ConflictChoice, FieldConflicts};
+pub use conflicts::{ConflictChoice, FieldConflicts, MissingChoice};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AppleDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_review: Option<Uuid>,
     #[serde(default, skip_serializing_if = "FieldConflicts::is_empty")]
     pub conflicts: FieldConflicts,
     pub list_name: String,
@@ -199,6 +201,7 @@ impl SyncBatch {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.items.is_empty() { return Err("empty_list_unverified".into()); }
         if self.source_id.is_nil() || self.sequence == 0
             || !valid_text(&self.list_name, 100)
             || self.list_name.trim() != self.list_name
@@ -234,7 +237,7 @@ impl SyncBatch {
     }
 }
 
-fn valid_text(value: &str, max_chars: usize) -> bool {
+pub(super) fn valid_text(value: &str, max_chars: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max_chars && !value.contains('\0')
 }
 
@@ -282,6 +285,7 @@ impl SyncItem {
             editable: false,
             pending_fields: Vec::new(),
             conflicts: FieldConflicts::default(),
+            missing_review: None,
         }
     }
 }
@@ -329,7 +333,12 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
                 || !valid_agreed
                 || !valid_pending
                 || !source.details.conflicts.valid_for(item, source.pending.as_ref())
-                || !identities.insert((source.source_id, source.created_at))
+                || match source.details.missing_review {
+                    Some(review) => review.is_nil() || source.external_id.is_none()
+                        || source.pending.as_ref().is_none_or(|p| p == &PendingEdits::default())
+                        || !source.details.conflicts.is_empty(),
+                    None => !identities.insert((source.source_id, source.created_at)),
+                }
             {
                 return Err("Invalid synced reminder in the saved assignment store.".into());
             }
@@ -359,6 +368,12 @@ impl Store {
     pub fn preview_sync_links(&self, batch: &SyncBatch) -> Result<LinkPreview, String> {
         batch.validate()?;
         Ok(self.legacy_links(batch))
+    }
+
+    fn pending_external_ids(&self, source_id: Uuid) -> HashSet<&str> {
+        self.data.assignments.iter().filter_map(|row| row.apple.as_ref())
+            .filter(|source| source.source_id == source_id && source.pending.is_some())
+            .filter_map(|source| source.external_id.as_deref()).collect()
     }
 
     fn legacy_links(&self, batch: &SyncBatch) -> LinkPreview {
@@ -407,13 +422,16 @@ impl Store {
             .filter(|source| source.source_id == batch.source_id)
             .filter_map(|source| source.external_id.as_deref())
             .collect();
+        let pending_ids = self.pending_external_ids(batch.source_id);
         for stored in &self.data.assignments {
             let Some(source) = stored.apple.as_ref() else { continue; };
             if source.source_id != batch.source_id { continue; }
             let Some(stored_ext_id) = source.external_id.as_deref() else { continue; };
-            if incoming_by_ext_id.contains_key(stored_ext_id) { continue; }
+            if source.pending.is_some() || incoming_by_ext_id.contains_key(stored_ext_id) { continue; }
             if let Some(incoming) = incoming_by_timestamp.get(&source.created_at) {
                 if let Some(new_ext_id) = incoming.external_id.as_deref() {
+                    // A returning pending reminder already owns its stable phone ID.
+                    if pending_ids.contains(new_ext_id) { continue; }
                     if stored_ext_ids.contains(new_ext_id) {
                         preview.ambiguous.push(incoming.created_at.to_rfc3339());
                     } else {
@@ -483,7 +501,9 @@ impl Store {
 
         let mut stored_matches = HashMap::<Uuid, usize>::new();
         let mut matched_incoming = HashMap::<usize, Uuid>::new();
+        let mut unidentified = HashSet::new();
 
+        let pending_ids = self.pending_external_ids(batch.source_id);
         for stored in &next.assignments {
             let (stored_time, stored_ext_id) = if let Some(source) = stored.apple.as_ref() {
                 if source.source_id != batch.source_id { continue; }
@@ -502,6 +522,15 @@ impl Store {
                 (Some(_), Some(_)) => return Err("ambiguous_identity".into()),
                 (Some(i), None) => Some(i),
                 (None, Some(j)) => {
+                    // Never transfer pending edits on a timestamp match. A distinct
+                    // incoming reminder gets its own row, even if it shares that time.
+                    if stored_ext_id.is_some_and(|id| pending_ids.contains(id)) {
+                        if batch.items[j].external_id.is_none() { unidentified.insert(j); }
+                        continue;
+                    }
+                    if batch.items[j].external_id.as_deref().is_some_and(|id| pending_ids.contains(id)) {
+                        continue;
+                    }
                     if stored_ext_id.is_some() && batch.items[j].external_id.is_some()
                         && !approved_links.contains_key(&stored.id)
                     {
@@ -537,9 +566,9 @@ impl Store {
             let Some(&idx) = stored_matches.get(&stored.id) else {
                 // If this reminder has pending PC edits, preserve the row and its operations
                 if let Some(source) = stored.apple.as_mut().filter(|a| a.pending.is_some()) {
-                    // A field choice needs a current phone value from this list.
-                    if !source.details.conflicts.is_empty() {
+                    if source.details.missing_review.is_none() {
                         source.details.conflicts = FieldConflicts::default();
+                        source.details.missing_review = Some(Uuid::new_v4());
                         receipt.updated += 1;
                     }
                     return true;
@@ -690,7 +719,7 @@ impl Store {
         });
 
         for (idx, item) in batch.items.iter().enumerate() {
-            if !matched_incoming.contains_key(&idx) {
+            if !matched_incoming.contains_key(&idx) && !unidentified.contains(&idx) {
                 let agreed = AgreedState {
                     title: item.title.clone(),
                     due_date: item.due_date,

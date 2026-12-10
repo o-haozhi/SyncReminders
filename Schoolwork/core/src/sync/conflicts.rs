@@ -43,6 +43,13 @@ pub enum ConflictChoice {
     UsePhone,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MissingChoice {
+    KeepCopy,
+    Discard,
+}
+
 impl SyncBatch {
     pub(super) fn field_conflict<T: Clone + Eq>(
         &self, pending: Option<&PendingField<T>>, agreed: &T, phone: &T,
@@ -74,6 +81,37 @@ fn resolve_operation<T>(pending: &mut Option<PendingField<T>>, choice: ConflictC
 }
 
 impl Store {
+    pub fn resolve_missing_reminder(&mut self, id: Uuid, review_id: Uuid, choice: MissingChoice) -> Result<(), String> {
+        const STALE: &str = "This missing reminder changed. Review the current list.";
+        let mut next = self.data.clone();
+        let index = next.assignments.iter().position(|row| row.id == id).ok_or(STALE)?;
+        let row = &mut next.assignments[index];
+        let source = row.apple.take().filter(|s| s.details.missing_review == Some(review_id)).ok_or(STALE)?;
+        match choice {
+            MissingChoice::KeepCopy => {
+                let phone = source.details;
+                row.extra.notes = phone.notes;
+                row.extra.tags = phone.tags;
+                row.extra.flagged = phone.flagged;
+                row.extra.priority = match phone.priority.as_str() {
+                    "low" => crate::Priority::Low,
+                    "medium" => crate::Priority::Medium,
+                    "high" => crate::Priority::High,
+                    "none" => crate::Priority::None,
+                    _ => return Err("Unknown reminder priority.".into()),
+                };
+                row.extra.subtasks = phone.subtasks.into_iter()
+                    .map(|title| crate::Subtask { title, completed: false }).collect();
+                // The paired list is projected by apple_view/visible_extra.
+                // Removing the source retains actual PC placement and alert settings.
+            }
+            MissingChoice::Discard => { next.assignments.remove(index); }
+        }
+        self.commit(next)?;
+        if matches!(choice, MissingChoice::Discard) { self.startup_pending.remove(&id); }
+        Ok(())
+    }
+
     pub fn resolve_sync_conflict(
         &mut self, id: Uuid, conflict_id: Uuid, choice: ConflictChoice, now: NaiveDateTime,
     ) -> Result<(), String> {

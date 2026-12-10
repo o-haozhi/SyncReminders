@@ -67,8 +67,8 @@ fn commits_edits_and_deletions_with_scoped_ownership() {
     assert!(store.data.assignments.iter().any(|item| item.apple.is_none()));
     store.delete(id).unwrap();
     assert_eq!(store.apply_sync(batch(source, "Biology", 3, vec![revised]), now()).unwrap().added, 1);
-    assert_eq!(store.apply_sync(batch(source, "Biology", 4, vec![]), now()).unwrap().deleted, 1);
-    assert_eq!(store.data.assignments.len(), 2);
+    assert_eq!(store.apply_sync(batch(source, "Biology", 4, vec![]), now()).unwrap_err(), "empty_list_unverified");
+    assert_eq!(store.data.assignments.len(), 3);
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn handles_delivery_replay_order_and_validation_before_writing() {
     let mut conflict = first;
     conflict.digest = "f".repeat(64);
     assert_eq!(store.apply_sync(conflict, now()).unwrap_err(), "delivery_conflict");
-    assert_eq!(store.apply_sync(batch(source, "Test", 1, vec![]), now()).unwrap_err(), "stale_delivery");
+    assert_eq!(store.apply_sync(batch(source, "Test", 1, vec![item("Old", 0)]), now()).unwrap_err(), "stale_delivery");
     let duplicate = batch(source, "Test", 3, vec![item("First", 0), item("Second", 0)]);
     assert_eq!(store.apply_sync(duplicate, now()).unwrap_err(), "ambiguous_identity");
     let invalid = SyncItem { due_date: None, due_time: Some(clock(8, 0, 0)), ..item("Invalid", 0) };
@@ -569,6 +569,187 @@ fn writeback_snapshot(source: Uuid, seq: u64, items: Vec<SyncItem>) -> SyncBatch
     delivery.writeback = true;
     delivery.calendar_id = Some("calendar".into());
     delivery
+}
+
+#[test]
+fn missing_review_survives_restart_and_keeps_an_independent_pc_copy() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let mut phone = item("Outline", 0);
+    phone.external_id = Some("outline".into());
+    phone.tags.push("x".repeat(512));
+    phone.subtasks.push("y".repeat(2048));
+    let mut other = item("Deadline", 1);
+    other.external_id = Some("deadline".into());
+    store.apply_sync(writeback_snapshot(source, 1, vec![phone.clone(), other.clone()]), now()).unwrap();
+    let row = &store.data.assignments[0];
+    let id = row.id;
+    let mut draft = row.details.clone();
+    draft.title = "My revised outline".into();
+    draft.course = "Art".into();
+    draft.reminders = ReminderChoice::DueDay;
+    draft.due_time = Some(clock(0, 0, 0));
+    store.save(Some(id), draft.clone(), now()).unwrap();
+    store.set_submitted(id, true).unwrap();
+    let extra = store.snapshot(now()).assignments.into_iter().find(|row| row.id == id).unwrap().extra;
+    let early = crate::EarlyAlert { amount: 2, unit: crate::EarlyUnit::Hours };
+    store.save_with_extra(Some(id), draft.clone(), crate::AssignmentExtra {
+        early_alert: Some(early), ..extra
+    }, now()).unwrap();
+
+    let last_good = fs::read(&path).unwrap();
+    let mut wrong_calendar = writeback_snapshot(source, 2, vec![other.clone()]);
+    wrong_calendar.calendar_id = Some("wrong".into());
+    assert!(store.apply_sync(wrong_calendar, now()).is_err());
+    assert!(store.apply_sync(writeback_snapshot(source, 2, vec![]), now()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), last_good);
+
+    other.title = "Other phone change".into();
+    let missing = writeback_snapshot(source, 2, vec![other.clone()]);
+    let receipt = store.apply_sync(missing.clone(), now()).unwrap();
+    assert!(receipt.edits.is_empty());
+    assert_eq!((receipt.updated, receipt.deleted), (2, 0));
+    assert_eq!(store.apply_sync(missing, now()).unwrap(), receipt);
+    let mut store = Store::open(path.clone()).unwrap();
+    let apple = store.snapshot(now()).assignments.into_iter().find(|r| r.id == id).unwrap().apple.unwrap();
+    let review = apple.missing_review.unwrap();
+    assert!(!apple.editable);
+    assert!(store.save(Some(id), draft.clone(), now()).is_err());
+    assert!(store.set_submitted(id, false).is_err());
+    assert!(store.delete(id).is_err());
+    store.apply_sync(writeback_snapshot(source, 3, vec![other.clone()]), now()).unwrap();
+    store.resolve_missing_reminder(id, review, MissingChoice::KeepCopy).unwrap();
+
+    let mut store = Store::open(path).unwrap();
+    let copy = store.data.assignments.iter().find(|r| r.id == id).unwrap();
+    assert!(copy.apple.is_none() && copy.submitted);
+    assert_eq!(copy.details, draft);
+    assert_eq!(copy.extra.early_alert, Some(early));
+    assert_eq!(copy.extra.list_id, None);
+    assert_eq!(copy.extra.notes, phone.notes);
+    assert_eq!(copy.extra.tags, phone.tags);
+    assert!(copy.extra.flagged);
+    assert_eq!(copy.extra.priority, crate::Priority::Low);
+    assert_eq!(copy.extra.subtasks.iter().map(|s| &s.title).collect::<Vec<_>>(),
+        phone.subtasks.iter().collect::<Vec<_>>());
+    let mut edited = copy.extra.clone();
+    edited.notes = "Now local".into();
+    store.save_with_extra(Some(id), draft, edited, now()).unwrap();
+    assert!(store.resolve_missing_reminder(id, review, MissingChoice::Discard).is_err());
+    let back = store.apply_sync(writeback_snapshot(source, 4, vec![phone.clone(), other]), now()).unwrap();
+    assert_eq!(back.added, 1);
+    assert!(back.edits.is_empty());
+    assert_eq!(store.data.assignments.len(), 3);
+    assert!(store.data.assignments.iter().any(|r| r.id != id && r.details.title == phone.title));
+}
+
+#[test]
+fn moving_between_paired_lists_cannot_apply_the_old_lists_pending_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut store = Store::open(folder.path().join("store.json")).unwrap();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let mut phone = item("Book", 0);
+    phone.external_id = Some("same-phone-id".into());
+    let mut control = item("Control", 1);
+    control.external_id = Some("control".into());
+    store.apply_sync(writeback_snapshot(first, 1, vec![phone.clone(), control.clone()]), now()).unwrap();
+    let id = store.data.assignments[0].id;
+    store.set_submitted(id, true).unwrap();
+    let other_list = |seq| {
+        let mut delivery = writeback_snapshot(second, seq, vec![phone.clone()]);
+        delivery.list_name = "Personal".into();
+        delivery.calendar_id = Some("personal-calendar".into());
+        delivery
+    };
+    let arrived = store.apply_sync(other_list(1), now()).unwrap();
+    assert_eq!(arrived.added, 1);
+    assert!(arrived.edits.is_empty());
+    let departed = store.apply_sync(writeback_snapshot(first, 2, vec![control]), now()).unwrap();
+    assert!(departed.edits.is_empty());
+    let missing = store.data.assignments.iter().find(|r| r.id == id).unwrap();
+    let review = missing.apple.as_ref().unwrap().details.missing_review.unwrap();
+    store.resolve_missing_reminder(id, review, MissingChoice::Discard).unwrap();
+    let repeat = store.apply_sync(other_list(2), now()).unwrap();
+    assert_eq!(repeat.unchanged, 1);
+    assert!(repeat.edits.is_empty());
+    assert!(store.data.assignments.iter().any(|r| !r.submitted && r.details.title == "Book"
+        && r.apple.as_ref().is_some_and(|a| a.source_id == second)));
+}
+
+#[test]
+fn missing_identifier_cannot_match_by_time_or_create_a_duplicate_of_a_pending_reminder() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut store = Store::open(folder.path().join("store.json")).unwrap();
+    let source = Uuid::new_v4();
+    let mut reminder = item("Quiz", 0);
+    reminder.external_id = Some("quiz".into());
+    store.apply_sync(writeback_snapshot(source, 1, vec![reminder.clone()]), now()).unwrap();
+    let id = store.data.assignments[0].id;
+    store.set_submitted(id, true).unwrap();
+    let anonymous = SyncItem { external_id: None, ..reminder.clone() };
+    let delivery = store.apply_sync(writeback_snapshot(source, 2, vec![anonymous]), now()).unwrap();
+    assert_eq!(delivery.added, 0);
+    assert!(delivery.edits.is_empty());
+    let review = store.data.assignments[0].apple.as_ref().unwrap().details.missing_review.unwrap();
+    let returned = store.apply_sync(writeback_snapshot(source, 3, vec![reminder]), now()).unwrap();
+    assert_eq!(returned.edits.len(), 1);
+    assert_eq!(returned.edits[0].external_id, "quiz");
+    assert!(store.resolve_missing_reminder(id, review, MissingChoice::KeepCopy).is_err());
+    assert_eq!(store.data.assignments.len(), 1);
+}
+
+#[test]
+fn changed_identity_never_inherits_edits_and_returning_original_invalidates_the_old_choice() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let mut original = item("Outline", 0);
+    original.external_id = Some("original".into());
+    let mut other = item("Other", 1);
+    other.external_id = Some("other".into());
+    let snap = |seq, current: &SyncItem, other: &SyncItem| {
+        writeback_snapshot(source, seq, vec![current.clone(), other.clone()])
+    };
+    store.apply_sync(snap(1, &original, &other), now()).unwrap();
+    let id = store.data.assignments[0].id;
+    let other_id = store.data.assignments[1].id;
+    store.set_submitted(id, true).unwrap();
+    store.set_submitted(other_id, true).unwrap();
+    let replacement = SyncItem { external_id: Some("replacement".into()), title: "New phone reminder".into(), ..original.clone() };
+    let receipt = store.apply_sync(snap(2, &replacement, &other), now()).unwrap();
+    assert_eq!((receipt.added, receipt.deleted), (1, 0));
+    assert_eq!(receipt.edits.len(), 1);
+    assert_eq!(receipt.edits[0].external_id, "other");
+    let review_for = |s: &Store| s.data.assignments.iter().find(|r| r.id == id).unwrap()
+        .apple.as_ref().unwrap().details.missing_review;
+    let review = review_for(&store).unwrap();
+    let mut store = Store::open(path.clone()).unwrap();
+    let repeated = store.apply_sync(snap(3, &replacement, &other), now()).unwrap();
+    assert_eq!((repeated.added, repeated.updated, repeated.deleted), (0, 0, 0));
+    assert_eq!(review_for(&store), Some(review));
+
+    // The original stable ID returns. The replacement disappears under normal ownership.
+    original.completed = true;
+    other.completed = true;
+    let restored = store.apply_sync(snap(4, &original, &other), now()).unwrap();
+    assert_eq!(restored.deleted, 1);
+    assert!(restored.edits.is_empty());
+    assert_eq!(review_for(&store), None);
+    assert!(store.resolve_missing_reminder(id, review, MissingChoice::Discard).is_err());
+    store.set_submitted(id, false).unwrap();
+    store.apply_sync(snap(5, &replacement, &other), now()).unwrap();
+    let new_review = review_for(&store).unwrap();
+    assert_ne!(new_review, review);
+    store.resolve_missing_reminder(id, new_review, MissingChoice::Discard).unwrap();
+    let mut store = Store::open(path).unwrap();
+    let repeated = store.apply_sync(snap(6, &replacement, &other), now()).unwrap();
+    assert_eq!((repeated.added, repeated.deleted, repeated.unchanged), (0, 0, 2));
+    assert!(repeated.edits.is_empty());
+    assert!(store.data.assignments.iter().all(|r| r.id != id));
 }
 
 #[test]
