@@ -12,7 +12,7 @@ use uuid::Uuid;
 mod reminders_import;
 pub use reminders_import::{ImportChoice, ImportPreview};
 mod sync;
-pub use sync::{OperationOutcome, AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
+pub use sync::{ConflictChoice, OperationOutcome, AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
 mod organizer;
 pub use organizer::{
     AssignmentExtra, EarlyAlert, EarlyUnit, EditScope, OrganizationGroup, OrganizationList, OrganizationSection,
@@ -449,6 +449,11 @@ impl Store {
             if let Some(ref mut source) = item.apple {
                 let title_changed = item.details.title != details.title;
                 let deadline_changed = item.details.due_date != details.due_date || item.details.due_time != details.due_time;
+                if (title_changed && source.details.conflicts.title.is_some())
+                    || (deadline_changed && source.details.conflicts.deadline.is_some())
+                {
+                    return Err("Choose the PC or iPhone value on the reminder before editing this field.".into());
+                }
                 if title_changed || deadline_changed {
                     let is_two_way = next.sync_sources.iter().any(|s| s.status.source_id == source.source_id && s.two_way && s.calendar_id.is_some());
                     let has_ext_id = source.external_id.is_some();
@@ -539,6 +544,9 @@ impl Store {
             return Ok(());
         }
         if let Some(ref mut source) = item.apple {
+            if source.details.conflicts.completed.is_some() {
+                return Err("Resolve the completion conflict on the reminder first.".into());
+            }
             let is_two_way = next.sync_sources.iter().any(|s| s.status.source_id == source.source_id && s.two_way && s.calendar_id.is_some());
             let has_ext_id = source.external_id.is_some();
             let is_recurring = source.details.recurring;

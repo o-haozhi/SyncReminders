@@ -81,7 +81,17 @@ export type OrganizerAction =
   | { kind: 'addSection'; listId: string; name: string }
   | { kind: 'renameSection'; listId: string; id: string; name: string };
 
+interface FieldConflict<T> {
+  id: string;
+  phone: T;
+}
+
 export interface AppleDetails {
+  conflicts: {
+    title: FieldConflict<string> | null;
+    deadline: FieldConflict<[string | null, string | null]> | null;
+    completed: FieldConflict<boolean> | null;
+  };
   listName: string;
   notes: string;
   flagged: boolean;
@@ -335,10 +345,28 @@ function organizer(raw: unknown): Organizer {
   };
 }
 
+function fieldConflict<T>(raw: unknown, decode: (value: unknown) => T): FieldConflict<T> | null {
+  if (raw == null) return null;
+  const conflict = object(raw, 'field conflict');
+  return { id: id(conflict.id), phone: decode(conflict.phone) };
+}
+
+function conflictDeadline(value: unknown): [string | null, string | null] {
+  const parts = list(value, 'conflicting deadline');
+  if (parts.length !== 2) return invalid('conflicting deadline');
+  return [parts[0] === null ? null : date(parts[0]), time(parts[1])];
+}
+
 function appleDetails(raw: unknown): AppleDetails | null {
   if (raw === null || raw === undefined) return null;
   const value = object(raw, 'Apple reminder details');
+  const conflicts = object(value.conflicts ?? {}, 'sync conflicts');
   return {
+    conflicts: {
+      title: fieldConflict(conflicts.title, phone => text(phone, 'iPhone title')),
+      deadline: fieldConflict(conflicts.deadline, conflictDeadline),
+      completed: fieldConflict(conflicts.completed, phone => boolean(phone, 'iPhone completion')),
+    },
     listName: text(value.listName, 'Apple list name'),
     notes: string(value.notes, 'notes'),
     flagged: boolean(value.flagged, 'flag'),
@@ -461,6 +489,8 @@ export const api = {
     decodeSnapshot(await invoke('save', { id, details, ...(extra ? { extra } : {}) })),
   organize: async (action: OrganizerAction) => decodeSnapshot(await invoke('organize', { action })),
   setSubmitted: async (id: string, submitted: boolean) => decodeSnapshot(await invoke('set_submitted', { id, submitted })),
+  resolveSyncConflict: async (id: string, conflictId: string, choice: 'keepPc' | 'usePhone') =>
+    decodeSnapshot(await invoke('resolve_sync_conflict', { id, conflictId, choice })),
   deleteAssignment: async (id: string) => decodeSnapshot(await invoke('delete_assignment', { id })),
   previewImport: async (list: string, content: string) => decodeImportPreview(await invoke('preview_apple_reminders', { list, content })),
   importReminders: async (list: string, content: string, revision: string, choices: ImportChoice[]) =>

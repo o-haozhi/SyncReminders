@@ -566,6 +566,18 @@ h1, h2, h3, h4, p { margin: 0; }
 }
 .subtask-row { display: flex; align-items: center; gap: .4rem; }
 .subtask-row.done { text-decoration: line-through; opacity: .7; }
+.sync-conflict {
+  min-width: 0;
+  margin: .5rem 0;
+  padding: .5rem;
+  border: 1px solid currentColor;
+  border-radius: .5rem;
+}
+.sync-conflict legend { font-weight: 600; }
+.conflict-option { display: flex; align-items: baseline; gap: .5rem; margin: .25rem 0; }
+.conflict-option button { flex-shrink: 0; }
+.conflict-option span { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+
 .card-actions {
   display: flex;
   align-items: center;

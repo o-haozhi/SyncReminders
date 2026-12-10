@@ -64,9 +64,14 @@ pub struct PendingEdits {
     pub completed: Option<PendingField<bool>>,
 }
 
+mod conflicts;
+pub use conflicts::{ConflictChoice, FieldConflicts};
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AppleDetails {
+    #[serde(default, skip_serializing_if = "FieldConflicts::is_empty")]
+    pub conflicts: FieldConflicts,
     pub list_name: String,
     pub notes: String,
     pub flagged: bool,
@@ -276,6 +281,7 @@ impl SyncItem {
             recurring: self.recurring,
             editable: false,
             pending_fields: Vec::new(),
+            conflicts: FieldConflicts::default(),
         }
     }
 }
@@ -322,6 +328,7 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
                 || !valid_ext
                 || !valid_agreed
                 || !valid_pending
+                || !source.details.conflicts.valid_for(item, source.pending.as_ref())
                 || !identities.insert((source.source_id, source.created_at))
             {
                 return Err("Invalid synced reminder in the saved assignment store.".into());
@@ -529,7 +536,12 @@ impl Store {
 
             let Some(&idx) = stored_matches.get(&stored.id) else {
                 // If this reminder has pending PC edits, preserve the row and its operations
-                if stored.apple.as_ref().is_some_and(|a| a.pending.is_some()) {
+                if let Some(source) = stored.apple.as_mut().filter(|a| a.pending.is_some()) {
+                    // A field choice needs a current phone value from this list.
+                    if !source.details.conflicts.is_empty() {
+                        source.details.conflicts = FieldConflicts::default();
+                        receipt.updated += 1;
+                    }
                     return true;
                 }
                 receipt.deleted += 1;
@@ -616,7 +628,19 @@ impl Store {
                 completed: agreed_completed,
             };
 
-            let meta = item.metadata(&batch.list_name);
+            let mut meta = item.metadata(&batch.list_name);
+            if let Some(pending) = &pending_opt {
+                let old = stored.apple.as_ref().map(|source| &source.details.conflicts);
+                meta.conflicts = FieldConflicts {
+                    title: batch.field_conflict(pending.title.as_ref(), &agreed.title, &item.title,
+                        old.and_then(|c| c.title.as_ref())),
+                    deadline: batch.field_conflict(pending.deadline.as_ref(),
+                        &(agreed.due_date, agreed.due_time), &(item.due_date, item.due_time),
+                        old.and_then(|c| c.deadline.as_ref())),
+                    completed: batch.field_conflict(pending.completed.as_ref(), &agreed.completed,
+                        &item.completed, old.and_then(|c| c.completed.as_ref())),
+                };
+            }
 
             let updated_source = AppleSource {
                 source_id: batch.source_id,
@@ -725,11 +749,18 @@ impl Store {
                 receipt.edits = next.assignments.iter_mut().filter_map(|row| {
                     let apple = row.apple.as_mut()?;
                     if apple.source_id != batch.source_id || apple.details.recurring { return None; }
+                    if !stored_matches.contains_key(&row.id) { return None; }
+                    let mut deliver = apple.pending.clone()?;
+                    let conflicts = &apple.details.conflicts;
+                    if conflicts.title.is_some() { deliver.title = None; }
+                    if conflicts.deadline.is_some() { deliver.deadline = None; }
+                    if conflicts.completed.is_some() { deliver.completed = None; }
+                    if deliver == PendingEdits::default() { return None; }
                     let edit = ReminderEdits {
                         calendar_id: calendar_id.clone(),
                         external_id: apple.external_id.clone()?,
                         agreed: apple.agreed.clone()?,
-                        pending: apple.pending.clone()?,
+                        pending: deliver,
                     };
                     apple.issued = Some(edit.pending.clone());
                     Some(edit)

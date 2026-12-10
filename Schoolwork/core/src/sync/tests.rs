@@ -563,6 +563,105 @@ fn writeback_confirms_only_current_operations_with_observed_saved_values() {
     assert!(store.apply_sync(opted_out, now()).unwrap().edits.is_empty());
 }
 
+fn writeback_snapshot(source: Uuid, seq: u64, items: Vec<SyncItem>) -> SyncBatch {
+    let mut delivery = batch(source, "Schoolwork", seq, items);
+    delivery.two_way = true;
+    delivery.writeback = true;
+    delivery.calendar_id = Some("calendar".into());
+    delivery
+}
+
+#[test]
+fn field_choices_survive_restart_and_send_only_reviewed_or_independent_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let mut phone = item("Outline", 0);
+    phone.external_id = Some("outline".into());
+    let mut other = item("Other", 1);
+    other.external_id = Some("other".into());
+    let snap = |seq, current: &SyncItem, other: &SyncItem| {
+        writeback_snapshot(source, seq, vec![current.clone(), other.clone()])
+    };
+    store.apply_sync(snap(1, &phone, &other), now()).unwrap();
+    let row = &store.data.assignments[0];
+    let id = row.id;
+    let mut edit = row.details.clone();
+    edit.title = "PC title".into();
+    edit.course = "Physics".into();
+    edit.due_date = None;
+    store.save(Some(id), edit, now()).unwrap();
+    store.set_submitted(id, true).unwrap();
+    let issued = store.apply_sync(snap(2, &phone, &other), now()).unwrap().edits;
+    let old_op = issued[0].pending.title.as_ref().unwrap().op_id;
+    phone.title = "Phone title".into();
+    phone.due_time = Some(clock(0, 0, 0));
+    other.title = "Other updated".into();
+    let partial = store.apply_sync(snap(3, &phone, &other), now()).unwrap();
+    assert_eq!(partial.updated, 2);
+    assert_eq!(partial.edits.len(), 1);
+    assert_eq!(partial.edits[0].pending.title, None);
+    assert_eq!(partial.edits[0].pending.deadline, None);
+    assert!(partial.edits[0].pending.completed.is_some());
+    let get_conflicts = |s: &Store| s.snapshot(now()).assignments.into_iter()
+        .find(|a| a.id == id).unwrap().apple.unwrap().conflicts;
+    let visible = get_conflicts(&store);
+    let old_choice = visible.title.unwrap().id;
+    let deadline = visible.deadline.unwrap();
+    assert_eq!(deadline.phone, (phone.due_date, phone.due_time));
+    drop(store);
+    let mut store = Store::open(path).unwrap();
+    assert_eq!(get_conflicts(&store).title.unwrap().id, old_choice);
+    phone.completed = true;
+    phone.title = "Later phone title".into();
+    assert!(store.apply_sync(snap(4, &phone, &other), now()).unwrap().edits.is_empty());
+    assert!(store.resolve_sync_conflict(id, old_choice, ConflictChoice::UsePhone, now()).is_err());
+    let new_choice = get_conflicts(&store).title.unwrap().id;
+    store.resolve_sync_conflict(id, new_choice, ConflictChoice::KeepPc, now()).unwrap();
+    store.resolve_sync_conflict(id, deadline.id, ConflictChoice::UsePhone, now()).unwrap();
+    assert!(get_conflicts(&store).is_empty());
+    let row = &store.data.assignments[0];
+    assert_eq!(row.details.title, "PC title");
+    assert_eq!(row.details.course, "Physics");
+    assert_eq!((row.details.due_date, row.details.due_time), (phone.due_date, phone.due_time));
+    let edits = store.apply_sync(snap(5, &phone, &other), now()).unwrap().edits;
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].agreed.title, "Later phone title");
+    assert_ne!(edits[0].pending.title.as_ref().unwrap().op_id, old_op);
+    assert_eq!(edits[0].pending.deadline, None);
+    assert_eq!(edits[0].pending.completed, None);
+    phone.title = "PC title".into();
+    assert!(store.apply_sync(snap(6, &phone, &other), now()).unwrap().edits.is_empty());
+    assert!(store.data.assignments[0].apple.as_ref().unwrap().pending.is_none());
+}
+
+#[test]
+fn explicit_completion_conflict_at_baseline_requires_a_choice_across_syncs() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut store = Store::open(folder.path().join("store.json")).unwrap();
+    let source = Uuid::new_v4();
+    let mut phone = item("Outline", 0);
+    phone.external_id = Some("outline".into());
+    let snap = |seq| writeback_snapshot(source, seq, vec![phone.clone()]);
+    store.apply_sync(snap(1), now()).unwrap();
+    let id = store.data.assignments[0].id;
+    store.set_submitted(id, true).unwrap();
+    let offer = store.apply_sync(snap(2), now()).unwrap().edits;
+    let op_id = offer[0].pending.completed.as_ref().unwrap().op_id;
+    let mut response = snap(3);
+    response.outcomes = Some([(op_id, OperationOutcome::Conflict)].into_iter().collect());
+    store.apply_sync(response, now()).unwrap();
+    let review = store.snapshot(now()).assignments[0].apple.as_ref().unwrap()
+        .conflicts.completed.clone().unwrap();
+    assert!(!review.phone);
+    assert!(store.set_submitted(id, false).is_err());
+    assert!(store.apply_sync(snap(4), now()).unwrap().edits.is_empty());
+    store.resolve_sync_conflict(id, review.id, ConflictChoice::UsePhone, now()).unwrap();
+    assert!(!store.data.assignments[0].submitted);
+    assert!(store.apply_sync(snap(5), now()).unwrap().edits.is_empty());
+}
+
 #[test]
 fn undo_while_phone_is_saving_survives_the_old_acknowledgment() {
     let folder = tempfile::tempdir().unwrap();

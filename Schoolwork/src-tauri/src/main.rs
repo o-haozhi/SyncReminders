@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use schoolwork_core::{local_now, AssignmentExtra, Draft, ImportChoice, ImportPreview, OrganizeAction, ReminderToken, Snapshot, Store};
+use schoolwork_core::{local_now, AssignmentExtra, ConflictChoice, Draft, ImportChoice, ImportPreview, OrganizeAction, ReminderToken, Snapshot, Store};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -58,6 +58,15 @@ fn organize(state: State<'_, Assignments>, action: OrganizeAction) -> Result<Sna
 #[tauri::command]
 fn set_submitted(app: AppHandle, state: State<'_, Assignments>, id: Uuid, submitted: bool) -> Result<Snapshot, String> {
     state.write(|store| store.set_submitted(id, submitted))?;
+    sync_reminders(&app);
+    snapshot(state)
+}
+
+#[tauri::command]
+fn resolve_sync_conflict(
+    app: AppHandle, state: State<'_, Assignments>, id: Uuid, conflict_id: Uuid, choice: ConflictChoice,
+) -> Result<Snapshot, String> {
+    state.write(|store| store.resolve_sync_conflict(id, conflict_id, choice, local_now()))?;
     sync_reminders(&app);
     snapshot(state)
 }
@@ -153,7 +162,7 @@ fn main() {
             Some(vec!["--background"]),
         ))
         .invoke_handler(tauri::generate_handler![
-            snapshot, save, organize, set_submitted, delete_assignment, preview_apple_reminders, import_apple_reminders,
+            snapshot, save, organize, set_submitted, resolve_sync_conflict, delete_assignment, preview_apple_reminders, import_apple_reminders,
             dismiss_reminders, autostart_status, set_autostart,
             accept_sync_links, configure_sync, migrate_v2, pair_source, issue_companion_pairing, revoke_source, sync_settings
         ])

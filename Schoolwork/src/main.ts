@@ -633,6 +633,36 @@ function restoreCompletionFocus(): void {
   target.focus();
 }
 
+function addConflictChoices(body: HTMLElement, item: Assignment): void {
+  if (!item.apple) return;
+  const { title, deadline, completed } = item.apple.conflicts;
+  const add = (field: string, conflictId: string, pc: string, phone: string): void => {
+    const group = node('fieldset', 'sync-conflict', '');
+    group.append(node('legend', '', field + ' needs review'));
+    for (const [choice, label, value] of [['keepPc', 'Keep PC', pc], ['usePhone', 'Use iPhone', phone]] as const) {
+      const option = node('div', 'conflict-option', '');
+      const button = node('button', 'button small', label);
+      button.type = 'button';
+      button.setAttribute('aria-label', label + ' ' + field + ' for ' + item.details.title + ': ' + value);
+      button.addEventListener('click', () => void mutate(pageError,
+        () => api.resolveSyncConflict(item.id, conflictId, choice)));
+      option.append(button, node('span', '', value));
+      group.append(option);
+    }
+    body.append(group);
+  };
+  if (title) add('Title', title.id, item.details.title, title.phone);
+  if (deadline) {
+    const format = (date: string | null, time: string | null): string =>
+      date ? (time ? date + ' at ' + time.slice(0, 5) : date + ' (all day)') : 'No date';
+    add('Deadline', deadline.id, format(item.details.dueDate, item.details.dueTime), format(...deadline.phone));
+  }
+  if (completed) {
+    const label = (done: boolean): string => done ? 'Completed' : 'Open';
+    add('Completion', completed.id, label(item.status === 'submitted'), label(completed.phone));
+  }
+}
+
 function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): HTMLElement {
   const { details: { title, course, dueDate, dueTime }, apple, extra } = item;
   const isApple = Boolean(apple);
@@ -646,7 +676,11 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
   const checkBtn = node('button', `task-check-btn${isReadOnlyApple ? ' readonly-check' : ''}`, isSubmitted ? '✓' : '');
   checkBtn.type = 'button';
   checkBtn.dataset.taskId = item.id;
-  if (isReadOnlyApple) {
+  if (apple?.conflicts.completed) {
+    checkBtn.disabled = true;
+    checkBtn.title = 'Choose a completion value on this reminder first';
+    checkBtn.setAttribute('aria-label', checkBtn.title);
+  } else if (isReadOnlyApple) {
     checkBtn.disabled = true;
     checkBtn.setAttribute('aria-disabled', 'true');
     const reason = apple?.recurring ? 'Recurring Apple reminders are read-only on Windows' : 'Enable Two-Way Sync in the iPhone companion to edit this reminder';
@@ -730,6 +764,7 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
     metaLine.append(linkEl);
   }
   body.append(metaLine);
+  addConflictChoices(body, item);
 
   // Subtasks
   if (details.subtasks.length > 0) {
@@ -952,14 +987,16 @@ function openEditor(item?: Assignment): void {
   const defaultList = currentView.startsWith('list:') ? currentView.slice(5) : '';
   taskEditor.open(data.organizer, item, defaultList);
 
-  title.readOnly = readOnlyApple;
-  dueDate.readOnly = readOnlyApple;
-  dueTime.readOnly = readOnlyApple;
+  title.readOnly = readOnlyApple || Boolean(item?.apple?.conflicts.title);
+  dueDate.readOnly = readOnlyApple || Boolean(item?.apple?.conflicts.deadline);
+  dueTime.readOnly = dueDate.readOnly;
   if (readOnlyApple) {
     const note = item?.apple?.recurring
       ? 'Recurring Apple reminders are read-only on Windows.'
       : 'Update the title, deadline, and completion on your iPhone, or enable Two-Way Sync in the companion.';
     message(appleEditNote, note);
+  } else if (item?.apple && Object.values(item.apple.conflicts).some(Boolean)) {
+    message(appleEditNote, 'Choose between the PC and iPhone values on the reminder to resolve the conflict.');
   } else if (linked) {
     const hasPending = Boolean(item?.apple?.pendingFields && item.apple.pendingFields.length > 0);
     message(appleEditNote, hasPending ? 'Saved on this PC. Pending sync.' : 'Edits are saved on this PC.');
