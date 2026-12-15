@@ -879,3 +879,122 @@ fn undo_while_phone_is_saving_survives_the_old_acknowledgment() {
     assert_eq!(undo.value, "Original");
     assert_ne!(undo.op_id, old_op);
 }
+
+#[test]
+fn stale_editor_merges_untouched_fields_and_rejects_competing_writes() {
+    use crate::{EditContext, EditScope};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("store.json")).unwrap();
+    let source = Uuid::new_v4();
+    let mut phone = item("Before", 0);
+    phone.external_id = Some("id".into());
+    store.apply_sync(writeback_snapshot(source, 1, vec![phone.clone()]), now()).unwrap();
+    let row = &store.data.assignments[0];
+    let original = row.details.clone();
+    let id = row.id;
+    let extra = row.visible_extra();
+    let context = || Some(EditContext { original: original.clone(), scope: EditScope::ThisAndFuture });
+    phone.title = "From phone".into();
+    phone.due_time = Some(clock(0, 0, 0));
+    store.apply_sync(writeback_snapshot(source, 2, vec![phone.clone()]), now()).unwrap();
+    let mut local = original.clone();
+    local.course = "Biology".into();
+    store.save_edit(Some(id), local.clone(), Some(extra.clone()), context(), now()).unwrap();
+    assert_eq!(store.data.assignments[0].details.title, phone.title);
+    assert_eq!(store.data.assignments[0].details.due_time, phone.due_time);
+    assert_eq!(store.data.assignments[0].details.course, "Biology");
+    let mut clash = local.clone();
+    clash.title = "From PC".into();
+    assert!(store.save_edit(Some(id), clash, Some(extra.clone()), context(), now()).is_err());
+    // Changing just the date still conflicts with a simultaneous change to the time.
+    local.due_date = now().date().succ_opt();
+    assert!(store.save_edit(Some(id), local, Some(extra), context(), now()).is_err());
+    assert!(store.apply_sync(writeback_snapshot(source, 3, vec![phone]), now()).unwrap().edits.is_empty());
+}
+
+#[test]
+fn same_second_ids_survive_reorder_restart_updates_and_scoped_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let source = Uuid::new_v4();
+    let mut store = Store::open(path.clone()).unwrap();
+    let mut a = item("A", 1);
+    let mut b = item("B", 1);
+    a.external_id = Some("a".into());
+    b.external_id = Some("b".into());
+    let snapshot = |seq, rows| writeback_snapshot(source, seq, rows);
+    assert_eq!(store.apply_sync(snapshot(1, vec![a.clone(), b.clone()]), now()).unwrap().added, 2);
+    let id = store.data.assignments[0].id;
+    store.set_submitted(id, true).unwrap();
+    let mut store = Store::open(path.clone()).unwrap();
+    b.title = "Updated B".into();
+    let changes = store.apply_sync(snapshot(2, vec![b.clone(), a.clone()]), now()).unwrap();
+    assert_eq!(changes.edits.len(), 1);
+    assert_eq!(changes.edits[0].external_id, "a");
+    assert_eq!(changes.updated, 1);
+    let duplicate = snapshot(3, vec![a.clone(), a.clone()]);
+    assert_eq!(store.apply_sync(duplicate, now()).unwrap_err(), "ambiguous_identity");
+    let mixed = snapshot(3, vec![item("Anonymous", 1), b]);
+    assert_eq!(store.apply_sync(mixed, now()).unwrap_err(), "ambiguous_identity");
+    a.completed = true;
+    let removed = store.apply_sync(snapshot(4, vec![a]), now()).unwrap();
+    assert_eq!(removed.deleted, 1);
+    let reopened = Store::open(path).unwrap();
+    assert_eq!(reopened.data.assignments.len(), 1);
+    assert_eq!(reopened.data.assignments[0].id, id);
+    assert!(reopened.data.assignments[0].apple.as_ref().unwrap().pending.is_none());
+}
+
+#[test]
+fn ambiguous_enrollment_cannot_claim_legacy_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("store.json")).unwrap();
+    let source = Uuid::new_v4();
+    store.apply_sync(batch(source, "Schoolwork", 1, vec![item("Legacy", 0)]), now()).unwrap();
+    let a = SyncItem { external_id: Some("a".into()), ..item("A", 0) };
+    let b = SyncItem { external_id: Some("b".into()), ..item("B", 0) };
+    let incoming = writeback_snapshot(source, 2, vec![a, b]);
+    let preview = store.preview_sync_links(&incoming).unwrap();
+    assert_eq!(preview.ambiguous.len(), 1);
+    assert!(store.approve_sync_links(&incoming, preview.revision, now()).is_err());
+    assert_eq!(store.data.assignments[0].details.title, "Legacy");
+}
+
+#[test]
+fn revoking_one_source_locks_edits_and_preserves_pending_work_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let phone = SyncItem { external_id: Some("a".into()), ..item("A", 0) };
+    let original = writeback_snapshot(source, 1, vec![phone.clone()]);
+    store.apply_sync(original.clone(), now()).unwrap();
+    let mut second = writeback_snapshot(other, 1, vec![phone.clone()]);
+    second.list_name = "Other".into();
+    store.apply_sync(second, now()).unwrap();
+    let id = store.data.assignments[0].id;
+    store.set_submitted(id, true).unwrap();
+    store.revoke_pairing(source).unwrap();
+    let mut store = Store::open(path).unwrap();
+    store.apply_sync(original, now()).unwrap();
+    let snapshot = store.snapshot(now());
+    for row in &snapshot.assignments {
+        assert_eq!(row.apple.as_ref().unwrap().editable, row.id != id);
+    }
+    assert!(store.set_submitted(id, false).is_err());
+    let mut draft = store.data.assignments[0].details.clone();
+    draft.title = "Stale edit".into();
+    assert!(store.save(Some(id), draft, now()).is_err());
+    let mut enrolled = writeback_snapshot(source, 2, vec![phone.clone()]);
+    enrolled.two_way = false;
+    assert!(store.apply_sync(enrolled, now()).unwrap().edits.is_empty());
+    let fresh = store.apply_sync(writeback_snapshot(source, 3, vec![phone]), now()).unwrap();
+    assert_eq!(fresh.edits.len(), 1);
+    assert!(fresh.edits[0].pending.completed.as_ref().unwrap().value);
+    // Startup repairs a registry revocation that preceded a crash.
+    store.restrict_pairings(&HashSet::from([other])).unwrap();
+    for row in &store.snapshot(now()).assignments {
+        assert_eq!(row.apple.as_ref().unwrap().editable, row.id != id);
+    }
+}

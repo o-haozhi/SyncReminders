@@ -131,6 +131,7 @@ fn startup_periods_follow_enabled_reminders_and_deadline_minutes() {
         reminder_source: None,
         apple: None,
         extra: AssignmentExtra::default(),
+        repeat: Default::default(),
     };
     assert!(!item.in_reminder_period(at("2027-02-01", "18:59")));
     assert!(item.in_reminder_period(at("2027-02-01", "19:00")));
@@ -268,4 +269,154 @@ fn adding_a_task_skips_elapsed_reminders_only() {
     let launch_notices = reopened.snapshot(morning).notices;
     assert_eq!(launch_notices.len(), 2);
     assert!(launch_notices.iter().all(|notice| notice.startup && notice.token.slots.is_empty()));
+}
+
+fn daily_series(store: &mut Store, first: &str) -> Uuid {
+    let rule = RecurrenceRule { frequency: RecurrenceFrequency::Daily, interval: 1, end_date: None };
+    let extra = AssignmentExtra { recurrence: Some(rule), ..Default::default() };
+    store.save_with_extra(None, draft("Series", first, None), extra, local_now()).unwrap();
+    store.data.assignments.last().unwrap().id
+}
+
+#[test]
+fn undo_only_removes_an_untouched_direct_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let first = daily_series(&mut store, "2090-01-01");
+    store.set_submitted(first, true).unwrap();
+    let mut store = Store::open(path.clone()).unwrap();
+    store.set_submitted(first, false).unwrap();
+    assert_eq!(store.data.assignments.len(), 1);
+    store.set_submitted(first, true).unwrap();
+    let second = store.data.assignments[1].clone();
+    let mut edited = second.extra.clone();
+    edited.notes = "New work".into();
+    store.save_with_extra(Some(second.id), second.details.clone(), edited, local_now()).unwrap();
+    let mut store = Store::open(path.clone()).unwrap();
+    assert!(store.set_submitted(first, false).is_err());
+    assert_eq!(store.data.assignments[1].extra.notes, "New work");
+    store.set_submitted(second.id, true).unwrap();
+    assert!(store.set_submitted(first, false).is_err());
+    let when = at("2090-01-03", "12:00");
+    let token = store.snapshot(when).notices[0].token.clone();
+    store.dismiss(&[token], when).unwrap();
+    let mut store = Store::open(path).unwrap();
+    assert!(store.set_submitted(second.id, false).is_err());
+    assert_eq!(store.data.assignments.len(), 3);
+}
+
+#[test]
+fn old_completion_never_removes_a_later_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("store.json")).unwrap();
+    let first = daily_series(&mut store, "2090-01-01");
+    store.set_submitted(first, true).unwrap();
+    let second = store.data.assignments[1].id;
+    store.set_submitted(second, true).unwrap();
+    assert!(store.set_submitted(first, false).is_err());
+    assert_eq!(store.data.assignments.len(), 3);
+    store.set_submitted(second, false).unwrap();
+    assert_eq!(store.data.assignments.len(), 2);
+    assert!(!store.data.assignments[1].submitted);
+}
+
+#[test]
+fn occurrence_override_restores_schedule_and_defaults_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let rule = RecurrenceRule { frequency: RecurrenceFrequency::Weekly, interval: 1, end_date: None };
+    let extra = AssignmentExtra { recurrence: Some(rule), notes: "Regular".into(), ..Default::default() };
+    let original = draft("Weekly", "2090-01-01", Some(clock(10, 0, 0)));
+    store.save_with_extra(None, original.clone(), extra.clone(), local_now()).unwrap();
+    let first = store.data.assignments[0].id;
+    let mut single = extra;
+    single.notes = "This week".into();
+    let changed = draft("Just once", "2090-01-03", Some(clock(9, 0, 0)));
+    let context = EditContext { original, scope: EditScope::ThisOccurrence };
+    store.save_edit(Some(first), changed, Some(single), Some(context), local_now()).unwrap();
+    let mut store = Store::open(path).unwrap();
+    store.set_submitted(first, true).unwrap();
+    let successor = &store.data.assignments[1];
+    assert_eq!(successor.details, draft("Weekly", "2090-01-08", Some(clock(10, 0, 0))));
+    assert_eq!(successor.extra.notes, "Regular");
+    let second = successor.id;
+    let context = EditContext { original: successor.details.clone(), scope: EditScope::ThisAndFuture };
+    let changed = draft("New schedule", "2090-01-09", None);
+    store.save_edit(Some(second), changed, None, Some(context), local_now()).unwrap();
+    store.set_submitted(second, true).unwrap();
+    assert_eq!(store.data.assignments[2].details, draft("New schedule", "2090-01-16", None));
+    assert_eq!(store.data.assignments[0].details.title, "Just once");
+}
+
+#[test]
+fn maximum_date_ends_series_without_breaking_reload_or_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    save_fixture(&mut store, None, draft("Control", "2090-06-21", None)).unwrap();
+    let id = daily_series(&mut store, "9999-12-31");
+    store.set_submitted(id, true).unwrap();
+    let mut store = Store::open(path).unwrap();
+    assert_eq!(store.data.assignments.len(), 2);
+    store.set_submitted(id, false).unwrap();
+    assert!(!store.data.assignments[1].submitted);
+}
+
+#[test]
+fn early_offset_changes_rearm_without_replaying_elapsed_alerts_or_stale_dismissals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let mut task = draft("Lab", "2030-06-21", Some(clock(13, 0, 0)));
+    task.reminders = ReminderChoice::None;
+    let early = |amount| AssignmentExtra {
+        early_alert: Some(EarlyAlert { amount, unit: EarlyUnit::Hours }),
+        ..Default::default()
+    };
+    let morning = at("2030-06-21", "10:00");
+    let noon = at("2030-06-21", "12:00");
+    store.save_with_extra(None, task.clone(), early(4), at("2030-06-20", "10:00")).unwrap();
+    let token = store.snapshot(morning).notices.remove(0).token;
+    let id = token.id;
+    store.dismiss(std::slice::from_ref(&token), morning).unwrap();
+    store.save_with_extra(Some(id), task.clone(), early(1), morning).unwrap();
+    let mut store = Store::open(path).unwrap();
+    assert!(!store.has_due(morning));
+    store.dismiss(&[token], noon).unwrap();
+    assert_eq!(store.snapshot(noon).notices[0].token.slots, [Slot::Early]);
+    store.save_with_extra(Some(id), task.clone(), early(5), noon).unwrap();
+    assert!(!store.has_due(noon));
+    store.save(None, task.clone(), morning).unwrap();
+    let second = store.data.assignments[1].id;
+    store.save_with_extra(Some(second), task, early(4), morning).unwrap();
+    assert!(!store.has_due(morning));
+    store.check_on_launch(noon);
+    assert!(!store.has_due(noon));
+}
+
+#[test]
+fn coincident_alerts_keep_separate_acknowledgments_after_an_offset_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let mut task = draft("Coincident", "2030-06-21", Some(clock(13, 0, 0)));
+    task.reminders = ReminderChoice::DueDay;
+    let early = |amount| AssignmentExtra {
+        early_alert: Some(EarlyAlert { amount, unit: EarlyUnit::Hours }),
+        ..Default::default()
+    };
+    let eight = at("2030-06-21", "08:00");
+    let noon = at("2030-06-21", "12:00");
+    store.save_with_extra(None, task.clone(), early(5), at("2030-06-20", "10:00")).unwrap();
+    let token = store.snapshot(eight).notices.remove(0).token;
+    assert_eq!(token.slots, [Slot::DueDay, Slot::Early]);
+    store.save_with_extra(Some(token.id), task, early(1), eight).unwrap();
+    store.dismiss(&[token], noon).unwrap();
+    let mut store = Store::open(path).unwrap();
+    let remaining = store.snapshot(noon).notices.remove(0).token;
+    assert_eq!(remaining.slots, [Slot::Early]);
+    store.dismiss(&[remaining], noon).unwrap();
+    assert!(!store.has_due(noon));
 }

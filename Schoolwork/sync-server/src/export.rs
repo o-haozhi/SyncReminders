@@ -61,7 +61,10 @@ fn boolean(text: &str) -> Option<bool> {
     }
 }
 
-fn item(row: &[String], list_name: &str) -> Result<SyncItem, &'static str> {
+fn item(row: &[String], list_name: &str, quoted: bool) -> Result<SyncItem, &'static str> {
+    if quoted && (row.len() != FIELDS.len() || row[0].trim().is_empty() || boolean(&row[12]).is_none()) {
+        return Err("incomplete_row");
+    }
     let (external_id, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask, recurring_val) = match row {
         [id, title, list, due, completed, creation, notes, flag, priority, tags, parent, subtask, rec] => {
             let ext = id.trim();
@@ -93,7 +96,7 @@ fn item(row: &[String], list_name: &str) -> Result<SyncItem, &'static str> {
         due_date,
         due_time,
         completed: boolean(completed).ok_or("invalid_completion")?,
-        notes: notes.trim_end().to_owned(),
+        notes: if quoted { notes.clone() } else { notes.trim_end().to_owned() },
         flagged: boolean(flag).ok_or("invalid_flag")?,
         priority,
         tags,
@@ -105,15 +108,17 @@ fn item(row: &[String], list_name: &str) -> Result<SyncItem, &'static str> {
 
 pub fn parse(text: &str, list_name: &str, count: usize) -> Result<Vec<SyncItem>, &'static str> {
     let mut lines = text.lines();
-    if lines.next() != Some("Schoolwork export") {
-        return Err("missing_export_marker");
-    }
+    let quoted = match lines.next() {
+        Some("Schoolwork export") => false,
+        Some("Schoolwork export v2") => true,
+        _ => return Err("missing_export_marker"),
+    };
     let mut items = Vec::new();
     let mut current: Option<Vec<String>> = None;
     for line in lines {
         if line.trim() == "---" {
             if let Some(row) = current.replace(Vec::with_capacity(FIELDS.len())) {
-                items.push(item(&row, list_name)?);
+                items.push(item(&row, list_name, quoted)?);
             }
             continue;
         }
@@ -122,18 +127,26 @@ pub fn parse(text: &str, list_name: &str, count: usize) -> Result<Vec<SyncItem>,
             return Err("missing_row_separator");
         };
         if let Some((key, value)) = line.trim_start().split_once(':') {
-            if FIELDS.contains(&key) {
+            // Older companions do not quote notes. Only the flag field can
+            // terminate a notes block in that format.
+            let legacy_note = !quoted && row.len() == 7 && key != "flag";
+            if !legacy_note && FIELDS.contains(&key) {
                 if row.is_empty() && key == "title" {
                     row.push(String::new()); // No ID provided, insert empty slot
                 }
                 if FIELDS.get(row.len()) != Some(&key) {
                     return Err("unexpected_export_field");
                 }
-                row.push(value.strip_prefix(' ').unwrap_or(value).to_owned());
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                if quoted && matches!(key, "title" | "notes" | "subtask") {
+                    row.push(serde_json::from_str::<String>(value).map_err(|_| "invalid_quoted_field")?);
+                } else {
+                    row.push(value.to_owned());
+                }
                 continue;
             }
         }
-        if matches!(row.len().checked_sub(1).map(|index| FIELDS[index]), Some("notes" | "tags" | "subtask")) {
+        if !quoted && matches!(row.len().checked_sub(1).map(|index| FIELDS[index]), Some("notes" | "tags" | "subtask")) {
             let value = row.last_mut().expect("previous field checked");
             value.push('\n');
             value.push_str(line);
@@ -142,7 +155,7 @@ pub fn parse(text: &str, list_name: &str, count: usize) -> Result<Vec<SyncItem>,
         }
     }
     if let Some(row) = current {
-        items.push(item(&row, list_name)?);
+        items.push(item(&row, list_name, quoted)?);
     }
     if items.len() != count {
         return Err("row_count_mismatch");
@@ -179,6 +192,15 @@ mod tests {
         assert!(item.completed);
         assert!(item.recurring);
         assert_eq!(item.subtasks, ["Dust"]);
+    }
+
+    #[test]
+    fn legacy_note_can_include_field_labels_and_bad_quoted_rows_fail_closed() {
+        let text = EXPORT.replace("Two lines", "due: see rubric\ntitle: heading");
+        let item = parse(&text, "Test", 1).unwrap().remove(0);
+        assert_eq!(item.notes, "Test\ndue: see rubric\ntitle: heading");
+        let bad = text.replace("Schoolwork export", "Schoolwork export v2");
+        assert_eq!(parse(&bad, "Test", 1).err(), Some("invalid_quoted_field"));
     }
 
     #[test]

@@ -146,6 +146,7 @@ impl Store {
                         }),
                         apple: None,
                         extra: Default::default(),
+                        repeat: Default::default(),
                     };
                     item.skip_elapsed_reminders(now);
                     next.assignments.push(item);

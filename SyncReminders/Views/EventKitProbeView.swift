@@ -127,7 +127,7 @@ public struct EventKitProbeView: View {
                     }
                     
                     Section(header: Text("Schoolwork Wire Format Preview")) {
-                        let previewText = SchoolworkClient.shared.formatExportText(listName: selectedList, items: probedItems)
+                        let previewText = exportPreview
                         Text(previewText)
                             .font(.system(.caption2, design: .monospaced))
                             .textSelection(.enabled)
@@ -168,6 +168,11 @@ public struct EventKitProbeView: View {
         return parts.joined(separator: " ")
     }
     
+    private var exportPreview: String {
+        (try? SchoolworkClient.shared.formatExportText(listName: selectedList, items: probedItems))
+            ?? "Unable to encode the reminder preview."
+    }
+
     private func copyProbeReport() {
         var report = "=== EventKit Probe Report ===\n"
         report += "List: \(selectedList)\n"
@@ -190,7 +195,7 @@ public struct EventKitProbeView: View {
         }
         
         report += "=== Wire Format ===\n"
-        report += SchoolworkClient.shared.formatExportText(listName: selectedList, items: probedItems)
+        report += exportPreview
         
         UIPasteboard.general.string = report
         reportCopied = true

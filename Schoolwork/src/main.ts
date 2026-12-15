@@ -89,7 +89,7 @@ const cancelDelete = element('cancel-delete', HTMLButtonElement);
 
 let data: Awaited<ReturnType<typeof api.snapshot>> | null = null;
 let currentView = 'today';
-let editing: string | null = null;
+let editing: Assignment | undefined;
 let deleting: Assignment | null = null;
 let changing = false;
 let version = 0;
@@ -996,7 +996,7 @@ quickAddForm.addEventListener('submit', async event => {
 
 function openEditor(item?: Assignment): void {
   if (!data || changing || item?.apple?.missingReview) return;
-  editing = item?.id ?? null;
+  editing = item;
   const linked = Boolean(item?.apple);
   const readOnlyApple = linked && !item?.apple?.editable;
   editorHeading.textContent = readOnlyApple ? 'Edit PC settings' : item ? 'Edit reminder' : 'Add reminder';
@@ -1115,7 +1115,8 @@ form.addEventListener('submit', async event => {
     reminders: reminderChoice(reminders.value),
   };
   save.disabled = true;
-  const saved = await mutate(editorError, () => api.save(editing, draft, extra));
+  const context = editing ? { original: editing.details, scope: taskEditor.scope() } : undefined;
+  const saved = await mutate(editorError, () => api.save(editing?.id ?? null, draft, extra, context));
   save.disabled = false;
   if (saved) {
     editor.close();

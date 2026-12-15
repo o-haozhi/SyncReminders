@@ -1,4 +1,4 @@
-import { priority, type Assignment, type EarlyAlert, type EarlyUnit, type Organizer, type RecurrenceFrequency, type RecurrenceRule, type TaskDetails } from './bridge';
+import { priority, type Assignment, type EditScope, type EarlyAlert, type EarlyUnit, type Organizer, type RecurrenceFrequency, type RecurrenceRule, type TaskDetails } from './bridge';
 import { fillListOptions, fillSectionOptions } from './organizer';
 import { element, node } from './ui';
 
@@ -65,7 +65,7 @@ export function setupTaskEditor() {
       yearly: 'years',
     };
     repeatUnitLabel.textContent = unitLabels[taskRepeat.value] ?? 'days';
-    editScopeField.hidden = !isRepeating || !currentItem?.extra.seriesId;
+    editScopeField.hidden = !isRepeating || !currentItem?.extra.recurrence || currentItem.status === 'submitted';
   }
 
   function showSections(value = ''): void {
@@ -216,7 +216,10 @@ export function setupTaskEditor() {
   element('add-subtask', HTMLButtonElement).addEventListener('click', () => addSubtask().focus());
   earlyAlertToggle.addEventListener('change', updateEarlyAlertDisplay);
   taskRepeat.addEventListener('change', updateRepeatDisplay);
-  return { open, read };
+  function scope(): EditScope {
+    return !editScopeField.hidden && editScope.value === 'thisOccurrence' ? 'thisOccurrence' : 'thisAndFuture';
+  }
+  return { open, read, scope };
 }
 
 export function visibleDetails(item: Assignment) {

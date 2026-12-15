@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+mod recurrence;
+use recurrence::RepeatState;
 mod reminders_import;
 pub use reminders_import::{ImportChoice, ImportPreview};
 mod sync;
@@ -48,7 +50,34 @@ pub struct Draft {
     pub reminders: ReminderChoice,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditContext {
+    original: Draft,
+    scope: EditScope,
+}
+
+// Preserve concurrent changes to untouched fields, treating date and time as one value.
+fn merge_field<T: PartialEq + Clone>(original: &T, current: &T, edited: &mut T) -> Result<(), String> {
+    if edited == original {
+        edited.clone_from(current);
+    } else if current != original && current != edited {
+        return Err("This field changed while you were editing. Reopen the reminder to review the latest value.".into());
+    }
+    Ok(())
+}
+
 impl Draft {
+    fn merge_edit(&mut self, original: &Self, current: &Self) -> Result<(), String> {
+        merge_field(&original.title, &current.title, &mut self.title)?;
+        merge_field(&original.course, &current.course, &mut self.course)?;
+        merge_field(&original.reminders, &current.reminders, &mut self.reminders)?;
+        let mut date = (self.due_date, self.due_time);
+        merge_field(&(original.due_date, original.due_time), &(current.due_date, current.due_time), &mut date)?;
+        (self.due_date, self.due_time) = date;
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.title.trim().is_empty() || self.title.chars().count() > 160 {
             return Err("Enter an assignment title of 1 to 160 characters.".into());
@@ -86,6 +115,8 @@ struct Assignment {
     apple: Option<sync::AppleSource>,
     #[serde(default)]
     extra: AssignmentExtra,
+    #[serde(default, skip_serializing_if = "RepeatState::is_empty")]
+    repeat: RepeatState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -167,6 +198,15 @@ impl Assignment {
         self.dismissed.extend(elapsed);
     }
 
+    fn reschedule_early(&mut self, now: NaiveDateTime) {
+        self.dismissed.remove(&Slot::Early);
+        if let (Some(date), Some(early)) = (self.details.due_date, self.extra.early_alert) {
+            if early_trigger(date, self.details.due_time, early).is_some_and(|trigger| trigger <= now) {
+                self.dismissed.insert(Slot::Early);
+            }
+        }
+    }
+
     fn in_reminder_period(&self, now: NaiveDateTime) -> bool {
         let minute = now.date().and_time(clock(now.hour(), now.minute(), 0));
         let deadline = self.details.deadline();
@@ -174,7 +214,9 @@ impl Assignment {
             self.enabled(slot) && minute >= start && match slot {
                 Slot::DayBefore => minute.date() == start.date(),
                 Slot::DueDay => deadline.is_some_and(|dl| minute <= dl),
-                Slot::Early => deadline.is_some_and(|dl| minute <= dl),
+                // Early alerts use their unacknowledged slot for catch-up. A
+                // restart must not replay a dismissed or quietly added offset.
+                Slot::Early => false,
             }
         })
     }
@@ -207,56 +249,6 @@ fn early_trigger(date: NaiveDate, time: Option<NaiveTime>, early: EarlyAlert) ->
     }
 }
 
-fn add_months_clamped(current: NaiveDate, anchor_day: u32, interval_months: u32) -> Option<NaiveDate> {
-    let current_months = current.year() as i64 * 12 + (current.month0() as i64);
-    let target_months = current_months.checked_add(interval_months as i64)?;
-    let target_year = (target_months / 12) as i32;
-    let target_month = (target_months % 12 + 1) as u32;
-    for day in (28..=anchor_day).rev() {
-        if let Some(date) = NaiveDate::from_ymd_opt(target_year, target_month, day) {
-            return Some(date);
-        }
-    }
-    None
-}
-
-fn add_years_clamped(current: NaiveDate, anchor_month: u32, anchor_day: u32, interval_years: u32) -> Option<NaiveDate> {
-    let target_year = current.year().checked_add(interval_years as i32)?;
-    for day in (28..=anchor_day).rev() {
-        if let Some(date) = NaiveDate::from_ymd_opt(target_year, anchor_month, day) {
-            return Some(date);
-        }
-    }
-    None
-}
-
-fn next_occurrence_date(
-    current_date: NaiveDate,
-    anchor_date: NaiveDate,
-    time: Option<NaiveTime>,
-    rule: &RecurrenceRule,
-    completed_at: NaiveDateTime,
-) -> Option<NaiveDate> {
-    let mut next = current_date;
-    let completed_deadline = current_date.and_time(time.unwrap_or(clock(23, 59, 59)));
-    loop {
-        next = match rule.frequency {
-            RecurrenceFrequency::Daily => next.checked_add_signed(chrono::Duration::days(rule.interval as i64))?,
-            RecurrenceFrequency::Weekly => next.checked_add_signed(chrono::Duration::days((7 * rule.interval) as i64))?,
-            RecurrenceFrequency::Monthly => add_months_clamped(next, anchor_date.day(), rule.interval)?,
-            RecurrenceFrequency::Yearly => add_years_clamped(next, anchor_date.month(), anchor_date.day(), rule.interval)?,
-        };
-        let next_deadline = next.and_time(time.unwrap_or(clock(23, 59, 59)));
-        if next_deadline > completed_deadline && next_deadline > completed_at {
-            break;
-        }
-    }
-    if let Some(end) = rule.end_date {
-        if next > end { return None; }
-    }
-    Some(next)
-}
-
 fn clock(hours: u32, minutes: u32, seconds: u32) -> NaiveTime {
     NaiveTime::from_hms_opt(hours, minutes, seconds).expect("valid clock time")
 }
@@ -282,6 +274,8 @@ pub struct ReminderToken {
     due_date: NaiveDate,
     due_time: Option<NaiveTime>,
     slots: Vec<Slot>,
+    #[serde(default)]
+    early_alert: Option<EarlyAlert>,
 }
 
 #[derive(Serialize)]
@@ -376,6 +370,7 @@ impl Store {
         let mut ids = HashSet::new();
         for item in &data.assignments {
             item.details.validate()?;
+            item.repeat.validate(&data.organizer)?;
             if !ids.insert(item.id) {
                 return Err("Duplicate assignment ID in saved data.".into());
             }
@@ -403,7 +398,7 @@ impl Store {
                 return None;
             }
             Some(Notice {
-                token: ReminderToken { id: item.id, due_date: item.details.due_date?, due_time: item.details.due_time, slots },
+                token: ReminderToken { id: item.id, due_date: item.details.due_date?, due_time: item.details.due_time, slots, early_alert: item.extra.early_alert },
                 startup,
                 title: item.details.title.clone(),
                 course: item.details.course.clone(),
@@ -426,19 +421,20 @@ impl Store {
     }
 
     pub fn save(&mut self, id: Option<Uuid>, details: Draft, now: NaiveDateTime) -> Result<(), String> {
-        self.save_details(id, details, None, now)
+        self.save_edit(id, details, None, None, now)
     }
 
     pub fn save_with_extra(
-        &mut self, id: Option<Uuid>, details: Draft, mut extra: AssignmentExtra, now: NaiveDateTime,
+        &mut self, id: Option<Uuid>, details: Draft, extra: AssignmentExtra, now: NaiveDateTime,
     ) -> Result<(), String> {
-        extra.trim_values();
-        self.save_details(id, details, Some(extra), now)
+        self.save_edit(id, details, Some(extra), None, now)
     }
 
-    fn save_details(
-        &mut self, id: Option<Uuid>, mut details: Draft, extra: Option<AssignmentExtra>, now: NaiveDateTime,
+    pub fn save_edit(
+        &mut self, id: Option<Uuid>, mut details: Draft, mut extra: Option<AssignmentExtra>,
+        context: Option<EditContext>, now: NaiveDateTime,
     ) -> Result<(), String> {
+        if let Some(extra) = &mut extra { extra.trim_values(); }
         details.title = details.title.trim().to_owned();
         details.course = details.course.trim().to_owned();
         details.validate()?;
@@ -446,6 +442,10 @@ impl Store {
         if let Some(id) = id {
             let item = next.assignments.iter_mut().find(|item| item.id == id)
                 .ok_or("That assignment could not be found.")?;
+            let previous = item.clone();
+            if let Some(context) = &context {
+                details.merge_edit(&context.original, &item.details)?;
+            }
             if let Some(ref mut source) = item.apple {
                 if source.details.missing_review.is_some() {
                     return Err("Review the missing iPhone reminder before editing.".into());
@@ -514,10 +514,21 @@ impl Store {
             }
             let deadline_changed = item.details.due_date != details.due_date || item.details.due_time != details.due_time;
             let reminder_changed = item.details.reminders != details.reminders;
+            let early_changed = item.extra.early_alert != previous.extra.early_alert;
             if deadline_changed {
                 item.dismissed.clear();
             }
             item.details = details;
+            if early_changed || deadline_changed {
+                item.reschedule_early(now);
+            }
+            if item.apple.is_none() {
+                let scope = context.map_or(EditScope::ThisAndFuture, |edit| edit.scope);
+                item.update_series(&previous, scope)?;
+                if previous.details != item.details || previous.extra != item.extra || previous.repeat != item.repeat {
+                    next.protect_successor(id);
+                }
+            }
             self.commit(next)?;
             if deadline_changed || reminder_changed {
                 self.startup_pending.remove(&id);
@@ -526,10 +537,12 @@ impl Store {
             let mut item = Assignment {
                 id: Uuid::new_v4(), details, submitted: false, dismissed: HashSet::new(), reminder_source: None, apple: None,
                 extra: AssignmentExtra::default(),
+                repeat: Default::default(),
             };
             if let Some(extra) = extra {
                 item.set_extra(extra, &next.organizer)?;
             }
+            item.initialize_series()?;
             item.skip_elapsed_reminders(now);
             next.assignments.push(item);
             self.commit(next)?;
@@ -592,53 +605,19 @@ impl Store {
 
         if submitted {
             item.submitted = true;
-            // Advance recurrence if configured
-            if let (Some(rule), Some(due_date)) = (&item.extra.recurrence, item.details.due_date) {
-                let series_id = item.extra.series_id.unwrap_or_else(Uuid::new_v4);
-                let anchor_date = item.extra.anchor_date.unwrap_or(due_date);
-                item.extra.series_id = Some(series_id);
-                item.extra.anchor_date = Some(anchor_date);
-
-                if let Some(next_date) = next_occurrence_date(due_date, anchor_date, item.details.due_time, rule, now) {
-                    let mut successor_extra = item.extra.clone();
-                    successor_extra.subtasks = successor_extra.subtasks.into_iter().map(|mut st| {
-                        st.completed = false;
-                        st
-                    }).collect();
-
-                    let mut successor_details = item.details.clone();
-                    successor_details.due_date = Some(next_date);
-
-                    let mut successor = Assignment {
-                        id: Uuid::new_v4(),
-                        details: successor_details,
-                        submitted: false,
-                        dismissed: HashSet::new(),
-                        reminder_source: None,
-                        apple: None,
-                        extra: successor_extra,
-                    };
-                    successor.skip_elapsed_reminders(now);
-                    next.assignments.push(successor);
-                }
+            let successor = item.advance_series(now);
+            next.protect_successor(id);
+            if let Some(successor) = successor {
+                next.assignments.push(successor);
             }
             self.commit(next)?;
             self.startup_pending.remove(&id);
         } else {
-            // Un-submit (Undo completion)
-            if let Some(series_id) = item.extra.series_id {
-                let active_successor_idx = next.assignments.iter().position(|a| a.extra.series_id == Some(series_id) && !a.submitted);
-                if let Some(succ_idx) = active_successor_idx {
-                    let succ = &next.assignments[succ_idx];
-                    if !succ.dismissed.is_empty() {
-                        return Err("The recurring successor has been acknowledged and cannot be automatically rolled back.".into());
-                    }
-                    next.assignments.remove(succ_idx);
-                }
-            }
-            let item = &mut next.assignments[item_idx];
-            item.submitted = false;
+            let removed = next.undo_completion(item_idx)?;
             self.commit(next)?;
+            if let Some(removed) = removed {
+                self.startup_pending.remove(&removed);
+            }
         }
         Ok(())
     }
@@ -650,6 +629,7 @@ impl Store {
         if next.assignments[index].apple.as_ref().is_some_and(|a| a.details.missing_review.is_some()) {
             return Err("Review the missing iPhone reminder before discarding its PC edits.".into());
         }
+        next.protect_successor(id);
         next.assignments.remove(index);
         self.commit(next)?;
         self.startup_pending.remove(&id);
@@ -665,12 +645,19 @@ impl Store {
             if item.details.due_date != Some(token.due_date) || item.details.due_time != token.due_time {
                 continue;
             }
+            let offset_matches = item.extra.early_alert == token.early_alert;
+            if !offset_matches && token.slots.as_slice() == [Slot::Early] {
+                continue;
+            }
             acknowledged.push(item.id);
             for slot in item.due(now) {
-                if token.slots.contains(&slot) {
+                if token.slots.contains(&slot) && (slot != Slot::Early || offset_matches) {
                     changed |= item.dismissed.insert(slot);
                 }
             }
+        }
+        for &id in &acknowledged {
+            changed |= next.protect_successor(id);
         }
         if changed { self.commit(next)?; }
         for id in acknowledged {

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use schoolwork_core::{local_now, AssignmentExtra, ConflictChoice, MissingChoice, Draft, ImportChoice, ImportPreview, OrganizeAction, ReminderToken, Snapshot, Store};
+use schoolwork_core::{local_now, AssignmentExtra, ConflictChoice, MissingChoice, Draft, EditContext, ImportChoice, ImportPreview, OrganizeAction, ReminderToken, Snapshot, Store};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -37,14 +37,11 @@ fn snapshot(state: State<'_, Assignments>) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
-fn save(app: AppHandle, state: State<'_, Assignments>, id: Option<Uuid>, details: Draft, extra: Option<AssignmentExtra>) -> Result<Snapshot, String> {
-    state.write(|store| {
-        let now = local_now();
-        match extra {
-            Some(extra) => store.save_with_extra(id, details, extra, now),
-            None => store.save(id, details, now),
-        }
-    })?;
+fn save(
+    app: AppHandle, state: State<'_, Assignments>, id: Option<Uuid>, details: Draft,
+    extra: Option<AssignmentExtra>, context: Option<EditContext>,
+) -> Result<Snapshot, String> {
+    state.write(|store| store.save_edit(id, details, extra, context, local_now()))?;
     sync_reminders(&app);
     snapshot(state)
 }
@@ -185,13 +182,15 @@ fn main() {
                 });
             let folder = test_folder.unwrap_or(app.path().app_local_data_dir()?);
             let v3_path = folder.join("assignments-v3.json");
-            let store = Store::open_or_migrate(v3_path.clone(), None).map(|mut store| {
+            let sync = sync_integration::SyncState::open(folder, v3_path.clone(), v2_path);
+            let store = Store::open_or_migrate(v3_path, None).and_then(|mut store| {
+                store.restrict_pairings(&sync.active_sources())?;
                 store.check_on_launch(local_now());
-                store
+                Ok(store)
             })
                 .map_err(|error| format!("Could not open the assignment data. {error}"));
             app.manage(Assignments(Mutex::new(store)));
-            app.manage(sync_integration::SyncState::open(folder, v3_path, v2_path));
+            app.manage(sync);
             sync_integration::refresh_listener(app.handle());
 
             let open = MenuItem::with_id(app, "open", "Open Schoolwork", true, None::<&str>)?;

@@ -79,6 +79,12 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 ## 🚀 Getting Started
 
+**Upgrading an existing installation**
+
+Quit Schoolwork from the tray and back up your Windows profile first. Update Windows before installing the new iPhone companion. Windows accepts both export formats. The updated companion sends a versioned export so multiline notes can contain field names and row separators. Older receivers reject this format.
+
+New recurring reminders can store information about single-occurrence edits and undo. Keep your backup if you need to return to an older Windows build. Schoolwork blocks undo for earlier series completions when it cannot verify whether the next reminder has been edited.
+
 ### 1. Running the iOS Companion App
 1. Open `SyncReminders.xcodeproj` in Xcode on macOS.
 2. In **Signing & Capabilities**, select your Apple ID under **Team** (supports free Personal Team provisioning).
@@ -103,7 +109,6 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 ## Verification Status
 
-- The secure pairing changes passed the Windows x64 release compile check, TypeScript check, and Vite production bundle.
-- All six sync-server tests passed, including HTTPS loopback checks for code expiry, reuse, and revocation.
-- All 26 Rust core tests passed. The outdated organizer test fixture now supplies defaults for the new fields.
-- Earlier native iPhone tests verified sync with a synthetic list. The updated secure pairing flow still needs an Xcode build and real-device verification.
+- The Windows x64 release build, strict TypeScript check and Vite production bundle passed.
+- All 53 Rust core tests and 12 sync-server tests passed. Coverage includes concurrent edits, recurring reminders, alert rescheduling, pairing revocation and HTTPS delivery of both export formats.
+- The updated iPhone export still needs an Xcode build and real-device verification. Windows loopback tests use simulated companion requests.

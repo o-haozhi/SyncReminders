@@ -138,7 +138,7 @@ impl AssignmentExtra {
         }
     }
 
-    fn validate(&self, organization: &OrganizerView, previous: &Self) -> Result<(), String> {
+    pub(super) fn validate(&self, organization: &OrganizerView, previous: &Self) -> Result<(), String> {
         match (self.list_id, self.section_id) {
             (None, Some(_)) => return Err("Select a list for the section.".into()),
             (Some(id), section) => {

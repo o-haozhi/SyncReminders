@@ -217,7 +217,7 @@ public final class SchoolworkClient: Sendable {
         }
         
         // Step 2: Format export text conforming to export.rs parser
-        let exportText = formatExportText(listName: listName, items: items)
+        let exportText = try formatExportText(listName: listName, items: items)
         
         // Step 3: Send Snapshot (/v1/sync-text)
         let syncURL = baseURL.appendingPathComponent("v1/sync-text")
@@ -312,15 +312,20 @@ public final class SchoolworkClient: Sendable {
     }
     
     // MARK: - Export Formatter
-    /// Formats reminders into the exact wire format expected by Schoolwork's `export.rs`
-    public func formatExportText(listName: String, items: [ExtractedReminderItem]) -> String {
-        var lines: [String] = ["Schoolwork export"]
-        
+    /// Version 2 frames free text as JSON strings so embedded newlines, field
+    /// names and literal row separators cannot change the snapshot structure.
+    public func formatExportText(listName: String, items: [ExtractedReminderItem]) throws -> String {
+        let encoder = JSONEncoder()
+        func quoted(_ value: String) throws -> String {
+            String(decoding: try encoder.encode(value), as: UTF8.self)
+        }
+        var lines = ["Schoolwork export v2"]
+
         let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         
         for item in items {
             lines.append("---\n   id: \(item.id)")
-            lines.append("   title: \(item.title.trimmingCharacters(in: .whitespacesAndNewlines))")
+            lines.append("   title: \(try quoted(item.title))")
             lines.append("   list: \(listName.trimmingCharacters(in: .whitespacesAndNewlines))")
             
             // Format due date: e.g. "29 Nov 2026 at 5:15 PM"
@@ -368,10 +373,8 @@ public final class SchoolworkClient: Sendable {
             
             lines.append(String(format: "   created: %d/%d/%02d, %d:%02d:%02d %@ %@", cDay, cMonth, cYear, cDispHour, cMin, cSec, cPeriod, tzString))
             
-            // Notes
-            let cleanNotes = item.notes.trimmingCharacters(in: .whitespaces)
-            lines.append("   notes: \(cleanNotes)")
-            
+            lines.append("   notes: \(try quoted(item.notes))")
+
             // Flag
             lines.append("   flag: \(item.isFlagged ? "Yes" : "No")")
             
@@ -387,13 +390,8 @@ public final class SchoolworkClient: Sendable {
             
             lines.append("   parent: ")
             
-            // Subtasks
-            if !item.subtaskTitles.isEmpty {
-                lines.append("   subtask: \(item.subtaskTitles.joined(separator: "\n"))")
-            } else {
-                lines.append("   subtask: ")
-            }
-
+            let subtasks = item.subtaskTitles.joined(separator: "\n")
+            lines.append("   subtask: \(try quoted(subtasks))")
             lines.append("   recurring: \(item.hasRecurrenceRules ? "Yes" : "No")")
         }
         

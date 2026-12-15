@@ -190,6 +190,20 @@ pub struct LinkCandidate {
     pub created_at: DateTime<Utc>,
 }
 
+struct LinkPlan {
+    preview: LinkPreview,
+    matches: HashMap<Uuid, usize>,
+    consumed: HashSet<usize>,
+}
+
+// A creation second is only a fallback for exports without EventKit IDs.
+// Mixing anonymous and identified rows at one timestamp is ambiguous.
+fn record_timestamp<K: std::hash::Hash + Eq>(
+    seen: &mut HashMap<K, bool>, key: K, identified: bool,
+) -> bool {
+    seen.insert(key, identified).is_none_or(|previous| previous && identified)
+}
+
 impl SyncBatch {
     fn confirms(&self, id: Uuid) -> bool {
         self.outcomes.as_ref().is_none_or(|results| matches!(results.get(&id),
@@ -212,7 +226,7 @@ impl SyncBatch {
         {
             return Err("invalid_snapshot".into());
         }
-        let mut timestamps = HashSet::new();
+        let mut timestamps = HashMap::new();
         let mut external_ids = HashSet::new();
         for item in &self.items {
             item.draft(&self.list_name, ReminderChoice::Both).validate()
@@ -229,7 +243,7 @@ impl SyncBatch {
                     return Err("ambiguous_identity".into());
                 }
             }
-            if !timestamps.insert(item.created_at) {
+            if !record_timestamp(&mut timestamps, item.created_at, item.external_id.is_some()) {
                 return Err("ambiguous_identity".into());
             }
         }
@@ -312,7 +326,7 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
             });
         if !valid { return Err("Invalid sync history in the saved assignment store.".into()); }
     }
-    let mut identities = HashSet::new();
+    let mut identities = HashMap::new();
     let mut ext_identities = HashSet::new();
     for item in &data.assignments {
         if let Some(source) = &item.apple {
@@ -337,7 +351,8 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
                     Some(review) => review.is_nil() || source.external_id.is_none()
                         || source.pending.as_ref().is_none_or(|p| p == &PendingEdits::default())
                         || !source.details.conflicts.is_empty(),
-                    None => !identities.insert((source.source_id, source.created_at)),
+                    None => !record_timestamp(&mut identities, (source.source_id, source.created_at),
+                        source.external_id.is_some()),
                 }
             {
                 return Err("Invalid synced reminder in the saved assignment store.".into());
@@ -348,6 +363,33 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
 }
 
 impl Store {
+    // The pairing registry is authoritative, including after an interrupted
+    // revocation. Only a new authenticated snapshot may restore editability.
+    pub fn restrict_pairings(&mut self, active: &HashSet<Uuid>) -> Result<(), String> {
+        self.disable_pairings(|id| !active.contains(&id))
+    }
+
+    pub fn revoke_pairing(&mut self, revoked: Uuid) -> Result<(), String> {
+        self.disable_pairings(|id| id == revoked)
+    }
+
+    fn disable_pairings(&mut self, revoked: impl Fn(Uuid) -> bool) -> Result<(), String> {
+        let mut changed = false;
+        for source in &mut self.data.sync_sources {
+            if source.two_way && revoked(source.status.source_id) {
+                source.two_way = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision = Uuid::new_v4();
+            // Fail closed in memory even if the registry change was the last
+            // successful write. Opening the store rechecks it before first use.
+            self.write(&self.data).map_err(|e| format!("Could not save pairing permissions. {e}"))?;
+        }
+        Ok(())
+    }
+
     pub fn sync_status(&self) -> Vec<SyncStatus> {
         self.data.sync_sources.iter().map(|source| source.status.clone()).collect()
     }
@@ -367,16 +409,10 @@ impl Store {
 
     pub fn preview_sync_links(&self, batch: &SyncBatch) -> Result<LinkPreview, String> {
         batch.validate()?;
-        Ok(self.legacy_links(batch))
+        Ok(self.plan_links(batch).preview)
     }
 
-    fn pending_external_ids(&self, source_id: Uuid) -> HashSet<&str> {
-        self.data.assignments.iter().filter_map(|row| row.apple.as_ref())
-            .filter(|source| source.source_id == source_id && source.pending.is_some())
-            .filter_map(|source| source.external_id.as_deref()).collect()
-    }
-
-    fn legacy_links(&self, batch: &SyncBatch) -> LinkPreview {
+    fn plan_links(&self, batch: &SyncBatch) -> LinkPlan {
         let mut preview = LinkPreview {
             source_id: batch.source_id,
             list_name: batch.list_name.clone(),
@@ -385,67 +421,68 @@ impl Store {
             ambiguous: Vec::new(),
             revision: self.revision,
         };
-        if self.sync_source(batch.source_id).is_none() {
-            let list = batch.list_name.to_lowercase();
-            let mut legacy = HashMap::<DateTime<Utc>, Vec<&Assignment>>::new();
-            for item in &self.data.assignments {
-                if let Some(source) = &item.reminder_source {
-                    if source.list == list {
-                        legacy.entry(source.created_at).or_default().push(item);
-                    }
+        let mut matches = HashMap::new();
+        let mut consumed = HashSet::new();
+        let incoming_ids: HashMap<_, _> = batch.items.iter().enumerate()
+            .filter_map(|(index, item)| Some((item.external_id.as_deref()?, index))).collect();
+        let first_sync = self.sync_source(batch.source_id).is_none();
+        let list = batch.list_name.to_lowercase();
+        let mut unmatched = BTreeMap::<DateTime<Utc>, Vec<&Assignment>>::new();
+        let mut pending_times = HashSet::new();
+
+        // Reserve exact identities before considering time-based candidates.
+        // Removing one sibling must never claim another created in the same second.
+        for row in &self.data.assignments {
+            if let Some(source) = row.apple.as_ref().filter(|a| a.source_id == batch.source_id) {
+                if let Some(&index) = source.external_id.as_deref().and_then(|id| incoming_ids.get(id)) {
+                    matches.insert(row.id, index);
+                    consumed.insert(index);
+                } else if source.pending.is_some() {
+                    pending_times.insert(source.created_at);
+                } else {
+                    unmatched.entry(source.created_at).or_default().push(row);
                 }
-            }
-            for incoming in &batch.items {
-                match legacy.get(&incoming.created_at).map(Vec::as_slice) {
-                    Some([item]) => preview.links.push(LinkCandidate {
-                        id: item.id,
-                        title: item.details.title.clone(),
-                        incoming_title: incoming.title.clone(),
-                        created_at: incoming.created_at,
-                    }),
-                    Some(_) => preview.ambiguous.push(incoming.created_at.to_rfc3339()),
-                    None => {}
-                }
-            }
-            return preview;
-        }
-        let mut incoming_by_ext_id = HashMap::<&str, &SyncItem>::new();
-        let mut incoming_by_timestamp = HashMap::<DateTime<Utc>, &SyncItem>::new();
-        for item in &batch.items {
-            if let Some(ref ext_id) = item.external_id {
-                incoming_by_ext_id.insert(ext_id.as_str(), item);
-            }
-            incoming_by_timestamp.insert(item.created_at, item);
-        }
-        let stored_ext_ids: HashSet<&str> = self.data.assignments.iter()
-            .filter_map(|item| item.apple.as_ref())
-            .filter(|source| source.source_id == batch.source_id)
-            .filter_map(|source| source.external_id.as_deref())
-            .collect();
-        let pending_ids = self.pending_external_ids(batch.source_id);
-        for stored in &self.data.assignments {
-            let Some(source) = stored.apple.as_ref() else { continue; };
-            if source.source_id != batch.source_id { continue; }
-            let Some(stored_ext_id) = source.external_id.as_deref() else { continue; };
-            if source.pending.is_some() || incoming_by_ext_id.contains_key(stored_ext_id) { continue; }
-            if let Some(incoming) = incoming_by_timestamp.get(&source.created_at) {
-                if let Some(new_ext_id) = incoming.external_id.as_deref() {
-                    // A returning pending reminder already owns its stable phone ID.
-                    if pending_ids.contains(new_ext_id) { continue; }
-                    if stored_ext_ids.contains(new_ext_id) {
-                        preview.ambiguous.push(incoming.created_at.to_rfc3339());
-                    } else {
-                        preview.links.push(LinkCandidate {
-                            id: stored.id,
-                            title: stored.details.title.clone(),
-                            incoming_title: incoming.title.clone(),
-                            created_at: incoming.created_at,
-                        });
-                    }
+            } else if first_sync {
+                if let Some(legacy) = row.reminder_source.as_ref().filter(|s| s.list == list) {
+                    unmatched.entry(legacy.created_at).or_default().push(row);
                 }
             }
         }
-        preview
+
+        let mut candidates = HashMap::<DateTime<Utc>, Vec<usize>>::new();
+        for (index, item) in batch.items.iter().enumerate() {
+            if consumed.contains(&index) { continue; }
+            if item.external_id.is_none() && pending_times.contains(&item.created_at) {
+                // The anonymous item cannot safely confirm or duplicate a pending row.
+                if unmatched.contains_key(&item.created_at) {
+                    preview.ambiguous.push(item.created_at.to_rfc3339());
+                }
+                consumed.insert(index);
+            } else {
+                candidates.entry(item.created_at).or_default().push(index);
+            }
+        }
+        for (time, rows) in unmatched {
+            let Some(indices) = candidates.get(&time) else { continue; };
+            let ([row], &[index]) = (rows.as_slice(), indices.as_slice()) else {
+                preview.ambiguous.push(time.to_rfc3339());
+                continue;
+            };
+            let incoming = &batch.items[index];
+            let changed_identity = row.apple.as_ref().is_some_and(|s| s.external_id.is_some())
+                && incoming.external_id.is_some();
+            if row.apple.is_none() || changed_identity {
+                preview.links.push(LinkCandidate {
+                    id: row.id,
+                    title: row.details.title.clone(),
+                    incoming_title: incoming.title.clone(),
+                    created_at: time,
+                });
+            }
+            matches.insert(row.id, index);
+            consumed.insert(index);
+        }
+        LinkPlan { preview, matches, consumed }
     }
 
     pub fn apply_sync(&mut self, batch: SyncBatch, now: NaiveDateTime) -> Result<SyncReceipt, String> {
@@ -481,7 +518,7 @@ impl Store {
                 }
             }
         }
-        let preview = self.legacy_links(batch);
+        let LinkPlan { preview, matches: stored_matches, consumed } = self.plan_links(batch);
         if approved_revision.is_some_and(|revision| revision != preview.revision) {
             return Err("link_preview_stale".into());
         }
@@ -489,66 +526,6 @@ impl Store {
             return Err("link_review_required".into());
         }
         let mut next = self.data.clone();
-        let approved_links = preview.links.into_iter().map(|link| (link.id, link.created_at)).collect::<HashMap<_, _>>();
-        let mut incoming_by_ext_id = HashMap::<&str, usize>::new();
-        let mut incoming_by_timestamp = HashMap::<DateTime<Utc>, usize>::new();
-        for (idx, item) in batch.items.iter().enumerate() {
-            if let Some(ref ext_id) = item.external_id {
-                incoming_by_ext_id.insert(ext_id.as_str(), idx);
-            }
-            incoming_by_timestamp.insert(item.created_at, idx);
-        }
-
-        let mut stored_matches = HashMap::<Uuid, usize>::new();
-        let mut matched_incoming = HashMap::<usize, Uuid>::new();
-        let mut unidentified = HashSet::new();
-
-        let pending_ids = self.pending_external_ids(batch.source_id);
-        for stored in &next.assignments {
-            let (stored_time, stored_ext_id) = if let Some(source) = stored.apple.as_ref() {
-                if source.source_id != batch.source_id { continue; }
-                (source.created_at, source.external_id.as_deref())
-            } else if let Some(&timestamp) = approved_links.get(&stored.id) {
-                (timestamp, None)
-            } else {
-                continue;
-            };
-
-            let match_by_id = stored_ext_id.and_then(|id| incoming_by_ext_id.get(id).copied());
-            let match_by_time = incoming_by_timestamp.get(&stored_time).copied();
-
-            let matched_idx = match (match_by_id, match_by_time) {
-                (Some(i), Some(j)) if i == j => Some(i),
-                (Some(_), Some(_)) => return Err("ambiguous_identity".into()),
-                (Some(i), None) => Some(i),
-                (None, Some(j)) => {
-                    // Never transfer pending edits on a timestamp match. A distinct
-                    // incoming reminder gets its own row, even if it shares that time.
-                    if stored_ext_id.is_some_and(|id| pending_ids.contains(id)) {
-                        if batch.items[j].external_id.is_none() { unidentified.insert(j); }
-                        continue;
-                    }
-                    if batch.items[j].external_id.as_deref().is_some_and(|id| pending_ids.contains(id)) {
-                        continue;
-                    }
-                    if stored_ext_id.is_some() && batch.items[j].external_id.is_some()
-                        && !approved_links.contains_key(&stored.id)
-                    {
-                        return Err("link_review_required".into());
-                    }
-                    Some(j)
-                }
-                (None, None) => None,
-            };
-
-            if let Some(idx) = matched_idx {
-                if matched_incoming.insert(idx, stored.id).is_some() {
-                    return Err("ambiguous_identity".into());
-                }
-                stored_matches.insert(stored.id, idx);
-            }
-        }
-
         let mut invalidate_startup = Vec::new();
         let mut receipt = SyncReceipt {
             edits: Vec::new(), confirmed: Vec::new(),
@@ -558,7 +535,7 @@ impl Store {
 
         next.assignments.retain_mut(|stored| {
             let is_this_source = stored.apple.as_ref().is_some_and(|a| a.source_id == batch.source_id);
-            let is_legacy = stored.apple.is_none() && approved_links.contains_key(&stored.id);
+            let is_legacy = stored.apple.is_none() && stored_matches.contains_key(&stored.id);
             if !is_this_source && !is_legacy {
                 return true;
             }
@@ -719,7 +696,7 @@ impl Store {
         });
 
         for (idx, item) in batch.items.iter().enumerate() {
-            if !matched_incoming.contains_key(&idx) && !unidentified.contains(&idx) {
+            if !consumed.contains(&idx) {
                 let agreed = AgreedState {
                     title: item.title.clone(),
                     due_date: item.due_date,
@@ -743,6 +720,7 @@ impl Store {
                         issued: None,
                     }),
                     extra: Default::default(),
+                    repeat: Default::default(),
                 };
                 added.skip_elapsed_reminders(now);
                 next.assignments.push(added);

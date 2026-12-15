@@ -109,6 +109,7 @@ export interface ReminderToken {
   dueDate: string;
   dueTime: string | null;
   slots: Slot[];
+  earlyAlert: EarlyAlert | null;
 }
 
 export interface Notice {
@@ -389,7 +390,7 @@ function notice(raw: unknown): Notice {
     title: text(item.title, 'title'),
     course: string(item.course, 'class'),
     status: status(item.status),
-    token: { id: id(token.id), dueDate: date(token.dueDate), dueTime: time(token.dueTime), slots: list(token.slots, 'reminder times').map(slot) },
+    token: { id: id(token.id), dueDate: date(token.dueDate), dueTime: time(token.dueTime), slots: list(token.slots, 'reminder times').map(slot), earlyAlert: earlyAlert(token.earlyAlert) },
   };
 }
 
@@ -487,8 +488,8 @@ function decodeSyncSettings(raw: unknown): SyncSettings {
 
 export const api = {
   snapshot: async () => decodeSnapshot(await invoke('snapshot')),
-  save: async (id: string | null, details: Draft, extra?: TaskDetails) =>
-    decodeSnapshot(await invoke('save', { id, details, ...(extra ? { extra } : {}) })),
+  save: async (id: string | null, details: Draft, extra?: TaskDetails, context?: { original: Draft; scope: EditScope }) =>
+    decodeSnapshot(await invoke('save', { id, details, extra, context })),
   organize: async (action: OrganizerAction) => decodeSnapshot(await invoke('organize', { action })),
   setSubmitted: async (id: string, submitted: boolean) => decodeSnapshot(await invoke('set_submitted', { id, submitted })),
   resolveMissingReminder: async (id: string, reviewId: string, choice: 'keepCopy' | 'discard') =>

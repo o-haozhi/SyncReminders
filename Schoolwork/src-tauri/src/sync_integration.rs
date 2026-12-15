@@ -123,6 +123,11 @@ impl SyncState {
         }
     }
 
+    pub(crate) fn active_sources(&self) -> std::collections::HashSet<Uuid> {
+        self.service().and_then(Service::list).unwrap_or_default()
+            .into_iter().map(|source| source.source_id).collect()
+    }
+
     fn control(&self) -> Result<MutexGuard<'_, Control>, String> {
         self.control.lock().map_err(|_| "Sync settings are unavailable. Reopen Schoolwork.".into())
     }
@@ -355,10 +360,15 @@ pub(crate) fn issue_companion_pairing(state: State<'_, SyncState>, name: String)
 }
 
 #[tauri::command]
-pub(crate) fn revoke_source(state: State<'_, SyncState>, id: Uuid) -> Result<(), String> {
+pub(crate) fn revoke_source(app: AppHandle, state: State<'_, SyncState>, id: Uuid) -> Result<(), String> {
     state.service()?.revoke(id)?;
-    state.pending()?.remove(&id);
-    Ok(())
+    let result = app.state::<Assignments>().write(|store| {
+        let revoked = store.revoke_pairing(id);
+        state.pending()?.remove(&id);
+        revoked
+    });
+    after_change(&app);
+    result
 }
 
 #[tauri::command]

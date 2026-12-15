@@ -321,3 +321,30 @@ fn paired_snapshot_isolates_replacement_and_preserves_retained_pc_copy() {
     assert!(rows.iter().any(|r| r["id"] == json!(id) && r["apple"].is_null() && r["status"] == "submitted"));
     assert!(rows.iter().any(|r| r["id"] != json!(id) && r["status"] != "submitted"));
 }
+
+#[test]
+fn native_quoted_notes_and_same_second_ids_round_trip_over_https() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::open(dir.path()).unwrap();
+    let pair = service.pair(LIST).unwrap();
+    let store = Arc::new(Mutex::new(Store::open(dir.path().join("store.json")).unwrap()));
+    let shared = store.clone();
+    let (listener, client) = start(&service, dir.path(), Arc::new(move |batch| {
+        shared.lock().unwrap().apply_sync(batch, local_now())
+    }));
+    let notes = "Check \"sources\"\ndue: see rubric\r\n---\nflag: Yes\n   title: Extra\n\\end\n";
+    let row = |id: &str, title: &str| format!(
+        "---\n   id: {id}\n   title: {}\n   list: Test\n   due: 20 Dec 2030 at 12:00 AM\n   completed: No\n   created: 29/11/26, 7:15:23 AM GMT+9\n   notes: {}\n   flag: No\n   priority: none\n   tags: \n   parent: \n   subtask: \"\"\n   recurring: No",
+        json!(title), json!(notes)
+    );
+    let export = format!("Schoolwork export v2\n{}\n{}", row("a", "A"), row("b", "B"));
+    let send = || paired_snapshot(&listener, &client, &pair.pairing_token, &export, None);
+    assert_eq!(send()["added"], 2);
+    assert_eq!(send()["unchanged"], 2);
+    let view = serde_json::to_value(store.lock().unwrap().snapshot(local_now())).unwrap();
+    assert_eq!(view["assignments"].as_array().unwrap().len(), 2);
+    for item in view["assignments"].as_array().unwrap() {
+        assert_eq!(item["apple"]["notes"], notes);
+        assert_eq!(item["apple"]["flagged"], false);
+    }
+}
