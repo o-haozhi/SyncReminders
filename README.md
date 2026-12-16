@@ -91,6 +91,18 @@ New recurring reminders can store information about single-occurrence edits and 
 3. Connect your iPhone via USB or Wi-Fi and click **Run** (⌘R).
 4. Launch the app on your iPhone, grant **Reminders**, **Camera**, and **Local Network** permissions when prompted.
 
+#### Building the companion on Linux or WSL
+
+With Python 3 and xtool 2.0 beta 2 set up, run this from the repository root in your Linux shell.
+
+```bash
+python3 scripts/build-xtool.py
+```
+
+The helper prints the temporary project directory and runs `xtool dev build` there. It copies the Swift sources, permissions and project settings, omitting the app icon and accent color catalog that this beta cannot compile on Linux. The app may use a placeholder icon and the system accent color. The original Xcode project stays unchanged.
+
+Use `python3 scripts/build-xtool.py --prepare-only` to inspect the copy without building. Each run creates a fresh directory. Keep the printed path to inspect the output or run further xtool commands there. Rerun the helper after editing the source. Building alone does not install the app on your phone.
+
 ### 2. Running Schoolwork on Windows
 1. Install Node.js, Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and WebView2.
 2. From the `Schoolwork/` directory, build the assets and standalone release binary:
