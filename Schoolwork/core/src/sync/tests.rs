@@ -1038,6 +1038,48 @@ mod move_tests {
     }
 
     #[test]
+    fn repaired_destination_waits_for_its_first_valid_snapshot() {
+        for case in ["match", "changed creation", "revoked again", "same calendar"] {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("store.json");
+            let mut store = Store::open(path.clone()).unwrap();
+            let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+            let active = HashSet::from([a, b]);
+            store.restrict_pairings(&active).unwrap();
+            store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+            let mut initial = delivery(b, 1, None);
+            if case == "same calendar" { initial.calendar_id = delivery(a, 1, None).calendar_id; }
+            store.apply_sync(initial.clone(), now()).unwrap();
+            store.revoke_pairing(b).unwrap();
+            store.reset_pairing_consent(b).unwrap();
+            store.restrict_pairings(&active).unwrap();
+            customize(&mut store, a, "Math", ReminderChoice::None, Some(EARLY));
+            store.set_submitted(event_row(&store, a).id, true).unwrap();
+            store.apply_sync(delivery(a, 2, None), now()).unwrap();
+            if case == "revoked again" { store.restrict_pairings(&HashSet::from([a])).unwrap(); }
+
+            let mut store = Store::open(path).unwrap();
+            store.restrict_pairings(&active).unwrap();
+            let mut target = delivery(b, 2, Some(reminder()));
+            target.calendar_id = Some("wrong calendar".into());
+            assert!(store.apply_sync(target.clone(), now()).is_err());
+            let source = store.data.sync_sources.iter().find(|s| s.status.source_id == b).unwrap();
+            assert!(source.revoked && !source.two_way);
+            target.calendar_id = initial.calendar_id;
+            if case == "changed creation" { target.items[0].created_at = item("different", 10).created_at; }
+            assert!(store.apply_sync(target, now()).unwrap().edits.is_empty());
+            let row = event_row(&store, b);
+            assert!(row.apple.as_ref().unwrap().pending.is_none());
+            let expected = if case == "match" {
+                ("Math", ReminderChoice::None, Some(EARLY))
+            } else {
+                ("", ReminderChoice::Both, None)
+            };
+            assert_eq!((row.details.course.as_str(), row.details.reminders, row.extra.early_alert), expected, "{case}");
+        }
+    }
+
+    #[test]
     fn replacement_resets_only_that_lists_consent_before_first_upload() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("store.json");

@@ -235,6 +235,12 @@ pub(super) fn reconcile(old: &Data, pairings: &HashSet<Uuid>, next: &mut Data, b
     let known: HashSet<_> = next.sync_sources.iter().map(|s| s.status.source_id).collect();
     let mut awaiting: Vec<_> = peers.into_iter().collect();
     awaiting.extend(pairings.difference(&known).copied());
+    // A re-paired list stays revoked until its first valid upload. Wait
+    // for that upload without trusting its old rows as live move peers.
+    awaiting.extend(next.sync_sources.iter().filter(|s| s.revoked
+        && pairings.contains(&s.status.source_id)
+        && s.calendar_id.as_deref().is_some_and(|c| c != calendar))
+        .map(|s| s.status.source_id));
     if awaiting.is_empty() { return; }
     let removed: Vec<_> = previous.into_iter().filter_map(|(id, (row, apple))| {
         if active.contains(&row.id) || others.contains_key(id) || incoming.contains(id) { return None; }
