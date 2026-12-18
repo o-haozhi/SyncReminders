@@ -77,7 +77,67 @@ public struct PairingConfig: Codable, Hashable, Sendable {
     }
 
     public var isValid: Bool {
-        baseURL != nil && !listName.isEmpty && pairingToken.utf8.count == 64
+        baseURL != nil && !listName.isEmpty && listName.utf8.count <= 512
+            && listName == listName.trimmingCharacters(in: .whitespacesAndNewlines)
+            && !listName.unicodeScalars.contains { $0.properties.generalCategory == .control }
+            && pairingToken.utf8.count == 64 && pairingToken.utf8.allSatisfy { byte in
+                (48...57).contains(byte) || (97...102).contains(byte) || (65...70).contains(byte)
+            }
             && receiverCertificate?.isEmpty == false
+    }
+}
+
+extension PairingConfig {
+    func sharesReceiver(with other: PairingConfig) -> Bool {
+        host == other.host && port == other.port && receiverCertificate == other.receiverCertificate
+    }
+
+    var boundID: String? {
+        guard let calendarId, !calendarId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return calendarId
+    }
+}
+
+// A single Keychain item preserves order and avoids partial writes across accounts.
+struct PairingCollection: Codable {
+    let version: Int
+    let pairings: [PairingConfig]
+
+    init(_ pairings: [PairingConfig]) {
+        version = 1
+        self.pairings = pairings
+    }
+
+    func validated() throws -> [PairingConfig] {
+        guard version == 1 else { throw KeychainError.invalidRecord }
+        guard let first = pairings.first else { return [] }
+        var names = Set<String>()
+        var calendars = Set<String>()
+        for pairing in pairings {
+            guard pairing.isValid, pairing.sharesReceiver(with: first),
+                  names.insert(pairing.listName.lowercased()).inserted else {
+                throw KeychainError.invalidRecord
+            }
+            if let id = pairing.boundID, !calendars.insert(id).inserted {
+                throw KeychainError.invalidRecord
+            }
+        }
+        return pairings
+    }
+
+    static func read(_ data: Data) throws -> (pairings: [PairingConfig], legacy: Bool) {
+        let decoder = JSONDecoder()
+        // Never reinterpret a damaged or newer envelope as a legacy single entry.
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw KeychainError.invalidRecord
+        }
+        if json["version"] != nil || json["pairings"] != nil {
+            let record = try decoder.decode(PairingCollection.self, from: data)
+            return (try record.validated(), false)
+        }
+        let legacy = try decoder.decode(PairingConfig.self, from: data)
+        return (try PairingCollection([legacy]).validated(), true)
     }
 }

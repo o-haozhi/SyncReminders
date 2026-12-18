@@ -1,0 +1,238 @@
+// CLI fixtures for scripts/test_companion.py. No devices, credentials or network.
+import Foundation
+
+protocol ObservableObject {}
+@propertyWrapper struct Published<Value> { var wrappedValue: Value }
+enum KeychainError: Error { case invalidRecord }
+
+@MainActor
+final class KeychainService {
+    static let shared = KeychainService()
+    var data = Data()
+    func loadPairings() throws -> (pairings: [PairingConfig], migrationPending: Bool) {
+        let record = try PairingCollection.read(data)
+        return (record.pairings, false)
+    }
+    func savePairings(_ configs: [PairingConfig]) throws {
+        let record = PairingCollection(configs)
+        _ = try record.validated()
+        data = try JSONEncoder().encode(record)
+    }
+}
+
+// Minimal EventKit surface for the production ReminderWriteback. The tests
+// exercise title changes only. No alarm or deadline behavior is simulated.
+struct EKAlarm {
+    enum Proximity { case none }
+    let absoluteDate: Date?
+    let structuredLocation: String? = nil
+    let proximity = Proximity.none
+    let relativeOffset = 0
+}
+struct TestCalendar {
+    let calendarIdentifier = "a"
+    let allowsContentModifications = true
+}
+final class EKReminder {
+    var calendar: TestCalendar! = TestCalendar()
+    var title: String? = "Original"
+    var startDateComponents: DateComponents?
+    var dueDateComponents: DateComponents?
+    var alarms: [EKAlarm]?
+    var isCompleted = false
+    var hasRecurrenceRules = false
+    func addAlarm(_ alarm: EKAlarm) { fatalError("Unexpected alarm") }
+    func removeAlarm(_ alarm: EKAlarm) { fatalError("Unexpected alarm") }
+}
+final class EKEventStore {
+    enum Entity { case reminder }
+    enum Access { case fullAccess, authorized }
+    static func authorizationStatus(for entity: Entity) -> Access { .fullAccess }
+    static let item = EKReminder()
+    static var saves = 0
+    func calendarItem(withIdentifier id: String) -> AnyObject? { id == "same-id" ? Self.item : nil }
+    func save(_ item: EKReminder, commit: Bool) throws {
+        precondition(commit)
+        Self.saves += 1
+    }
+}
+
+@MainActor
+final class EventKitService {
+    static let shared = EventKitService()
+    var status = EventKitAuthStatus.fullAccess
+    let lists = [ReminderListInfo(id: "a", title: "School"),
+                 ReminderListInfo(id: "b", title: "Home", isWritable: false),
+                 ReminderListInfo(id: "other", title: "Home"),
+                 ReminderListInfo(id: "private", title: "Private")]
+    func currentStatus() async -> EventKitAuthStatus { status }
+    func requestAccess() async throws -> Bool { status == .fullAccess }
+    func fetchAvailableLists() async -> [ReminderListInfo] { lists }
+    func fetchReminders(in name: String, calendarId: String, requireWritable: Bool, fresh: Bool)
+        async -> (calendarFound: Bool, isWritable: Bool, items: [ExtractedReminderItem]) {
+        precondition(fresh && (calendarId == "a" || calendarId == "b"))
+        let reminder = EKEventStore.item
+        let item = ExtractedReminderItem(id: "same-id", title: reminder.title!, listName: name,
+            creationDate: nil, dueDateComponents: nil, isCompleted: false, completionDate: nil,
+            priority: 0, isFlagged: false, notes: "", tags: [], subtaskTitles: [],
+            hasRecurrenceRules: reminder.hasRecurrenceRules, recurrenceRuleDescription: nil)
+        return (true, calendarId == "a", [item])
+    }
+}
+
+@MainActor
+final class SchoolworkClient {
+    static let shared = SchoolworkClient()
+    var calls: [String] = []
+    var failure: SchoolworkClientError?
+    var pending: ReminderEdits?
+    var interrupt = false
+    var answer: OperationOutcome?
+    var duringReply: (@MainActor () async throws -> Void)?
+    var redemptions = 0
+
+    func redeemPairingCode(baseURL: URL, listName: String, code: String, certificate: Data) async throws -> String {
+        redemptions += 1
+        return String(repeating: "b", count: 64)
+    }
+
+    func sendSync(baseURL: URL, pairingToken: String, certificate: Data, listName: String,
+                  calendarId: String, twoWay: Bool, items: [ExtractedReminderItem],
+                  outcomes: [UUID: OperationOutcome] = [:], beforeUpload: () async throws -> Void)
+        async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID]) {
+        try await beforeUpload()
+        precondition(pairingToken == String(repeating: calendarId, count: 64))
+        precondition(listName == (calendarId == "a" ? "School" : "Home"))
+        precondition(calendarId == "a" || !twoWay)
+        calls.append(listName)
+        if let failure { throw failure }
+        if let action = duringReply {
+            duringReply = nil
+            try await action()
+        }
+        let summary = SyncResultSummary(ok: true, deliveryId: UUID().uuidString, calendarId: calendarId,
+                                        added: 0, updated: 0, unchanged: items.count, deleted: 0)
+        guard let pending else { return (summary, [], []) }
+        if outcomes.isEmpty { return (summary, [pending], []) }
+        let id = pending.pending.title!.opId
+        precondition(outcomes.count == 1 && outcomes[id] != nil)
+        answer = outcomes[id]
+        if interrupt {
+            precondition(items.first?.title == "PC")
+            throw SchoolworkClientError.connectionFailed
+        }
+        return (summary, [], answer == .conflict ? [] : [id])
+    }
+}
+
+@main @MainActor
+struct CompanionTests {
+    static func reject(_ action: () async throws -> Void) async {
+        do {
+            try await action()
+            fatalError("Expected rejection")
+        } catch {}
+    }
+
+    static func main() async throws {
+        let token = String(repeating: "a", count: 64)
+        let json = #"{"host":"192.168.1.3","port":8443,"listName":"School","calendarId":"a","isTwoWay":true,"pairingToken":"\#(token)","receiverCertificate":"AQ==","lastSyncDate":42,"lastDeliveryId":"old"}"#
+        let legacy = try PairingCollection.read(Data(json.utf8))
+        let school = PairingConfig(host: "192.168.1.3", listName: "School", calendarId: "a",
+                                   isTwoWay: true, pairingToken: token, receiverCertificate: Data([1]),
+                                   lastSyncDate: Date(timeIntervalSinceReferenceDate: 42), lastDeliveryId: "old")
+        precondition(legacy.legacy && legacy.pairings == [school])
+        for field in [#""version":2"#, #""pairings":[]"#] {
+            let damaged = "{" + field + "," + json.dropFirst()
+            await reject { _ = try PairingCollection.read(Data(damaged.utf8)) }
+        }
+        let store = KeychainService.shared
+        try store.savePairings(legacy.pairings)
+        let restored = try PairingCollection.read(store.data)
+        precondition(!restored.legacy && restored.pairings == [school])
+
+        let manager = SyncManager.shared
+        let client = SchoolworkClient.shared
+        let qr = #"{"host":"192.168.1.3","port":8443,"list":"Home","code":"\#(token)","certificate":"AQ==","version":1}"#
+        for (old, new) in [("AQ==", "Ag=="), ("1.3", "1.4"), ("8443", "9443"), ("Home", "school")] {
+            await reject { _ = try await manager.preparePairing(content: qr.replacingOccurrences(of: old, with: new)) }
+        }
+        let duplicate = try await manager.preparePairing(content: qr.replacingOccurrences(of: "Home", with: "School"))
+        await reject { try await manager.completePairing(duplicate, calendarId: "a", replaceExisting: false) }
+        let proposal = try await manager.preparePairing(content: qr)
+        precondition(proposal.choices.count == 2)
+        await reject { try await manager.completePairing(proposal, calendarId: "a", replaceExisting: false) }
+        precondition(client.redemptions == 0)
+        try await manager.completePairing(proposal, calendarId: "b", replaceExisting: false)
+        let paired = try PairingCollection.read(store.data).pairings
+        precondition(paired.count == 2 && paired[0] == school && !paired[1].isTwoWay)
+        await reject { try await manager.setTwoWayOptIn(true, listName: "Home") }
+        var other = paired[1]
+        other.calendarId = "a"
+        await reject { _ = try PairingCollection([school, other]).validated() }
+
+        client.failure = .receiverIdentityMismatch
+        await manager.triggerSync()
+        precondition(client.calls == ["School"] && manager.attempts["Home"]?.state == .skipped)
+        EventKitService.shared.status = .denied
+        client.failure = nil
+        await manager.triggerSync()
+        precondition(client.calls == ["School"] && manager.attempts["Home"]?.state == .skipped)
+        EventKitService.shared.status = .fullAccess
+        client.calls = []
+        client.duringReply = {
+            await manager.triggerSync() // Duplicate tap while the first request is outstanding.
+            throw SchoolworkClientError.unauthorized
+        }
+        await manager.triggerSync()
+        precondition(client.calls == ["School", "Home"] && manager.attempts["School"]?.state == .failed)
+        precondition(manager.attempts["Home"]?.state == .success && manager.pairings[0] == school)
+        let home = manager.pairings[1]
+
+        func edit(_ calendar: String) -> ReminderEdits {
+            ReminderEdits(calendarId: calendar, externalId: "same-id",
+                agreed: .init(title: "Original", dueDate: nil, dueTime: nil, completed: false),
+                pending: .init(title: .init(opId: UUID(), value: "PC"), deadline: nil, completed: nil))
+        }
+        client.calls = []
+        client.pending = edit("b")
+        await manager.triggerSync(only: "School")
+        await manager.triggerSync(only: "Home")
+        precondition(manager.attempts["School"]?.state == .failed && manager.attempts["Home"]?.state == .failed)
+        client.pending = edit("a")
+        EKEventStore.item.hasRecurrenceRules = true
+        await manager.triggerSync(only: "School")
+        EKEventStore.item.hasRecurrenceRules = false
+        client.duringReply = { try await manager.setTwoWayOptIn(false, listName: "School") }
+        await manager.triggerSync(only: "School")
+        precondition(!manager.pairings[0].isTwoWay && EKEventStore.saves == 0)
+        precondition(client.calls == ["School", "Home", "School", "School"])
+        try await manager.setTwoWayOptIn(true, listName: "School")
+
+        for newer in [false, true] {
+            EKEventStore.item.title = "Original"
+            let count = EKEventStore.saves
+            let previous = manager.pairings[0]
+            client.pending = edit("a")
+            client.calls = []
+            client.interrupt = true
+            await manager.triggerSync()
+            precondition(client.calls == ["School", "School"] && manager.attempts["Home"]?.state == .skipped)
+            precondition(client.answer == .applied && EKEventStore.saves == count + 1)
+            precondition(manager.pairings[0] == previous && manager.pairings[1] == home)
+            // A deliberate change back to baseline must survive despite the lost confirmation.
+            if newer { EKEventStore.item.title = "Original" }
+            client.interrupt = false
+            await manager.triggerSync(only: "School")
+            precondition(client.calls == Array(repeating: "School", count: 4))
+            precondition(client.answer == (newer ? .conflict : .alreadyApplied))
+            precondition(EKEventStore.saves == count + 1 && manager.pairings[1] == home)
+            precondition(manager.attempts["School"]?.state == (newer ? .attention : .success))
+        }
+        client.duringReply = { try manager.unpair(listName: "School") }
+        await manager.triggerSync(only: "School")
+        let saved = try PairingCollection.read(store.data)
+        precondition(saved.pairings == [home] && manager.attempts["School"] == nil)
+        print("Companion migration, pairing, isolation, consent and retry checks passed.")
+    }
+}

@@ -1,157 +1,107 @@
-//
-//  ListPickerView.swift
-//  SyncReminders
-//
-//  View to select and switch between Apple Reminders lists.
-//
-
 import SwiftUI
 
-public struct ListPickerView: View {
-    @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var syncManager: SyncManager
-    
-    @State private var selectedListId: String = ""
-    @State private var errorMessage: String?
-    
-    public init() {}
-    
-    public var body: some View {
-        NavigationStack {
-            List {
-                if let pairedName = syncManager.pairingConfig?.listName {
-                    let matchingLists = syncManager.availableLists.filter {
-                        $0.title.trimmingCharacters(in: .whitespacesAndNewlines) == pairedName
-                    }
-                    let otherLists = syncManager.availableLists.filter {
-                        $0.title.trimmingCharacters(in: .whitespacesAndNewlines) != pairedName
-                    }
+// Shared by first-time pairing and verification of an unbound legacy connection.
+struct CalendarChoices: View {
+    let lists: [ReminderListInfo]
+    @Binding var selection: String?
 
-                    Section {
-                        if matchingLists.isEmpty {
-                            Text("No list in Apple Reminders currently matches \"\(pairedName)\".")
-                                .foregroundColor(.secondary)
-                                .font(.subheadline)
-                        } else {
-                            ForEach(matchingLists) { list in
-                                Button {
-                                    do {
-                                        try syncManager.setPairedList(list)
-                                        selectedListId = list.id
-                                        dismiss()
-                                    } catch {
-                                        errorMessage = error.localizedDescription
-                                    }
-                                } label: {
-                                    listRow(list: list, isSelected: list.id == (syncManager.pairingConfig?.calendarId ?? selectedListId))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    } header: {
-                        Text("Matching Lists for \"\(pairedName)\"")
-                    } footer: {
-                        Text("Select the specific Apple Reminders list to bind to your Schoolwork pairing.")
+    var body: some View {
+        ForEach(lists) { list in
+            Button {
+                selection = list.id
+            } label: {
+                HStack {
+                    Image(systemName: "list.bullet.circle.fill")
+                        .font(.title2)
+                        .foregroundColor(list.calendarColor)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(list.title).foregroundColor(.primary)
+                        Text(list.detail).font(.footnote).foregroundColor(.secondary)
                     }
-
-                    if !otherLists.isEmpty {
-                        Section {
-                            ForEach(otherLists) { list in
-                                Button {
-                                    errorMessage = "List \"\(list.title)\" does not match your paired Schoolwork list \"\(pairedName)\". To sync a different list, please generate a new pairing QR code in Schoolwork on PC."
-                                } label: {
-                                    listRow(list: list, isSelected: false)
-                                        .opacity(0.55)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        } header: {
-                            Text("Other Lists")
-                        } footer: {
-                            Text("Lists with a different name cannot be bound to this pairing.")
-                        }
-                    }
-                } else {
-                    Section {
-                        ForEach(syncManager.availableLists) { list in
-                            Button {
-                                do {
-                                    try syncManager.setPairedList(list)
-                                    selectedListId = list.id
-                                    dismiss()
-                                } catch {
-                                    errorMessage = error.localizedDescription
-                                }
-                            } label: {
-                                listRow(list: list, isSelected: list.id == selectedListId)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } header: {
-                        Text("Available Reminders Lists")
+                    Spacer()
+                    if selection == list.id {
+                        Image(systemName: "checkmark").accessibilityHidden(true)
                     }
                 }
-
-                if let error = errorMessage {
-                    Section {
-                        Text(error)
-                            .foregroundColor(.red)
-                            .font(.caption)
-                    }
-                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .navigationTitle("Select List")
+            .accessibilityAddTraits(selection == list.id ? .isSelected : [])
+        }
+    }
+}
+
+extension ReminderListInfo {
+    var calendarColor: Color {
+        guard let hex = colorHex, hex.count == 7, hex.first == "#",
+              let rgb = UInt32(hex.dropFirst(), radix: 16) else { return .accentColor }
+        return Color(red: Double(rgb >> 16) / 255,
+                     green: Double((rgb >> 8) & 255) / 255,
+                     blue: Double(rgb & 255) / 255)
+    }
+
+    var detail: String {
+        let mode = isWritable ? "Writable" : "Read-only"
+        return [sourceTitle, mode, String(id.suffix(8))].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+struct ListPickerView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var manager: SyncManager
+    let listName: String
+    @State private var selection: String?
+    @State private var saving = false
+    @State private var failure: String?
+
+    private var choices: [ReminderListInfo] {
+        manager.availableLists.filter { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) == listName }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if choices.isEmpty {
+                        Text("No matching list found. Check Reminders access and the list name, then pull down to refresh.")
+                    } else {
+                        CalendarChoices(lists: choices, selection: $selection)
+                    }
+                } header: {
+                    Text("Apple Reminders")
+                } footer: {
+                    Text("Choose the original list for “\(listName)” on your PC. Check the account and color before saving.")
+                }
+
+                if let failure {
+                    Text(failure).foregroundColor(.red)
+                }
+                Button("Link Selected List") {
+                    guard let list = choices.first(where: { $0.id == selection }) else { return }
+                    saving = true
+                    Task {
+                        defer { saving = false }
+                        do {
+                            try await manager.setPairedList(list, listName: listName)
+                            dismiss()
+                        } catch {
+                            failure = error.localizedDescription
+                        }
+                    }
+                }
+                .disabled(!choices.contains { $0.id == selection })
+            }
+            .disabled(saving)
+            .refreshable { await manager.refreshAuthAndLists() }
+            .navigationTitle("Verify List")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(saving)
                 }
             }
-            .onAppear {
-                selectedListId = syncManager.pairingConfig?.calendarId ?? ""
-            }
+            .interactiveDismissDisabled(saving)
         }
-    }
-
-    private func listRow(list: ReminderListInfo, isSelected: Bool) -> some View {
-        HStack {
-            Circle()
-                .fill(colorFromHex(list.colorHex) ?? Color.accentColor)
-                .frame(width: 12, height: 12)
-            
-            Text(list.title)
-                .foregroundColor(.primary)
-            
-            if !list.isWritable {
-                Text("Read-only")
-                    .font(.caption2)
-                    .fontWeight(.medium)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.15))
-                    .foregroundColor(.secondary)
-                    .cornerRadius(4)
-            }
-            
-            Spacer()
-            
-            if isSelected {
-                Image(systemName: "checkmark")
-                    .foregroundColor(.accentColor)
-                    .fontWeight(.semibold)
-            }
-        }
-        .contentShape(Rectangle())
-    }
-    
-    private func colorFromHex(_ hex: String?) -> Color? {
-        guard let hex = hex, hex.hasPrefix("#"), hex.count == 7 else { return nil }
-        let scanner = Scanner(string: String(hex.dropFirst()))
-        var rgbValue: UInt64 = 0
-        guard scanner.scanHexInt64(&rgbValue) else { return nil }
-        let r = Double((rgbValue & 0xFF0000) >> 16) / 255.0
-        let g = Double((rgbValue & 0x00FF00) >> 8) / 255.0
-        let b = Double(rgbValue & 0x0000FF) / 255.0
-        return Color(red: r, green: g, blue: b)
     }
 }

@@ -40,13 +40,17 @@ public actor EventKitService {
     
     public func currentStatus() -> EventKitAuthStatus {
         let status = EKEventStore.authorizationStatus(for: .reminder)
+        if #available(iOS 17.0, *) {
+            if status == .fullAccess { return .fullAccess }
+            if status == .writeOnly { return .denied }
+        } else if status == .authorized {
+            return .fullAccess
+        }
         switch status {
         case .notDetermined: return .notDetermined
         case .restricted: return .restricted
         case .denied: return .denied
-        case .authorized, .fullAccess: return .fullAccess
-        case .writeOnly: return .denied
-        @unknown default: return .denied
+        default: return .denied
         }
     }
     
@@ -64,7 +68,8 @@ public actor EventKitService {
                 id: calendar.calendarIdentifier,
                 title: calendar.title,
                 colorHex: hex,
-                isWritable: calendar.allowsContentModifications
+                isWritable: calendar.allowsContentModifications,
+                sourceTitle: calendar.source?.title
             )
         }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
@@ -96,7 +101,9 @@ public actor EventKitService {
             }
         }
         
-        guard let reminders = fetched else { return ([], false, isWritable) }
+        guard let reminders = fetched,
+              reminders.allSatisfy({ $0.calendar?.calendarIdentifier == calendar.calendarIdentifier })
+        else { return ([], false, isWritable) }
         let extracted = reminders.map { rem in
             let subtasks: [String] = []
             let isFlagged = rem.notes?.contains("#flag") == true || rem.priority == 1
@@ -156,7 +163,7 @@ enum ReminderWriteback {
         }
         let store = EKEventStore()
         guard let item = store.calendarItem(withIdentifier: edit.externalId) as? EKReminder,
-              item.calendar.calendarIdentifier == edit.calendarId,
+              item.calendar?.calendarIdentifier == edit.calendarId,
               item.calendar.allowsContentModifications, !item.hasRecurrenceRules else { return .unavailable }
         let current = read(item)
         if current == field.value { return .alreadyApplied }
@@ -177,7 +184,7 @@ enum ReminderWriteback {
             }
             let verificationStore = EKEventStore()
             guard let saved = verificationStore.calendarItem(withIdentifier: edit.externalId) as? EKReminder,
-                  saved.calendar.calendarIdentifier == edit.calendarId,
+                  saved.calendar?.calendarIdentifier == edit.calendarId,
                   read(saved) == field.value else { return .failed }
             return .applied
         } catch {
@@ -225,19 +232,25 @@ enum ReminderWriteback {
         }
     }
 
-    static func apply(_ edit: ReminderEdits) -> [UUID: OperationOutcome] {
+    static func apply(_ edit: ReminderEdits, checkConsent: @MainActor () throws -> Void) async throws -> [UUID: OperationOutcome] {
         var results: [UUID: OperationOutcome] = [:]
         if let title = edit.pending.title {
+            await Task.yield()
+            try checkConsent()
             results[title.opId] = apply(title, expected: edit.agreed.title, edit: edit,
                                         read: { $0.title ?? "" }, write: { $0.title = $1 })
         }
         if let deadline = edit.pending.deadline {
+            await Task.yield()
+            try checkConsent()
             let expected = SyncDeadline(date: edit.agreed.dueDate, time: edit.agreed.dueTime)
             results[deadline.opId] = apply(deadline, expected: expected, edit: edit,
                                            read: { SyncDeadline($0.dueDateComponents) },
                                            write: { try setDeadline($1, on: $0) })
         }
         if let completion = edit.pending.completed {
+            await Task.yield()
+            try checkConsent()
             results[completion.opId] = apply(completion, expected: edit.agreed.completed, edit: edit,
                                              read: { $0.isCompleted }, write: { $0.isCompleted = $1 })
         }

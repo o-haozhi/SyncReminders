@@ -14,12 +14,14 @@ public struct ReminderListInfo: Identifiable, Hashable, Codable, Sendable {
     public let title: String
     public let colorHex: String?
     public let isWritable: Bool
+    public let sourceTitle: String?
     
-    public init(id: String, title: String, colorHex: String? = nil, isWritable: Bool = true) {
+    public init(id: String, title: String, colorHex: String? = nil, isWritable: Bool = true, sourceTitle: String? = nil) {
         self.id = id
         self.title = title
         self.colorHex = colorHex
         self.isWritable = isWritable
+        self.sourceTitle = sourceTitle
     }
 }
 

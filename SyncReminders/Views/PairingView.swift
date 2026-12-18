@@ -1,132 +1,161 @@
-//
-//  PairingView.swift
-//  SyncReminders
-//
-//  View to pair with the Schoolwork Windows PC (QR code scan or manual entry).
-//
-
 import SwiftUI
 
-public struct PairingView: View {
+struct PairingView: View {
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var syncManager: SyncManager
-    
+    @EnvironmentObject private var manager: SyncManager
+    var replacing: String? = nil
+
     @State private var pairingData = ""
-    @State private var isPairing = false
-    @State private var showingScanner: Bool = false
-    @State private var errorMessage: String?
-    @State private var successAlert: Bool = false
-    
-    public init() {}
-    
-    public var body: some View {
+    @State private var scanning = false
+    @State private var busy = false
+    @State private var proposal: PairingProposal?
+    @State private var selection: String?
+    @State private var confirming = false
+    @State private var connected: String?
+    @State private var failure: String?
+
+    var body: some View {
         NavigationStack {
             Form {
-                if let current = syncManager.pairingConfig {
-                    Section(header: Text("Current Pairing")) {
-                        LabeledContent("PC Address", value: "\(current.host):\(current.port)")
-                        LabeledContent("Paired List", value: current.listName)
-                        if !current.isValid {
-                            Text("Scan a fresh pairing QR to verify this PC.")
-                        }
-                        if let date = current.lastSyncDate {
-                            LabeledContent("Last Synced", value: date.formatted(date: .abbreviated, time: .shortened))
-                        }
-                        
-                        Button(role: .destructive) {
-                            syncManager.unpair()
-                            pairingData = ""
-                        } label: {
-                            Label("Unpair this PC", systemImage: "link.badge.xmark")
-                        }
-                        .disabled(isPairing)
-                    }
+                if let failure {
+                    Label(failure, systemImage: "exclamationmark.triangle")
+                        .foregroundColor(.red)
                 }
-                
-                Section {
-                    Button {
-                        showingScanner = true
-                    } label: {
-                        HStack {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.title2)
-                                .foregroundColor(.accentColor)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Scan Pairing QR Code")
-                                    .font(.headline)
-                                Text("Point camera at Schoolwork pairing code on PC")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .disabled(isPairing)
-                } header: {
-                    Text("Scan QR Code")
-                }
-                
-                Section {
-                    TextField("Pairing data", text: $pairingData)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    Button("Pair") {
-                        handleScannedCode(pairingData)
-                    }
-                    .disabled(pairingData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPairing)
-                    if isPairing {
-                        ProgressView("Pairing…")
-                    }
-                } header: {
-                    Text("Enter Pairing Data")
-                } footer: {
-                    Text("Generate a pairing QR under iPhone Sync in Schoolwork, then paste its pairing data here.")
-                }
-
-                if let error = errorMessage {
+                if let connected {
                     Section {
-                        Text(error)
-                            .foregroundColor(.red)
-                            .font(.caption)
+                        Label("Paired “\(connected)”", systemImage: "checkmark.circle.fill")
+                            .font(.headline)
+                        Text("Tap Sync Now on the main screen to send your paired lists to Schoolwork.")
+                        Button("Done") { dismiss() }
                     }
+                } else if busy {
+                    ProgressView(proposal == nil ? "Checking code…" : "Connecting…")
+                } else if let proposal {
+                    review(proposal)
+                } else {
+                    codeEntry
                 }
             }
-            .interactiveDismissDisabled(isPairing)
-            .navigationTitle("Pair with PC")
+            .interactiveDismissDisabled(busy)
+            .navigationTitle(replacing == nil ? "Add List" : "Re-pair List")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }.disabled(isPairing)
+                    if connected == nil { Button("Cancel") { dismiss() }.disabled(busy) }
                 }
             }
-            .sheet(isPresented: $showingScanner) {
+            .sheet(isPresented: $scanning) {
                 QRScannerView { code in
-                    showingScanner = false
-                    handleScannedCode(code)
+                    guard scanning else { return }
+                    scanning = false
+                    prepare(code)
                 } onCancel: {
-                    showingScanner = false
+                    scanning = false
                 }
             }
-            .alert("Paired Successfully", isPresented: $successAlert) {
-                Button("OK") { dismiss() }
+            .alert("Replace the pairing for “\(proposal?.listName ?? "")”?", isPresented: $confirming) {
+                Button("Cancel", role: .cancel) {}
+                Button("Replace Pairing", role: .destructive) {
+                    if let proposal { connect(proposal, replace: true) }
+                }
             } message: {
-                Text("SyncReminders is now paired with your Schoolwork PC for \"\(syncManager.pairingConfig?.listName ?? "")\".")
+                Text("This replaces the saved connection for this list and resets sync to one-way. Other lists stay connected. If interrupted, generate a fresh QR code on your PC.")
             }
         }
     }
-    
-    private func handleScannedCode(_ code: String) {
-        guard !isPairing else { return }
-        errorMessage = nil
-        isPairing = true
-        Task { @MainActor in
-            defer { isPairing = false }
+
+    @ViewBuilder private var codeEntry: some View {
+        Section {
+            if let replacing {
+                Text("On your PC, open iPhone Sync in Schoolwork and generate a fresh QR code for “\(replacing)”.")
+            } else {
+                Text("On your PC, open iPhone Sync in Schoolwork and generate a QR code using the exact name of your Reminders list. Use a different name for each paired list.")
+            }
+            Button {
+                scanning = true
+            } label: {
+                Label("Scan Pairing QR Code", systemImage: "qrcode.viewfinder")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+        } header: {
+            Text("Connect over local Wi-Fi")
+        }
+        Section("Manual entry") {
+            SecureField("Paste pairing data", text: $pairingData)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .privacySensitive()
+            Button("Review Pairing") { prepare(pairingData) }
+                .disabled(pairingData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    @ViewBuilder private func review(_ plan: PairingProposal) -> some View {
+        Section("Schoolwork on Windows") {
+            LabeledContent("PC", value: "\(plan.host):\(String(plan.port))")
+            LabeledContent("List", value: plan.listName)
+            if plan.isReplacement {
+                Label("This list is already paired.", systemImage: "exclamationmark.triangle")
+            }
+        }
+        Section {
+            CalendarChoices(lists: plan.choices, selection: $selection)
+        } header: {
+            Text(plan.choices.count > 1 ? "Choose a Reminders list" : "Apple Reminders")
+        } footer: {
+            Text("Only the selected list will be linked. Sync starts one-way from iPhone to PC. You can allow PC edits later for writable lists.")
+        }
+        Section {
+            Button(plan.isReplacement ? "Review Replacement" : "Pair List") {
+                if plan.isReplacement {
+                    confirming = true
+                } else {
+                    connect(plan, replace: false)
+                }
+            }
+            .disabled(selection == nil)
+            Button("Use Another Code") {
+                selection = nil
+                proposal = nil
+            }
+        }
+    }
+
+    private func prepare(_ code: String) {
+        guard !busy else { return }
+        busy = true
+        pairingData = ""
+        failure = nil
+        Task {
+            defer { busy = false }
             do {
-                try await syncManager.pairFromQR(content: code.trimmingCharacters(in: .whitespacesAndNewlines))
-                pairingData = ""
-                successAlert = true
+                let plan = try await manager.preparePairing(content: code.trimmingCharacters(in: .whitespacesAndNewlines))
+                if let replacing, replacing != plan.listName || !plan.isReplacement {
+                    failure = "Use a fresh QR code for “\(replacing)” from the same PC."
+                    return
+                }
+                selection = plan.choices.count == 1 ? plan.choices.first?.id : nil
+                proposal = plan
             } catch {
-                errorMessage = error.localizedDescription
+                failure = error.localizedDescription
+            }
+        }
+    }
+
+    private func connect(_ plan: PairingProposal, replace: Bool) {
+        guard !busy, let selection, replace == plan.isReplacement else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await manager.completePairing(plan, calendarId: selection, replaceExisting: replace)
+                proposal = nil
+                connected = plan.listName
+            } catch {
+                proposal = nil
+                self.selection = nil
+                failure = error.localizedDescription
             }
         }
     }

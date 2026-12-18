@@ -16,86 +16,48 @@ public final class KeychainService: @unchecked Sendable {
     
     private init() {}
     
-    public func savePairingConfig(_ config: PairingConfig) throws {
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(config)
-        
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: accountKey
-        ]
-        
-        // Check if item exists
-        let status = SecItemCopyMatching(query as CFDictionary, nil)
-        if status == errSecSuccess {
-            let attributesToUpdate: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            ]
-            let updateStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
-            if updateStatus != errSecSuccess {
-                throw KeychainError.unhandledError(status: updateStatus)
-            }
-        } else if status == errSecItemNotFound {
-            var newItem = query
-            newItem[kSecValueData as String] = data
-            newItem[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let addStatus = SecItemAdd(newItem as CFDictionary, nil)
-            if addStatus != errSecSuccess {
-                throw KeychainError.unhandledError(status: addStatus)
-            }
-        } else {
-            throw KeychainError.unhandledError(status: status)
-        }
+    private var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: serviceName,
+         kSecAttrAccount as String: accountKey]
     }
-    
-    public func loadPairingConfig() throws -> PairingConfig? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: accountKey,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
+
+    func savePairings(_ pairings: [PairingConfig], migrating: Bool = false) throws {
+        let record = PairingCollection(pairings)
+        _ = try record.validated()
+        let attributes: [String: Any] = [
+            kSecValueData as String: try JSONEncoder().encode(record),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        
-        var dataTypeRef: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &dataTypeRef)
-        
-        if status == errSecItemNotFound {
-            return nil
+        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound && !migrating {
+            let item = query.merging(attributes) { _, new in new }
+            status = SecItemAdd(item as CFDictionary, nil)
         }
-        guard status == errSecSuccess, let data = dataTypeRef as? Data else {
-            throw KeychainError.unhandledError(status: status)
-        }
-        
-        let decoder = JSONDecoder()
-        return try decoder.decode(PairingConfig.self, from: data)
+        guard status == errSecSuccess else { throw KeychainError.unhandledError(status: status) }
     }
-    
-    public func deletePairingConfig() throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: accountKey
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        if status != errSecSuccess && status != errSecItemNotFound {
+
+    func loadPairings() throws -> (pairings: [PairingConfig], migrationPending: Bool) {
+        var request = query
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var value: AnyObject?
+        let status = SecItemCopyMatching(request as CFDictionary, &value)
+        if status == errSecItemNotFound { return ([], false) }
+        guard status == errSecSuccess, let data = value as? Data else {
             throw KeychainError.unhandledError(status: status)
         }
+        let record = try PairingCollection.read(data)
+        if record.legacy {
+            // Never delete the original. A failed update can be retried on the next save.
+            do { try savePairings(record.pairings, migrating: true) }
+            catch { return (record.pairings, true) }
+        }
+        return (record.pairings, false)
     }
 }
 
-public enum KeychainError: LocalizedError {
+enum KeychainError: Error {
+    case invalidRecord
     case unhandledError(status: OSStatus)
-    
-    public var errorDescription: String? {
-        switch self {
-        case .unhandledError(let status):
-            if let message = SecCopyErrorMessageString(status, nil) as String? {
-                return "Keychain error: \(message) (code \(status))"
-            }
-            return "Keychain error with status code \(status)"
-        }
-    }
 }

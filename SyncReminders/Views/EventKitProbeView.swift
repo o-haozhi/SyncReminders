@@ -13,7 +13,14 @@ public struct EventKitProbeView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var syncManager: SyncManager
     
-    @State private var selectedList: String = ""
+    @State private var selectedID = ""
+    @State private var manualName = ""
+    private var selectedCalendar: ReminderListInfo? {
+        syncManager.availableLists.first { $0.id == selectedID }
+    }
+    private var selectedList: String {
+        syncManager.availableLists.isEmpty ? manualName : selectedCalendar?.title ?? ""
+    }
     @State private var isLoading: Bool = false
     @State private var probedItems: [ExtractedReminderItem] = []
     @State private var calendarFound: Bool = false
@@ -26,13 +33,13 @@ public struct EventKitProbeView: View {
             List {
                 Section(header: Text("Target List")) {
                     if !syncManager.availableLists.isEmpty {
-                        Picker("List", selection: $selectedList) {
+                        Picker("List", selection: $selectedID) {
                             ForEach(syncManager.availableLists) { list in
-                                Text(list.title).tag(list.title)
+                                Text("\(list.title) · \(list.detail)").tag(list.id)
                             }
                         }
                     } else {
-                        TextField("List Name", text: $selectedList)
+                        TextField("List Name", text: $manualName)
                     }
                     
                     Button {
@@ -134,6 +141,12 @@ public struct EventKitProbeView: View {
                     }
                 }
             }
+            .disabled(isLoading)
+            .onChange(of: selectedID) { _ in
+                probedItems = []
+                calendarFound = false
+                reportCopied = false
+            }
             .navigationTitle("EventKit Probe")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -142,16 +155,19 @@ public struct EventKitProbeView: View {
                 }
             }
             .onAppear {
-                if selectedList.isEmpty {
-                    selectedList = syncManager.pairingConfig?.listName ?? syncManager.availableLists.first?.title ?? ""
-                }
+                guard selectedCalendar == nil else { return }
+                let paired = syncManager.pairings.first?.calendarId
+                selectedID = syncManager.availableLists.first { $0.id == paired }?.id
+                    ?? syncManager.availableLists.first?.id ?? ""
             }
         }
     }
     
     private func runProbe() async {
         isLoading = true
-        let (items, found, _) = await EventKitService.shared.fetchReminders(in: selectedList)
+        let (items, found, _) = await EventKitService.shared.fetchReminders(
+            in: selectedList, calendarId: selectedCalendar?.id
+        )
         self.probedItems = items
         self.calendarFound = found
         self.isLoading = false

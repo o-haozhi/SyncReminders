@@ -2,71 +2,135 @@
 //  SyncManager.swift
 //  SyncReminders
 //
-//  Coordinates EventKit extraction, pairing configuration, and sync execution.
-//
 
 import Foundation
-import SwiftUI
 import Combine
+
+struct PairingProposal {
+    let choices: [ReminderListInfo]
+    fileprivate let candidate: PairingConfig
+    fileprivate let original: PairingConfig?
+    var isReplacement: Bool { original != nil }
+    var listName: String { candidate.listName }
+    var host: String { candidate.host }
+    var port: Int { candidate.port }
+}
+
+struct ListSyncAttempt {
+    enum State { case running, success, attention, failed, skipped }
+    let state: State
+    let message: String
+    var summary: SyncResultSummary? = nil
+}
+
+private struct SyncIssue: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+    static let permission = SyncIssue("Allow full Reminders access in Settings, then retry.")
+    static let missing = SyncIssue("Could not verify the original list. Restore it in Reminders and retry.")
+    static let readOnly = SyncIssue("This list is read-only. Turn off two-way sync and retry.")
+    static let changed = SyncIssue("The pairing or consent changed. Retry to reconcile any saved edits.")
+    static let busy = SyncIssue("Wait for the current operation to finish, then try again.")
+    static let storage = SyncIssue("Could not save connections. Unlock your phone and retry.")
+}
 
 @MainActor
 public final class SyncManager: ObservableObject {
     public static let shared = SyncManager()
-    
-    @Published public private(set) var pairingConfig: PairingConfig?
-    @Published public private(set) var authStatus: EventKitAuthStatus = .notDetermined
-    @Published public private(set) var availableLists: [ReminderListInfo] = []
-    
-    @Published public private(set) var isSyncing: Bool = false
-    @Published public private(set) var syncProgress: String = ""
-    @Published public private(set) var lastResult: SyncResultSummary?
-    @Published public private(set) var errorMessage: String?
-    
+
+    @Published private(set) var pairings: [PairingConfig] = []
+    @Published private(set) var attempts: [String: ListSyncAttempt] = [:]
+    @Published private(set) var authStatus: EventKitAuthStatus = .notDetermined
+    @Published private(set) var availableLists: [ReminderListInfo] = []
+    @Published private(set) var isSyncing = false
+    @Published private(set) var syncProgress = ""
+    @Published private(set) var errorMessage: String?
+
     private let keychain = KeychainService.shared
     private let eventKit = EventKitService.shared
     private let client = SchoolworkClient.shared
-    
-    public init() {
-        loadPersistedState()
+    private var redeeming = false
+    private var loaded = false
+
+    private init() {
+        loadIfNeeded()
+        Task { await refreshAuthAndLists() }
     }
-    
-    public func loadPersistedState() {
+
+    private func loadIfNeeded() {
+        guard !loaded else { return }
         do {
-            self.pairingConfig = try keychain.loadPairingConfig()
+            let record = try keychain.loadPairings()
+            pairings = record.pairings
+            loaded = true
+            errorMessage = record.migrationPending
+                ? "Your existing pairing is available. The storage upgrade will retry on the next save."
+                : nil
         } catch {
-            print("Failed to load pairing config from Keychain: \(error)")
-        }
-        Task {
-            await refreshAuthAndLists()
+            // Never overwrite a locked, damaged or unsupported record with a new one.
+            errorMessage = "Could not read saved connections. Unlock your phone and reopen the app."
         }
     }
-    
-    public func refreshAuthAndLists() async {
+
+    private func persist(_ updated: [PairingConfig]) throws {
+        guard loaded else { throw SyncIssue.storage }
+        do { try keychain.savePairings(updated) }
+        catch { throw SyncIssue.storage }
+        pairings = updated
+    }
+
+    func setErrorMessage(_ message: String?) { errorMessage = message }
+
+    func refreshAuthAndLists() async {
+        loadIfNeeded()
         let status = await eventKit.currentStatus()
-        self.authStatus = status
-        
+        authStatus = status
         if status == .fullAccess {
-            let lists = await eventKit.fetchAvailableLists()
-            self.availableLists = lists
+            availableLists = await eventKit.fetchAvailableLists()
         } else {
-            self.availableLists = []
+            availableLists = []
         }
     }
-    
-    public func requestRemindersAccess() async -> Bool {
-        do {
-            let granted = try await eventKit.requestAccess()
-            await refreshAuthAndLists()
-            return granted
-        } catch {
-            self.errorMessage = "Reminders access error: \(error.localizedDescription)"
-            await refreshAuthAndLists()
-            return false
+
+    func requestRemindersAccess() async -> Bool {
+        _ = try? await eventKit.requestAccess()
+        await refreshAuthAndLists()
+        if authStatus != .fullAccess { errorMessage = SyncIssue.permission.errorDescription }
+        return authStatus == .fullAccess
+    }
+
+    private func requireAccess() async throws {
+        await refreshAuthAndLists()
+        if authStatus == .notDetermined { _ = await requestRemindersAccess() }
+        guard authStatus == .fullAccess else { throw SyncIssue.permission }
+    }
+
+    private func validateReceiver(_ candidate: PairingConfig) throws {
+        guard loaded else { throw SyncIssue.storage }
+        if let receiver = pairings.first, !candidate.sharesReceiver(with: receiver) {
+            throw SyncIssue("This code uses a different PC address or certificate. Use your paired PC, or remove all connections before switching PCs.")
+        }
+        if pairings.contains(where: {
+            $0.listName.lowercased() == candidate.listName.lowercased()
+                && !$0.listName.utf8.elementsEqual(candidate.listName.utf8)
+        }) {
+            throw SyncIssue("Use the exact Windows list name, including capitalization, or a distinct name for a new list.")
         }
     }
-    
-    public func pairFromQR(content: String) async throws {
-        struct PairingPayload: Decodable {
+
+    private func requireUnused(_ id: String, for name: String) throws {
+        guard !id.isEmpty, !pairings.contains(where: { $0.listName != name && $0.boundID == id }) else {
+            throw SyncIssue("This calendar is already connected. Choose another Reminders list.")
+        }
+    }
+
+    private func matches(_ list: ReminderListInfo, name: String, original: PairingConfig?) -> Bool {
+        if let id = original?.boundID { return id == list.id }
+        return list.title.trimmingCharacters(in: .whitespacesAndNewlines) == name
+    }
+
+    func preparePairing(content: String) async throws -> PairingProposal {
+        struct Payload: Decodable {
             let version: Int
             let host: String
             let port: Int
@@ -74,235 +138,260 @@ public final class SyncManager: ObservableObject {
             let code: String
             let certificate: Data
         }
-
         guard content.utf8.count <= 4096,
-              let payload = try? JSONDecoder().decode(PairingPayload.self, from: Data(content.utf8)),
-              payload.version == 1 else {
+              let payload = try? JSONDecoder().decode(Payload.self, from: Data(content.utf8)),
+              payload.version == 1 else { throw SchoolworkClientError.invalidPairingCode }
+        let candidate = PairingConfig(host: payload.host, port: payload.port, listName: payload.list,
+                                      pairingToken: payload.code, receiverCertificate: payload.certificate)
+        guard candidate.isValid, candidate.listName == payload.list, candidate.pairingToken == payload.code else {
             throw SchoolworkClientError.invalidPairingCode
         }
-
-        // Lookup matching lists by title
-        let lists = await eventKit.fetchAvailableLists()
-        let matchingLists = lists.filter { $0.title == payload.list }
-
-        let boundCalendarId: String?
-        if matchingLists.count == 1 {
-            boundCalendarId = matchingLists[0].id
-        } else {
-            boundCalendarId = nil
+        try await requireAccess()
+        try validateReceiver(candidate)
+        let original = pairings.first { $0.listName == candidate.listName }
+        let choices = availableLists.filter { matches($0, name: candidate.listName, original: original) }
+        guard !choices.isEmpty else {
+            if original?.boundID != nil { throw SyncIssue.missing }
+            throw SyncIssue("No matching Reminders list. Check the exact name on your PC and phone.")
         }
+        if choices.count == 1 { try requireUnused(choices[0].id, for: candidate.listName) }
+        return PairingProposal(choices: choices, candidate: candidate, original: original)
+    }
 
-        var config = PairingConfig(
-            host: payload.host,
-            port: payload.port,
-            listName: payload.list,
-            calendarId: boundCalendarId,
-            isTwoWay: false,
-            pairingToken: payload.code,
-            receiverCertificate: payload.certificate
-        )
-        guard config.isValid, let baseURL = config.baseURL else {
+    func completePairing(_ proposal: PairingProposal, calendarId: String, replaceExisting: Bool) async throws {
+        guard !redeeming, !isSyncing else { throw SyncIssue.busy }
+        redeeming = true
+        defer { redeeming = false }
+        try await requireAccess()
+        var candidate = proposal.candidate
+        try validateReceiver(candidate)
+        let index = pairings.firstIndex { $0.listName == candidate.listName }
+        guard proposal.original == index.map({ pairings[$0] }),
+              proposal.isReplacement == replaceExisting else {
+            throw SyncIssue("Review and confirm the replacement before pairing again.")
+        }
+        guard proposal.choices.contains(where: { $0.id == calendarId }),
+              availableLists.contains(where: {
+                  $0.id == calendarId && matches($0, name: candidate.listName, original: proposal.original)
+              }) else { throw SyncIssue.missing }
+        try requireUnused(calendarId, for: candidate.listName)
+        guard let url = candidate.baseURL, let certificate = candidate.receiverCertificate else {
             throw SchoolworkClientError.invalidPairingCode
         }
-        config.pairingToken = try await client.redeemPairingCode(baseURL: baseURL, listName: config.listName,
-                                                               code: payload.code, certificate: payload.certificate)
-        try keychain.savePairingConfig(config)
-        self.pairingConfig = config
-        self.lastResult = nil
+        candidate.calendarId = calendarId
+        candidate.lastSyncDate = proposal.original?.lastSyncDate
+        candidate.lastDeliveryId = proposal.original?.lastDeliveryId
+        do {
+            candidate.pairingToken = try await client.redeemPairingCode(
+                baseURL: url, listName: candidate.listName, code: candidate.pairingToken, certificate: certificate)
+            var updated = pairings
+            if let index { updated[index] = candidate } else { updated.append(candidate) }
+            try persist(updated)
+        } catch SchoolworkClientError.receiverIdentityMismatch {
+            throw SchoolworkClientError.receiverIdentityMismatch
+        } catch {
+            // Redemption can rotate the Windows token even if its reply is lost.
+            throw SyncIssue("Pairing did not finish. Generate a fresh QR on your PC and re-pair just this list.")
+        }
+        attempts[candidate.listName] = nil
+        errorMessage = nil
     }
 
-    public func setPairedList(_ list: ReminderListInfo) throws {
-        guard var config = pairingConfig else {
-            throw NSError(domain: "SyncReminders", code: 30, userInfo: [NSLocalizedDescriptionKey: "No active pairing found."])
-        }
-        guard list.title.trimmingCharacters(in: .whitespacesAndNewlines) == config.listName else {
-            throw NSError(domain: "SyncReminders", code: 34, userInfo: [
-                NSLocalizedDescriptionKey: "List \"\(list.title)\" does not match the paired Windows list \"\(config.listName)\". To sync a different list, please generate a new pairing QR code in Schoolwork on PC."
-            ])
-        }
-        if config.calendarId == list.id {
-            return
-        }
-        if let establishedId = config.calendarId, !establishedId.isEmpty {
-            throw NSError(domain: "SyncReminders", code: 35, userInfo: [
-                NSLocalizedDescriptionKey: "This pairing is already bound to a specific Apple Reminders list and remains bound to the original calendar."
-            ])
-        }
-        config.calendarId = list.id
-        config.isTwoWay = false
-        try keychain.savePairingConfig(config)
-        self.pairingConfig = config
-        self.lastResult = nil
+    func setPairedList(_ list: ReminderListInfo, listName: String) async throws {
+        try await requireAccess()
+        guard !redeeming, !isSyncing else { throw SyncIssue.busy }
+        guard let index = pairings.firstIndex(where: { $0.listName == listName }),
+              pairings[index].boundID == nil,
+              availableLists.contains(where: { $0.id == list.id && matches($0, name: listName, original: nil) })
+        else { throw SyncIssue.missing }
+        try requireUnused(list.id, for: listName)
+        var updated = pairings
+        updated[index].calendarId = list.id
+        updated[index].isTwoWay = false
+        try persist(updated)
+        attempts[listName] = nil
     }
 
-    public func setTwoWayOptIn(_ enabled: Bool) async throws {
-        guard var config = pairingConfig else {
-            throw NSError(domain: "SyncReminders", code: 30, userInfo: [NSLocalizedDescriptionKey: "No active pairing found."])
-        }
+    func setTwoWayOptIn(_ enabled: Bool, listName: String) async throws {
         if enabled {
-            guard let calId = config.calendarId, !calId.isEmpty else {
-                throw NSError(domain: "SyncReminders", code: 31, userInfo: [
-                    NSLocalizedDescriptionKey: "Multiple lists share the name \"\(config.listName)\" or the list is not bound. Please tap 'Switch' to select the specific list before enabling Two-Way Sync."
-                ])
-            }
-            let lists = await eventKit.fetchAvailableLists()
-            self.availableLists = lists
-            guard let matchedList = lists.first(where: { $0.id == calId }) else {
-                throw NSError(domain: "SyncReminders", code: 33, userInfo: [
-                    NSLocalizedDescriptionKey: "List \"\(config.listName)\" could not be verified in Apple Reminders. Please select the list again."
-                ])
-            }
-            guard matchedList.isWritable else {
-                throw NSError(domain: "SyncReminders", code: 32, userInfo: [
-                    NSLocalizedDescriptionKey: "List \"\(config.listName)\" is read-only. Two-Way Sync requires an Apple Reminders list that allows modifications."
-                ])
-            }
-            config.isTwoWay = true
-        } else {
-            config.isTwoWay = false
+            guard !redeeming, !isSyncing else { throw SyncIssue.busy }
+            guard let original = pairings.first(where: { $0.listName == listName }) else { throw SyncIssue.changed }
+            try await requireAccess()
+            guard !redeeming, !isSyncing else { throw SyncIssue.busy }
+            try checkCurrent(original)
         }
-        try keychain.savePairingConfig(config)
-        self.pairingConfig = config
+        guard let index = pairings.firstIndex(where: { $0.listName == listName }) else { throw SyncIssue.changed }
+        if enabled {
+            guard let list = availableLists.first(where: { $0.id == pairings[index].boundID }) else {
+                throw SyncIssue.missing
+            }
+            guard list.isWritable else { throw SyncIssue.readOnly }
+        }
+        var updated = pairings
+        updated[index].isTwoWay = enabled
+        do { try persist(updated) }
+        catch {
+            if !enabled {
+                pairings = updated
+                throw SyncIssue("Two-way sync is off for this session. Could not save the change. Unlock your phone and sync before reopening the app.")
+            }
+            throw error
+        }
     }
 
-    public func setErrorMessage(_ message: String?) {
-        self.errorMessage = message
+    func unpair(listName: String) throws {
+        guard !redeeming else { throw SyncIssue.busy }
+        try persist(pairings.filter { $0.listName != listName })
+        attempts[listName] = nil
     }
-    
-    public func unpair() {
-        do {
-            try keychain.deletePairingConfig()
-        } catch {
-            print("Failed to delete pairing config: \(error)")
+
+    // MARK: - Sequential foreground sync
+
+    func triggerSync(only listName: String? = nil) async {
+        guard !isSyncing, !redeeming else { return }
+        let names = pairings.map(\.listName).filter { listName == nil || $0 == listName }
+        guard !names.isEmpty else { return }
+        isSyncing = true
+        errorMessage = nil
+        defer {
+            syncProgress = ""
+            isSyncing = false
         }
-        self.pairingConfig = nil
-        self.lastResult = nil
-        self.errorMessage = nil
-    }
-    
-    // MARK: - Sync Execution
-    public func triggerSync() async {
-        guard !isSyncing else { return } // Prevent duplicate taps
-        guard let config = pairingConfig, config.isValid, let baseURL = config.baseURL,
-              let certificate = config.receiverCertificate else {
-            self.errorMessage = "Please complete pairing setup before syncing."
-            return
-        }
-        
-        self.isSyncing = true
-        self.syncProgress = "Checking Reminders access…"
-        self.errorMessage = nil
-        
-        do {
-            // Verify access
-            let status = await eventKit.currentStatus()
-            if status != .fullAccess {
-                let granted = try await eventKit.requestAccess()
-                if !granted {
-                    throw NSError(domain: "SyncReminders", code: 20, userInfo: [NSLocalizedDescriptionKey: "Reminders permission is required to read and sync reminders."])
+        for name in names { attempts[name] = nil }
+        var stopped: String?
+        for (offset, name) in names.enumerated() {
+            guard let config = pairings.first(where: { $0.listName == name }) else { continue }
+            if let stopped {
+                attempts[name] = ListSyncAttempt(state: .skipped, message: stopped)
+                continue
+            }
+            syncProgress = "\(offset + 1) of \(names.count) · \(name)"
+            attempts[name] = ListSyncAttempt(state: .running, message: "Checking Reminders access…")
+            do {
+                try await requireAccess()
+                let attempt = try await sync(config)
+                try checkCurrent(config)
+                guard let index = pairings.firstIndex(of: config), let summary = attempt.summary else {
+                    throw SyncIssue.changed
                 }
-            }
-            
-            let isTwoWay = config.isTwoWay
-            if isTwoWay && (config.calendarId == nil || config.calendarId?.isEmpty == true) {
-                throw NSError(domain: "SyncReminders", code: 23, userInfo: [
-                    NSLocalizedDescriptionKey: "Multiple lists share the name \"\(config.listName)\" or the list is not bound. Please tap 'Switch' to bind the specific list before syncing two-way."
-                ])
-            }
-
-            // Fetch reminders from EventKit using bound calendarId when available
-            self.syncProgress = "Reading \"\(config.listName)\"…"
-            let (items, calendarFound, isWritable) = await eventKit.fetchReminders(
-                in: config.listName,
-                calendarId: config.calendarId,
-                requireWritable: isTwoWay
-            )
-
-            guard calendarFound else {
-                throw NSError(domain: "SyncReminders", code: 21, userInfo: [
-                    NSLocalizedDescriptionKey: "List \"\(config.listName)\" was not found in Apple Reminders. To protect your Windows data, empty sync was prevented."
-                ])
-            }
-
-            if isTwoWay && !isWritable {
-                throw NSError(domain: "SyncReminders", code: 22, userInfo: [
-                    NSLocalizedDescriptionKey: "List \"\(config.listName)\" is read-only and cannot be synced two-way. Please select a writable list or disable Two-Way Sync."
-                ])
-            }
-
-            // Send to Schoolwork PC: send explicit two-way consent and bound calendarId
-            self.syncProgress = "Connecting to \(config.host)…"
-            let first = try await client.sendSync(
-                baseURL: baseURL,
-                pairingToken: config.pairingToken,
-                certificate: certificate,
-                listName: config.listName,
-                calendarId: config.calendarId,
-                twoWay: isTwoWay,
-                items: items
-            )
-            
-            var summary = first.summary
-            if !first.edits.isEmpty {
-                guard let calendarId = config.calendarId, config.isTwoWay,
-                      first.edits.allSatisfy({ $0.calendarId == calendarId }) else {
-                    throw SchoolworkClientError.calendarMismatch
+                var updated = pairings
+                updated[index].lastSyncDate = summary.timestamp
+                updated[index].lastDeliveryId = summary.deliveryId
+                do {
+                    try persist(updated)
+                    attempts[name] = attempt
+                } catch {
+                    attempts[name] = ListSyncAttempt(state: .attention,
+                        message: "\(attempt.message) Unlock your phone and retry to save the receipt.", summary: summary)
                 }
-                func checkConsent() throws {
-                    guard let current = pairingConfig, current.isTwoWay,
-                          current.pairingToken == config.pairingToken,
-                          current.calendarId == calendarId else {
-                        throw SchoolworkClientError.invalidResponse("Pairing or two-way consent changed during sync.")
+            } catch {
+                let status = await eventKit.currentStatus()
+                authStatus = status
+                let message: String
+                if status != .fullAccess {
+                    availableLists = []
+                    message = SyncIssue.permission.localizedDescription
+                    stopped = message
+                } else if Task.isCancelled {
+                    message = "Sync interrupted. Retry this list."
+                    stopped = message
+                } else if let failure = error as? SchoolworkClientError {
+                    message = failure.localizedDescription
+                    switch failure {
+                    case .receiverIdentityMismatch, .connectionFailed, .syncPaused, .invalidBaseURL:
+                        stopped = message
+                    default: break
                     }
+                } else {
+                    message = (error as? SyncIssue)?.errorDescription ?? "Sync did not finish. Retry this list."
                 }
-                syncProgress = "Applying PC edits…"
-                var results: [UUID: OperationOutcome] = [:]
-                for edit in first.edits {
-                    await Task.yield()
-                    try checkConsent()
-                    results.merge(ReminderWriteback.apply(edit)) { _, latest in latest }
-                }
-                try checkConsent()
-                let saved = await eventKit.fetchReminders(in: config.listName, calendarId: calendarId,
-                                                          requireWritable: true, fresh: true)
-                try checkConsent()
-                guard saved.calendarFound, saved.isWritable else {
-                    throw SchoolworkClientError.invalidResponse("Could not verify the saved reminders. Sync again.")
-                }
-                let acknowledgment = try await client.sendSync(
-                    baseURL: baseURL, pairingToken: config.pairingToken, certificate: certificate,
-                    listName: config.listName, calendarId: calendarId, twoWay: true,
-                    items: saved.items, outcomes: results)
-                ReminderWriteback.forgetConfirmed(acknowledgment.confirmed)
-                summary = acknowledgment.summary
-                let waiting = results.count - acknowledgment.confirmed.count
-                let conflicts = results.values.filter { $0 == .conflict }.count
-                let unavailable = results.values.filter { $0 == .unavailable }.count
-                let failed = results.values.filter { $0 == .failed }.count
-                summary.message = "PC edits confirmed: \(acknowledgment.confirmed.count). Unconfirmed: \(waiting)."
-                if waiting > 0 {
-                    summary.message += " Conflicts: \(conflicts). Unavailable: \(unavailable). Save failures: \(failed)."
-                }
+                guard let current = pairings.first(where: { $0.listName == name }) else { continue }
+                attempts[name] = ListSyncAttempt(state: .failed,
+                    message: current == config ? message : SyncIssue.changed.localizedDescription)
             }
-
-            // Update state: preserve any configuration changes (such as opt-out) made while sync was running.
-            // Show a sync receipt only for the pairing and calendar that produced it.
-            if var currentConfig = self.pairingConfig,
-               currentConfig.pairingToken == config.pairingToken,
-               currentConfig.calendarId == config.calendarId {
-                currentConfig.lastSyncDate = Date()
-                currentConfig.lastDeliveryId = summary.deliveryId
-                try? keychain.savePairingConfig(currentConfig)
-                self.pairingConfig = currentConfig
-                self.lastResult = summary
-            }
-            self.syncProgress = "Done"
-            
-        } catch {
-            self.errorMessage = error.localizedDescription
-            self.syncProgress = ""
         }
-        
-        self.isSyncing = false
+    }
+
+    private func checkCurrent(_ config: PairingConfig) throws {
+        try Task.checkCancellation()
+        // Match the entire captured pairing, including its credential and consent.
+        // An opt-in or replacement cannot begin while a sync is running.
+        guard pairings.contains(config) else { throw SyncIssue.changed }
+    }
+
+    private func verifyCalendar(_ config: PairingConfig) async throws {
+        let status = await eventKit.currentStatus()
+        guard status == .fullAccess else { throw SyncIssue.permission }
+        let lists = await eventKit.fetchAvailableLists()
+        try checkCurrent(config)
+        guard let list = lists.first(where: { $0.id == config.boundID }) else { throw SyncIssue.missing }
+        if config.isTwoWay && !list.isWritable { throw SyncIssue.readOnly }
+    }
+
+    private func sync(_ config: PairingConfig) async throws -> ListSyncAttempt {
+        let name = config.listName
+        guard let calendarID = config.boundID else {
+            throw SyncIssue("Choose and verify the matching Reminders list before syncing.")
+        }
+        guard let url = config.baseURL, let certificate = config.receiverCertificate else {
+            throw SchoolworkClientError.invalidBaseURL
+        }
+        try checkCurrent(config)
+        attempts[name] = ListSyncAttempt(state: .running, message: "Reading reminders…")
+        let snapshot = await eventKit.fetchReminders(in: name, calendarId: calendarID,
+                                                       requireWritable: config.isTwoWay, fresh: true)
+        try checkCurrent(config)
+        guard snapshot.calendarFound else { throw SyncIssue.missing }
+        if config.isTwoWay && !snapshot.isWritable { throw SyncIssue.readOnly }
+        attempts[name] = ListSyncAttempt(state: .running, message: "Sending to PC…")
+        let first = try await client.sendSync(
+            baseURL: url, pairingToken: config.pairingToken, certificate: certificate,
+            listName: name, calendarId: calendarID, twoWay: config.isTwoWay, items: snapshot.items,
+            beforeUpload: { try await self.verifyCalendar(config) })
+        try await verifyCalendar(config)
+
+        var summary = first.summary
+        var waiting = 0
+        var localConflicts = 0
+        if !first.edits.isEmpty {
+            let eligible = Set(snapshot.items.filter { !$0.hasRecurrenceRules }.map(\.id))
+            guard config.isTwoWay, first.edits.allSatisfy({
+                $0.calendarId == calendarID && eligible.contains($0.externalId)
+            }) else { throw SchoolworkClientError.calendarMismatch }
+            attempts[name] = ListSyncAttempt(state: .running, message: "Applying PC edits…")
+            var results: [UUID: OperationOutcome] = [:]
+            for edit in first.edits {
+                let outcomes = try await ReminderWriteback.apply(edit) {
+                    try self.checkCurrent(config)
+                }
+                results.merge(outcomes) { _, latest in latest }
+                if outcomes.values.contains(.conflict) { localConflicts += 1 }
+            }
+            try checkCurrent(config)
+            attempts[name] = ListSyncAttempt(state: .running, message: "Verifying saved edits…")
+            let saved = await eventKit.fetchReminders(in: name, calendarId: calendarID,
+                                                       requireWritable: true, fresh: true)
+            try checkCurrent(config)
+            guard saved.calendarFound else { throw SyncIssue.missing }
+            guard saved.isWritable else { throw SyncIssue.readOnly }
+            let acknowledgment = try await client.sendSync(
+                baseURL: url, pairingToken: config.pairingToken, certificate: certificate,
+                listName: name, calendarId: calendarID, twoWay: true, items: saved.items, outcomes: results,
+                beforeUpload: { try await self.verifyCalendar(config) })
+            try await verifyCalendar(config)
+            ReminderWriteback.forgetConfirmed(acknowledgment.confirmed)
+            waiting = results.count - acknowledgment.confirmed.count
+            // Display changes from the first import and the final delivery receipt.
+            let receipt = acknowledgment.summary
+            summary = SyncResultSummary(ok: true, deliveryId: receipt.deliveryId, calendarId: calendarID,
+                added: summary.added, updated: summary.updated, unchanged: summary.unchanged,
+                deleted: summary.deleted, timestamp: receipt.timestamp, conflicts: receipt.conflicts,
+                message: "\(summary.message) PC edits confirmed: \(acknowledgment.confirmed.count).")
+        }
+        let conflicts = max(summary.conflicts ?? 0, localConflicts)
+        if waiting > 0 { summary.message += " Unconfirmed edits: \(waiting). Check Reminders and retry." }
+        if conflicts > 0 { summary.message += " Review \(conflicts) conflicting or missing reminders on your PC." }
+        return ListSyncAttempt(state: waiting > 0 || conflicts > 0 ? .attention : .success,
+                               message: summary.message, summary: summary)
     }
 }

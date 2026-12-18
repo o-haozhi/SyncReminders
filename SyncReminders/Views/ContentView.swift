@@ -1,345 +1,298 @@
-//
-//  ContentView.swift
-//  SyncReminders
-//
-//  Main user interface for one-tap Apple Reminders synchronization to Schoolwork PC.
-//
-
 import SwiftUI
 
 public struct ContentView: View {
-    @EnvironmentObject private var syncManager: SyncManager
-    
-    @State private var showingPairing: Bool = false
-    @State private var showingListPicker: Bool = false
-    @State private var showingProbe: Bool = false
-    
+    @EnvironmentObject private var manager: SyncManager
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var adding = false
+    @State private var probing = false
+
     public init() {}
-    
+
     public var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 20) {
-                    // Header / Connection Status
-                    connectionStatusCard
-                    
-                    // Permission Banner if required
-                    if syncManager.authStatus != .fullAccess {
-                        permissionCard
+            List {
+                if manager.authStatus != .fullAccess { permission }
+                if let error = manager.errorMessage {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle").foregroundColor(.red)
                     }
-                    
-                    // Primary One-Tap Sync Action
-                    syncActionCard
-                    
-                    // Last Sync Receipt Summary
-                    if let result = syncManager.lastResult,
-                       result.pairingToken == syncManager.pairingConfig?.pairingToken,
-                       result.calendarId == syncManager.pairingConfig?.calendarId {
-                        lastSyncCard(result)
-                    }
-                    
-                    // Error Banner if present
-                    if let error = syncManager.errorMessage {
-                        errorBanner(error)
-                    }
-                    
-                    Spacer(minLength: 20)
                 }
-                .padding()
+                if let pc = manager.pairings.first {
+                    overview(pc)
+                    ForEach(manager.pairings, id: \.listName) { config in
+                        PairedListSection(config: config)
+                    }
+                }
+                Section {
+                    if manager.pairings.isEmpty {
+                        Label("Pair a Reminders list with Schoolwork on your Windows PC. Only the lists you add here will sync.", systemImage: "desktopcomputer")
+                    }
+                    Button { adding = true } label: {
+                        Label(manager.pairings.isEmpty ? "Pair First List" : "Add List", systemImage: "plus.circle.fill")
+                    }
+                    .disabled(manager.isSyncing || manager.authStatus != .fullAccess)
+                } footer: {
+                    Text("Use a separate QR code for each list on the same PC.")
+                }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("SyncReminders")
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button {
-                        showingProbe = true
-                    } label: {
-                        Label("Probe", systemImage: "stethoscope")
+                    Button { probing = true } label: {
+                        Label("EventKit Probe", systemImage: "stethoscope")
                     }
-                    
-                    Button {
-                        showingPairing = true
-                    } label: {
-                        Label("Settings", systemImage: "gearshape")
+                    .disabled(manager.isSyncing)
+                    if !manager.pairings.isEmpty {
+                        Button { adding = true } label: {
+                            Label("Add List", systemImage: "plus")
+                        }
+                        .disabled(manager.isSyncing || manager.authStatus != .fullAccess)
                     }
                 }
             }
-            .sheet(isPresented: $showingPairing) {
-                PairingView()
-            }
-            .sheet(isPresented: $showingListPicker) {
-                ListPickerView()
-            }
-            .sheet(isPresented: $showingProbe) {
-                EventKitProbeView()
-            }
-            .refreshable {
-                await syncManager.refreshAuthAndLists()
+            .sheet(isPresented: $adding) { PairingView() }
+            .sheet(isPresented: $probing) { EventKitProbeView() }
+            .refreshable { await manager.refreshAuthAndLists() }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { Task { await manager.refreshAuthAndLists() } }
             }
         }
     }
-    
-    private var hasVerifiedPairing: Bool {
-        syncManager.pairingConfig?.isValid == true
+
+    private var permission: some View {
+        Section {
+            Label("Allow Reminders access to choose and sync lists.", systemImage: "lock.fill")
+            if manager.authStatus == .notDetermined {
+                Button("Allow Access") {
+                    Task { _ = await manager.requestRemindersAccess() }
+                }
+            } else if let settings = URL(string: UIApplication.openSettingsURLString) {
+                Link("Open Settings", destination: settings)
+            }
+        }
     }
 
-    // MARK: - Connection Status Card
-    private var connectionStatusCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Circle()
-                    .fill(hasVerifiedPairing ? Color.green : Color.orange)
-                    .frame(width: 10, height: 10)
-                
-                Text(hasVerifiedPairing ? "Paired with PC" : "Not Paired")
+    private func overview(_ pc: PairingConfig) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                Label("Schoolwork · \(pc.host):\(String(pc.port))", systemImage: "desktopcomputer")
                     .font(.subheadline)
-                    .fontWeight(.semibold)
                     .foregroundColor(.secondary)
-                
-                Spacer()
-                
-                Button(hasVerifiedPairing ? "Edit" : "Pair Now") {
-                    showingPairing = true
+                Button {
+                    Task { await manager.triggerSync() }
+                } label: {
+                    Label(manager.isSyncing ? "Syncing…" : "Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 32)
                 }
-                .font(.subheadline)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(manager.isSyncing || manager.authStatus != .fullAccess)
+                if manager.isSyncing {
+                    ProgressView(manager.syncProgress)
+                } else if !manager.attempts.isEmpty {
+                    Text(latestResults).font(.subheadline.weight(.medium))
+                }
             }
-            
-            if let config = syncManager.pairingConfig {
-                Divider()
-                
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Active List")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        
-                        Text(config.listName)
-                            .font(.title3)
-                            .fontWeight(.bold)
-                    }
-                    
-                    Spacer()
-                    
-                    Button {
-                        showingListPicker = true
-                    } label: {
-                        Text("Switch")
-                            .font(.footnote)
-                            .fontWeight(.medium)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.secondary.opacity(0.15))
-                            .cornerRadius(8)
-                    }
-                }
+            .padding(.vertical, 4)
+        } footer: {
+            Text("Lists sync in the order shown. Keep this app open and Schoolwork running on the same Wi-Fi.")
+        }
+    }
 
-                Divider()
+    // A retry updates just one result. Count the latest known states across paired lists.
+    private var latestResults: String {
+        var synced = 0, attention = 0, skipped = 0
+        for config in manager.pairings {
+            guard let attempt = manager.attempts[config.listName] else { continue }
+            switch attempt.state {
+            case .success: synced += 1
+            case .failed, .attention: attention += 1
+            case .skipped: skipped += 1
+            case .running: break
+            }
+        }
+        var parts = ["\(synced) synced"]
+        if attention > 0 { parts.append("\(attention) for review") }
+        if skipped > 0 { parts.append("\(skipped) skipped") }
+        return parts.joined(separator: " · ")
+    }
+}
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Two-Way Sync (Beta)")
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                        Text(config.isTwoWay ? "Edits sync between iPhone and PC" : "One-way sync from iPhone to PC")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { config.isTwoWay },
-                        set: { enabled in
-                            Task {
-                                do {
-                                    try await syncManager.setTwoWayOptIn(enabled)
-                                } catch {
-                                    syncManager.setErrorMessage(error.localizedDescription)
-                                }
-                            }
-                        }
-                    ))
-                    .labelsHidden()
-                }
+private struct PairedListSection: View {
+    @EnvironmentObject private var manager: SyncManager
+    let config: PairingConfig
 
-                if config.calendarId == nil {
-                    Text("Multiple lists share this name. Tap 'Switch' to choose which specific list to bind.")
-                        .font(.caption2)
-                        .foregroundColor(.orange)
+    @State private var verifying = false
+    @State private var replacing = false
+    @State private var removing = false
+    @State private var changingMode = false
+    @State private var failure: String?
+
+    private var calendar: ReminderListInfo? {
+        manager.availableLists.first { $0.id == config.boundID }
+    }
+    private var attempt: ListSyncAttempt? { manager.attempts[config.listName] }
+    private var busy: Bool { manager.isSyncing || changingMode }
+
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                heading
+                if let attempt {
+                    status(attempt)
                 }
-                
-                HStack {
-                    Label(config.host, systemImage: "desktopcomputer")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    
-                    Spacer()
-                    
-                    Text("Port \(config.port)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                if let failure {
+                    Label(failure, systemImage: "exclamationmark.circle").foregroundColor(.red)
                 }
+                if config.boundID == nil {
+                    Text("Verify the original Reminders list before syncing.").font(.subheadline)
+                } else if calendar == nil && manager.authStatus == .fullAccess {
+                    Text("List unavailable. Restore it in Reminders, pull down to refresh, then retry.")
+                        .font(.subheadline)
+                }
+                receipt
+            }
+            .padding(.vertical, 4)
+            consent
+            if config.boundID == nil {
+                Button("Verify List") { verifying = true }
+                    .disabled(busy || manager.authStatus != .fullAccess)
             } else {
-                Text("Pair with your Windows PC running Schoolwork to enable direct local Wi-Fi sync.")
+                Button {
+                    Task { await manager.triggerSync(only: config.listName) }
+                } label: {
+                    Label(retryTitle, systemImage: "arrow.clockwise")
+                }
+                .accessibilityLabel("\(retryTitle) · \(config.listName)")
+                .disabled(busy || manager.authStatus != .fullAccess)
+            }
+        }
+        .sheet(isPresented: $verifying) { ListPickerView(listName: config.listName) }
+        .sheet(isPresented: $replacing) { PairingView(replacing: config.listName) }
+        .alert("Remove “\(config.listName)” from this iPhone?", isPresented: $removing) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove Pairing", role: .destructive) {
+                do { try manager.unpair(listName: config.listName) }
+                catch { failure = error.localizedDescription }
+            }
+        } message: {
+            Text("Only the saved connection is removed. Apple reminders stay intact. To revoke access, open iPhone Sync in Schoolwork on Windows and revoke this list separately.")
+        }
+    }
+
+    private var heading: some View {
+        HStack {
+            Image(systemName: "list.bullet.circle.fill")
+                .font(.title)
+                .foregroundColor(calendar?.calendarColor ?? .accentColor)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(config.listName).font(.headline).accessibilityAddTraits(.isHeader)
+                if let calendar, calendar.title != config.listName {
+                    Text("iPhone · \(calendar.title)").font(.footnote).foregroundColor(.secondary)
+                }
+            }
+            Spacer()
+            Menu {
+                Button { replacing = true } label: {
+                    Label("Re-pair List", systemImage: "qrcode.viewfinder")
+                }
+                .disabled(manager.authStatus != .fullAccess)
+                Button(role: .destructive) { removing = true } label: {
+                    Label("Remove Pairing", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Manage \(config.listName)")
+            .disabled(busy)
+        }
+    }
+
+    private var retryTitle: String {
+        switch attempt?.state {
+        case .failed, .skipped, .attention: return "Retry This List"
+        default: return "Sync This List"
+        }
+    }
+
+    private func status(_ attempt: ListSyncAttempt) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Group {
+                switch attempt.state {
+                case .running: Label("Syncing", systemImage: "arrow.triangle.2.circlepath")
+                case .success: Label("Synced", systemImage: "checkmark.circle.fill").foregroundColor(.green)
+                case .attention: Label("Needs review", systemImage: "exclamationmark.triangle.fill")
+                case .failed: Label("Sync failed", systemImage: "xmark.circle.fill").foregroundColor(.red)
+                case .skipped: Label("Skipped", systemImage: "forward.end.fill")
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            if !attempt.message.isEmpty {
+                Text(attempt.message).font(.footnote)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private var receipt: some View {
+        if let date = config.lastSyncDate, let id = config.lastDeliveryId {
+            DisclosureGroup {
+                Text("Delivery ID · \(id)")
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } label: {
+                Text("Last success · \(date.formatted(date: .abbreviated, time: .shortened))")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
+        } else {
+            if let date = config.lastSyncDate {
+                Text("Last success · \(date.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.footnote).foregroundColor(.secondary)
+            } else {
+                Text("No successful sync yet").font(.footnote).foregroundColor(.secondary)
+            }
         }
-        .padding()
-        .background(Color(.secondarySystemBackground))
-        .cornerRadius(16)
     }
-    
-    // MARK: - Permission Card
-    private var permissionCard: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(.orange)
-                .font(.title2)
-            
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Reminders Access Needed")
-                    .font(.subheadline)
-                    .fontWeight(.bold)
-                Text("SyncReminders requires permission to read your selected Apple Reminders list.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+
+    private var consent: some View {
+        Toggle(isOn: Binding(get: { config.isTwoWay }, set: changeMode)) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Two-Way Sync (Beta)").font(.subheadline.weight(.medium))
+                Text(modeDescription).font(.footnote).foregroundColor(.secondary)
             }
-            
-            Spacer()
-            
-            Button("Allow") {
-                Task {
-                    _ = await syncManager.requestRemindersAccess()
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
         }
-        .padding()
-        .background(Color.orange.opacity(0.1))
-        .cornerRadius(12)
+        .accessibilityLabel("Two-way sync for \(config.listName)")
+        .accessibilityHint(modeDescription)
+        // Revoking consent must stay available during a sync, even if access was lost.
+        .disabled(changingMode || (!config.isTwoWay &&
+            (manager.isSyncing || calendar?.isWritable != true || manager.authStatus != .fullAccess)))
     }
-    
-    // MARK: - Sync Action Card
-    private var syncActionCard: some View {
-        VStack(spacing: 12) {
-            Button {
-                Task {
-                    await syncManager.triggerSync()
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    if syncManager.isSyncing {
-                        ProgressView()
-                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                    } else {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.title3)
-                            .fontWeight(.semibold)
-                    }
-                    
-                    Text(syncManager.isSyncing ? (syncManager.syncProgress.isEmpty ? "Syncing…" : syncManager.syncProgress) : "Sync Now")
-                        .font(.headline)
-                        .fontWeight(.bold)
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 56)
-                .background(hasVerifiedPairing ? Color.accentColor : Color.secondary.opacity(0.3))
-                .foregroundColor(.white)
-                .cornerRadius(16)
-            }
-            .disabled(syncManager.isSyncing || !hasVerifiedPairing)
-            
-            Text("Ensure your PC is awake and Schoolwork is running on the same Wi-Fi.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
+
+    private var modeDescription: String {
+        if calendar?.isWritable == false {
+            return config.isTwoWay ? "Read-only list. Turn off two-way sync to continue." : "Read-only · iPhone to PC"
         }
-        .padding(.vertical, 8)
+        return config.isTwoWay
+            ? "PC edits can change titles, deadlines and completion on non-repeating reminders."
+            : "One-way · iPhone to PC"
     }
-    
-    // MARK: - Last Sync Summary Card
-    private func lastSyncCard(_ result: SyncResultSummary) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Last Sync Receipt", systemImage: "checkmark.seal.fill")
-                    .font(.subheadline)
-                    .fontWeight(.bold)
-                    .foregroundColor(.green)
-                
-                Spacer()
-                
-                Text(result.timestamp.formatted(date: .omitted, time: .shortened))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            
-            Divider()
-            
-            // Metrics Grid
-            HStack(spacing: 0) {
-                metricItem(count: result.added, label: "Added", color: .green, sign: "+")
-                Divider()
-                metricItem(count: result.updated, label: "Updated", color: .blue, sign: "~")
-                Divider()
-                metricItem(count: result.unchanged, label: "Unchanged", color: .secondary, sign: "=")
-                Divider()
-                metricItem(count: result.deleted, label: "Deleted", color: .red, sign: "-")
-            }
-            .frame(height: 50)
-            
-            Divider()
-            
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Delivery ID: \(result.deliveryId)")
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .textSelection(.enabled)
-                
-                Text(result.message)
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
+
+    private func changeMode(_ enabled: Bool) {
+        changingMode = true
+        failure = nil
+        Task {
+            defer { changingMode = false }
+            do {
+                try await manager.setTwoWayOptIn(enabled, listName: config.listName)
+            } catch {
+                failure = error.localizedDescription
             }
         }
-        .padding()
-        .background(Color(.secondarySystemBackground))
-        .cornerRadius(16)
-    }
-    
-    private func metricItem(count: Int, label: String, color: Color, sign: String) -> some View {
-        VStack(spacing: 2) {
-            Text("\(sign)\(count)")
-                .font(.title3)
-                .fontWeight(.bold)
-                .foregroundColor(color)
-            
-            Text(label)
-                .font(.caption2)
-                .foregroundColor(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-    }
-    
-    // MARK: - Error Banner
-    private func errorBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .foregroundColor(.red)
-                .font(.title3)
-            
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Sync Incomplete")
-                    .font(.subheadline)
-                    .fontWeight(.bold)
-                    .foregroundColor(.red)
-                
-                Text(message)
-                    .font(.caption)
-                    .foregroundColor(.primary)
-            }
-            
-            Spacer()
-        }
-        .padding()
-        .background(Color.red.opacity(0.1))
-        .cornerRadius(12)
     }
 }

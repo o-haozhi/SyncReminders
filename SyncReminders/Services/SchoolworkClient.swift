@@ -11,36 +11,36 @@ import Security
 public struct SyncResultSummary: Codable, Hashable, Sendable {
     public let ok: Bool
     public let deliveryId: String
-    public let pairingToken: String
     public let calendarId: String?
     public let added: Int
     public let updated: Int
     public let unchanged: Int
     public let deleted: Int
     public let timestamp: Date
+    public let conflicts: Int?
     public var message: String
     
     public init(
         ok: Bool,
         deliveryId: String,
-        pairingToken: String = "",
         calendarId: String? = nil,
         added: Int,
         updated: Int,
         unchanged: Int,
         deleted: Int,
         timestamp: Date = Date(),
+        conflicts: Int? = nil,
         message: String = "Sync completed successfully"
     ) {
         self.ok = ok
         self.deliveryId = deliveryId
-        self.pairingToken = pairingToken
         self.calendarId = calendarId
         self.added = added
         self.updated = updated
         self.unchanged = unchanged
         self.deleted = deleted
         self.timestamp = timestamp
+        self.conflicts = conflicts
         self.message = message
     }
 }
@@ -50,13 +50,13 @@ public enum SchoolworkClientError: LocalizedError, Sendable {
     case receiverIdentityMismatch
     case calendarMismatch
     case invalidBaseURL
-    case connectionFailed(String)
+    case connectionFailed
     case unauthorized // 401: bad token or list name mismatch
     case expiredOrUnknownTicket // 409
     case emptyListUnverified // 409: receiver requires populated list
     case linkReviewRequired // 409: legacy items need approval on PC
     case syncPaused // 503
-    case serverUnavailable(Int, String)
+    case serverUnavailable(Int)
     case invalidResponse(String)
     
     public var errorDescription: String? {
@@ -69,20 +69,20 @@ public enum SchoolworkClientError: LocalizedError, Sendable {
             return "This list is bound to a different Apple Reminders list on PC. Please re-pair or select the matching list."
         case .invalidBaseURL:
             return "Invalid Schoolwork PC address or port."
-        case .connectionFailed(let message):
-            return "Cannot reach Schoolwork PC: \(message). Ensure your PC is awake, Schoolwork is running, and both devices are on the same Wi-Fi."
+        case .connectionFailed:
+            return "Cannot reach Schoolwork PC. Ensure your PC is awake, Schoolwork is running, and both devices are on the same Wi-Fi."
         case .unauthorized:
-            return "Authorization failed. Please verify the pairing token and list name match Schoolwork on PC."
+            return "This connection expired or was revoked. Re-pair this list with a fresh QR code."
         case .expiredOrUnknownTicket:
             return "Sync ticket expired or was rejected. Retrying will obtain a fresh ticket."
         case .emptyListUnverified:
-            return "Empty list rejected by Schoolwork PC. The list must contain at least one item or be verified on PC before empty-sync deletion is allowed."
+            return "Empty list rejected by Schoolwork PC. Your PC kept the previous copy. Check the list in Reminders and retry once it contains an item."
         case .linkReviewRequired:
             return "Legacy match review required. Please open Schoolwork on PC to review matching assignments."
         case .syncPaused:
             return "iPhone Sync is paused in Schoolwork settings on PC."
-        case .serverUnavailable(let code, let reason):
-            return "Schoolwork server error (\(code)): \(reason)"
+        case .serverUnavailable(let code):
+            return "Schoolwork server error (\(code)). Check the list on your PC and retry."
         case .invalidResponse(let message):
             return "Invalid response from PC: \(message)"
         }
@@ -155,7 +155,7 @@ public final class SchoolworkClient: Sendable {
         ].contains(error.code) {
             throw SchoolworkClientError.receiverIdentityMismatch
         } catch {
-            throw SchoolworkClientError.connectionFailed(error.localizedDescription)
+            throw SchoolworkClientError.connectionFailed
         }
         guard let http = response as? HTTPURLResponse else {
             throw SchoolworkClientError.invalidResponse("No HTTP response received")
@@ -176,7 +176,7 @@ public final class SchoolworkClient: Sendable {
         }
         try handleCommonHTTPStatus(response.statusCode, data: data)
         guard let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let token = body["pairing_token"] as? String, token.utf8.count == 64 else {
+              body["ok"] as? Bool == true, let token = body["pairing_token"] as? String, token.utf8.count == 64 else {
             throw SchoolworkClientError.invalidResponse("Missing pairing credential")
         }
         return token
@@ -191,7 +191,8 @@ public final class SchoolworkClient: Sendable {
         calendarId: String? = nil,
         twoWay: Bool = false,
         items: [ExtractedReminderItem],
-        outcomes: [UUID: OperationOutcome]? = nil
+        outcomes: [UUID: OperationOutcome]? = nil,
+        beforeUpload: @MainActor @Sendable () async throws -> Void
     ) async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID]) {
         let session = try makeSession(baseURL: baseURL, certificate: certificate)
         defer { session.finishTasksAndInvalidate() }
@@ -212,7 +213,8 @@ public final class SchoolworkClient: Sendable {
         try handleCommonHTTPStatus(ticketHttp.statusCode, data: ticketData)
         
         guard let ticketJSON = try? JSONSerialization.jsonObject(with: ticketData) as? [String: Any],
-              let deliveryId = ticketJSON["delivery_id"] as? String else {
+              ticketJSON["ok"] as? Bool == true,
+              let deliveryId = ticketJSON["delivery_id"] as? String, UUID(uuidString: deliveryId) != nil else {
             throw SchoolworkClientError.invalidResponse("Missing delivery_id in ticket response")
         }
         
@@ -242,42 +244,50 @@ public final class SchoolworkClient: Sendable {
         }
         syncReq.httpBody = try JSONSerialization.data(withJSONObject: syncPayload)
         
+        // A ticket request suspends, so the user may have withdrawn permission
+        // or removed this list since we fetched its snapshot.
+        try await beforeUpload()
         let (syncData, syncHttp) = try await send(syncReq, using: session)
         try handleCommonHTTPStatus(syncHttp.statusCode, data: syncData)
         
-        guard let syncJSON = try? JSONSerialization.jsonObject(with: syncData) as? [String: Any] else {
-            throw SchoolworkClientError.invalidResponse("Invalid JSON in sync response")
-        }
-        
-        let added = syncJSON["added"] as? Int ?? 0
-        let updated = syncJSON["updated"] as? Int ?? 0
-        let unchanged = syncJSON["unchanged"] as? Int ?? 0
-        let deleted = syncJSON["deleted"] as? Int ?? 0
-        
         struct Reply: Decodable {
+            let ok: Bool
             let delivery_id: String
+            let added: Int
+            let updated: Int
+            let unchanged: Int
+            let deleted: Int
             let edits: [ReminderEdits]?
             let confirmed: [UUID]?
+            let conflicts: Int?
         }
-        let reply = try JSONDecoder().decode(Reply.self, from: syncData)
-        guard reply.delivery_id == deliveryId else {
-            throw SchoolworkClientError.invalidResponse("Receipt belongs to another delivery")
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: syncData),
+              reply.ok, reply.delivery_id == deliveryId,
+              [reply.added, reply.updated, reply.unchanged, reply.deleted, reply.conflicts ?? 0].allSatisfy({ $0 >= 0 }) else {
+            throw SchoolworkClientError.invalidResponse("Could not verify this delivery. Retry this list.")
+        }
+        let confirmed = reply.confirmed ?? []
+        let edits = reply.edits ?? []
+        guard Set(confirmed).count == confirmed.count,
+              confirmed.allSatisfy({ outcomes?[$0] != nil }),
+              edits.isEmpty || (twoWay && outcomes == nil) else {
+            throw SchoolworkClientError.invalidResponse("Unexpected edit receipt. Retry this list.")
         }
         let summary = SyncResultSummary(
             ok: true,
             deliveryId: deliveryId,
-            pairingToken: pairingToken,
             calendarId: calendarId,
-            added: added,
-            updated: updated,
-            unchanged: unchanged,
-            deleted: deleted,
+            added: reply.added,
+            updated: reply.updated,
+            unchanged: reply.unchanged,
+            deleted: reply.deleted,
             timestamp: Date(),
-            message: "Committed: \(added) added, \(updated) updated, \(unchanged) unchanged, \(deleted) deleted"
+            conflicts: reply.conflicts,
+            message: "\(reply.added) added, \(reply.updated) updated, \(reply.unchanged) unchanged, \(reply.deleted) deleted."
         )
-        return (summary, reply.edits ?? [], reply.confirmed ?? [])
+        return (summary, edits, confirmed)
     }
-    
+
     private func handleCommonHTTPStatus(_ code: Int, data: Data) throws {
         if (200...299).contains(code) { return }
         
@@ -300,14 +310,14 @@ public final class SchoolworkClient: Sendable {
             } else if serverReason == "calendar_mismatch" {
                 throw SchoolworkClientError.calendarMismatch
             }
-            throw SchoolworkClientError.serverUnavailable(code, serverReason)
+            throw SchoolworkClientError.serverUnavailable(code)
         case 503:
             if serverReason == "sync_paused" {
                 throw SchoolworkClientError.syncPaused
             }
-            throw SchoolworkClientError.serverUnavailable(code, serverReason)
+            throw SchoolworkClientError.serverUnavailable(code)
         default:
-            throw SchoolworkClientError.serverUnavailable(code, serverReason)
+            throw SchoolworkClientError.serverUnavailable(code)
         }
     }
     
