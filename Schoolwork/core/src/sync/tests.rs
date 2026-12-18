@@ -1248,3 +1248,127 @@ mod move_tests {
         }
     }
 }
+
+#[test]
+fn missing_review_suppresses_tray_and_startup_alerts_until_recovery() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let tomorrow = now().date().succ_opt();
+    let phone = SyncItem {
+        external_id: Some("draft".into()), due_date: tomorrow, ..item("Draft", 0)
+    };
+    let control = SyncItem {
+        external_id: Some("control".into()), due_date: None, ..item("Undated", 1)
+    };
+    let full = |seq| writeback_snapshot(source, seq, vec![phone.clone(), control.clone()]);
+    store.apply_sync(full(1), now()).unwrap();
+    let original = &store.data.assignments[0];
+    let id = original.id;
+    let mut draft = original.details.clone();
+    draft.title = "My pending title".into();
+    store.save(Some(id), draft, now()).unwrap();
+    let later = now() + chrono::Duration::hours(2);
+    store.check_on_launch(later);
+    assert!(store.has_due(later));
+    assert!(store.snapshot(later).notices[0].startup);
+
+    store.apply_sync(writeback_snapshot(source, 2, vec![control.clone()]), later).unwrap();
+    assert!(store.snapshot(later).notices.is_empty());
+    assert!(!store.has_due(later));
+    let mut store = Store::open(path).unwrap();
+    store.check_on_launch(later);
+    assert!(!store.has_due(later));
+    assert!(store.snapshot(later).notices.is_empty());
+    let next_day = later + chrono::Duration::hours(14);
+    assert!(!store.has_due(next_day));
+
+    let receipt = store.apply_sync(full(3), later).unwrap();
+    assert_eq!(receipt.edits[0].pending.title.as_ref().unwrap().value, "My pending title");
+    assert!(store.snapshot(next_day).notices.iter().any(|notice|
+        notice.token.id == id && notice.token.slots.contains(&Slot::DueDay)
+    ));
+}
+
+#[test]
+fn missing_review_keeps_other_alerts_and_cancels_custom_early_alert() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut store = Store::open(folder.path().join("store.json")).unwrap();
+    let source = Uuid::new_v4();
+    let phone = SyncItem {
+        external_id: Some("early".into()), due_time: Some(clock(22, 0, 0)), ..item("Lab", 0)
+    };
+    let other = SyncItem {
+        external_id: Some("other".into()), due_date: now().date().succ_opt(), ..item("Other", 1)
+    };
+    store.apply_sync(writeback_snapshot(source, 1, vec![phone, other.clone()]), now()).unwrap();
+    let original = &store.data.assignments[0];
+    let mut draft = original.details.clone();
+    draft.reminders = ReminderChoice::None;
+    draft.title = "Lab revision".into();
+    let mut extra = original.visible_extra();
+    extra.early_alert = Some(crate::EarlyAlert { amount: 2, unit: crate::EarlyUnit::Hours });
+    store.save_with_extra(Some(original.id), draft, extra, now()).unwrap();
+    store.apply_sync(writeback_snapshot(source, 2, vec![other]), now()).unwrap();
+
+    let later = now() + chrono::Duration::hours(2);
+    store.check_on_launch(later);
+    let snapshot = store.snapshot(later);
+    assert_eq!(snapshot.notices.len(), 1);
+    assert_eq!(snapshot.notices[0].title, "Other");
+    assert!(snapshot.notices[0].startup);
+    store.dismiss(&[snapshot.notices[0].token.clone()], later).unwrap();
+    assert!(!store.has_due(later));
+}
+
+#[test]
+fn replacement_resets_only_the_affected_consent_and_keeps_pending_work() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let phone = SyncItem { external_id: Some("ek-test".into()), ..item("Draft", 0) };
+    let packet = |seq| writeback_snapshot(source, seq, vec![phone.clone()]);
+    store.apply_sync(packet(1), now()).unwrap();
+    let mut second = writeback_snapshot(other, 1, vec![item("Personal", 1)]);
+    second.list_name = "Personal".into();
+    second.calendar_id = Some("other-calendar".into());
+    second.items[0].external_id = Some("other-id".into());
+    store.apply_sync(second, now()).unwrap();
+
+    let id = store.data.assignments[0].id;
+    let mut details = store.data.assignments[0].details.clone();
+    details.course = "Art".into();
+    details.reminders = ReminderChoice::DueDay;
+    store.save(Some(id), details.clone(), now()).unwrap();
+    store.set_submitted(id, true).unwrap();
+    let mut before = store.sync_status();
+    let affected = before.iter_mut().find(|s| s.source_id == source).unwrap();
+    assert!(affected.two_way);
+    affected.two_way = false;
+    store.reset_pairing_consent(source).unwrap();
+
+    let mut store = Store::open(path).unwrap();
+    assert_eq!(json!(store.sync_status()), json!(before));
+    for row in store.snapshot(now()).assignments {
+        assert_eq!(row.apple.unwrap().editable, row.id != id);
+    }
+    assert!(store.set_submitted(id, false).is_err());
+    let mut blocked = details.clone();
+    blocked.title = "Blocked".into();
+    assert!(store.save(Some(id), blocked, now()).is_err());
+    let mut wrong = packet(2);
+    wrong.calendar_id = Some("replacement-calendar".into());
+    assert_eq!(store.apply_sync(wrong, now()).unwrap_err(), "calendar_mismatch");
+    let mut one_way = packet(2);
+    one_way.two_way = false;
+    one_way.writeback = false;
+    assert!(store.apply_sync(one_way, now()).unwrap().edits.is_empty());
+    let row = store.data.assignments.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.details, details);
+    let resumed = store.apply_sync(packet(3), now()).unwrap();
+    assert_eq!(resumed.edits.len(), 1);
+    assert!(resumed.edits[0].pending.completed.as_ref().unwrap().value);
+}
