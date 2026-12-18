@@ -64,6 +64,7 @@ pub struct PendingEdits {
     pub completed: Option<PendingField<bool>>,
 }
 
+mod moves;
 mod conflicts;
 pub use conflicts::{ConflictChoice, FieldConflicts, MissingChoice};
 
@@ -91,6 +92,8 @@ pub struct AppleDetails {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct AppleSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arrival: Option<moves::Arrival>,
     pub(super) source_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) external_id: Option<String>,
@@ -139,11 +142,21 @@ pub struct SyncReceipt {
     pub updated: usize,
     pub unchanged: usize,
     pub deleted: usize,
+    #[serde(default)]
+    pub conflicts: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SyncStatus {
+    #[serde(default)]
+    pub two_way: bool,
+    #[serde(default)]
+    pub pending_count: usize,
+    #[serde(default)]
+    pub conflict_count: usize,
+    #[serde(default)]
+    pub missing_count: usize,
     pub source_id: Uuid,
     pub list_name: String,
     pub last_success: DateTime<Utc>,
@@ -153,6 +166,10 @@ pub struct SyncStatus {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SyncSourceState {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    revoked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    departures: Vec<moves::Departure>,
     pub(super) status: SyncStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) calendar_id: Option<String>,
@@ -312,6 +329,7 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
             && !source.status.source_id.is_nil()
             && valid_text(&source.status.list_name, 100)
             && source.calendar_id.as_deref().is_none_or(|id| valid_text(id, 256))
+            && moves::valid_history(source)
             && source.sequence > 0
             && source.deliveries.len() <= RECEIPTS_PER_LIST
             && source.deliveries.back().is_some_and(|delivery| {
@@ -366,21 +384,41 @@ impl Store {
     // The pairing registry is authoritative, including after an interrupted
     // revocation. Only a new authenticated snapshot may restore editability.
     pub fn restrict_pairings(&mut self, active: &HashSet<Uuid>) -> Result<(), String> {
+        self.active_pairings.clone_from(active);
         self.disable_pairings(|id| !active.contains(&id))
     }
 
+    /// A new credential must opt in independently. Keep the calendar binding,
+    /// pending operations, last receipt and move history for this same list.
+    pub fn reset_pairing_consent(&mut self, id: Uuid) -> Result<(), String> {
+        if !self.data.sync_sources.iter().any(|s| s.status.source_id == id && s.two_way) {
+            return Ok(());
+        }
+        let mut next = self.data.clone();
+        for source in &mut next.sync_sources {
+            if source.status.source_id == id {
+                source.two_way = false;
+            }
+        }
+        self.commit(next)
+    }
+
     pub fn revoke_pairing(&mut self, revoked: Uuid) -> Result<(), String> {
+        self.active_pairings.remove(&revoked);
         self.disable_pairings(|id| id == revoked)
     }
 
     fn disable_pairings(&mut self, revoked: impl Fn(Uuid) -> bool) -> Result<(), String> {
         let mut changed = false;
         for source in &mut self.data.sync_sources {
-            if source.two_way && revoked(source.status.source_id) {
+            if !source.revoked && revoked(source.status.source_id) {
+                source.revoked = true;
+                source.departures.clear();
                 source.two_way = false;
                 changed = true;
             }
         }
+        changed |= moves::cancel_revoked(&mut self.data, revoked);
         if changed {
             self.revision = Uuid::new_v4();
             // Fail closed in memory even if the registry change was the last
@@ -391,7 +429,20 @@ impl Store {
     }
 
     pub fn sync_status(&self) -> Vec<SyncStatus> {
-        self.data.sync_sources.iter().map(|source| source.status.clone()).collect()
+        let mut statuses: Vec<_> = self.data.sync_sources.iter().map(|source| SyncStatus {
+            two_way: source.two_way && source.calendar_id.is_some(),
+            pending_count: 0, conflict_count: 0, missing_count: 0,
+            ..source.status.clone()
+        }).collect();
+        let mut index: HashMap<_, _> = statuses.iter_mut().map(|s| (s.source_id, s)).collect();
+        for apple in self.data.assignments.iter().filter_map(|row| row.apple.as_ref()) {
+            if let Some(status) = index.get_mut(&apple.source_id) {
+                status.pending_count += usize::from(apple.pending.is_some());
+                status.conflict_count += usize::from(!apple.details.conflicts.is_empty());
+                status.missing_count += usize::from(apple.details.missing_review.is_some());
+            }
+        }
+        statuses
     }
 
     pub fn sync_sequence(&self, source_id: Uuid) -> u64 {
@@ -530,7 +581,7 @@ impl Store {
         let mut receipt = SyncReceipt {
             edits: Vec::new(), confirmed: Vec::new(),
             ok: true, receipt: Uuid::new_v4(), delivery_id: batch.delivery_id.clone(),
-            added: 0, updated: 0, unchanged: 0, deleted: 0,
+            added: 0, updated: 0, unchanged: 0, deleted: 0, conflicts: 0,
         };
 
         next.assignments.retain_mut(|stored| {
@@ -546,6 +597,8 @@ impl Store {
                     if source.details.missing_review.is_none() {
                         source.details.conflicts = FieldConflicts::default();
                         source.details.missing_review = Some(Uuid::new_v4());
+                        source.arrival = None;
+                        invalidate_startup.push(stored.id);
                         receipt.updated += 1;
                     }
                     return true;
@@ -649,6 +702,7 @@ impl Store {
             }
 
             let updated_source = AppleSource {
+                arrival: stored.apple.as_ref().and_then(|a| a.arrival.clone()),
                 source_id: batch.source_id,
                 external_id,
                 created_at: item.created_at,
@@ -711,6 +765,7 @@ impl Store {
                     dismissed: HashSet::new(),
                     reminder_source: None,
                     apple: Some(AppleSource {
+                        arrival: None,
                         source_id: batch.source_id,
                         external_id: item.external_id.clone(),
                         created_at: item.created_at,
@@ -727,12 +782,18 @@ impl Store {
                 receipt.added += 1;
             }
         }
+        receipt.conflicts = next.assignments.iter().filter_map(|row| row.apple.as_ref())
+            .filter(|a| a.source_id == batch.source_id &&
+                (!a.details.conflicts.is_empty() || a.details.missing_review.is_some()))
+            .count();
         let status = SyncStatus {
+            two_way: false, pending_count: 0, conflict_count: 0, missing_count: 0,
             source_id: batch.source_id, list_name: batch.list_name.clone(),
             last_success: Utc::now(), receipt: receipt.clone(),
         };
         let delivery = Delivery { sequence: batch.sequence, digest: batch.digest.clone(), receipt: receipt.clone() };
         if let Some(source) = next.sync_sources.iter_mut().find(|source| source.status.source_id == batch.source_id) {
+            source.revoked = false;
             source.status = status;
             if source.calendar_id.is_none() {
                 source.calendar_id = batch.calendar_id.clone();
@@ -743,6 +804,7 @@ impl Store {
             source.deliveries.push_back(delivery);
         } else {
             next.sync_sources.push(SyncSourceState {
+                revoked: false, departures: Vec::new(),
                 status,
                 calendar_id: batch.calendar_id.clone(),
                 two_way: batch.two_way,
@@ -750,6 +812,7 @@ impl Store {
                 deliveries: VecDeque::from([delivery]),
             });
         }
+        moves::reconcile(&self.data, &self.active_pairings, &mut next, batch, now, &mut invalidate_startup);
         next.organizer.apply_apple_list(batch.source_id, &batch.list_name)?;
         if batch.writeback && batch.two_way && batch.outcomes.is_none() {
             if let Some(calendar_id) = &batch.calendar_id {

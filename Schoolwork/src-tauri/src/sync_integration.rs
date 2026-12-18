@@ -85,6 +85,10 @@ pub(crate) struct Pair {
 struct SyncResult {
     source_id: Uuid,
     list_name: String,
+    two_way: bool,
+    pending_count: usize,
+    conflict_count: usize,
+    missing_count: usize,
     receipt: ReceiptView,
 }
 
@@ -186,30 +190,44 @@ fn current_address(configuration: &Configuration) -> Result<Ipv4Addr, String> {
     Err("The selected Wi-Fi address is unavailable. Check the network or update Settings.".into())
 }
 
-fn begin_listener(app: &AppHandle, service: &Service, target: SocketAddrV4, hostname: &str) -> Result<Listener, String> {
+fn pairing_service(app: &AppHandle, service: &Service) -> Service {
     let handle = app.clone();
-    service.start(target, hostname, Arc::new(move |batch| apply_from_phone(&handle, batch)))
+    service.with_replacement_guard(move |id| {
+        handle.state::<Assignments>().write(|store| store.reset_pairing_consent(id))?;
+        handle.state::<SyncState>().pending()?.remove(&id);
+        after_change(&handle);
+        Ok(())
+    })
 }
 
-fn apply_from_phone(app: &AppHandle, batch: SyncBatch) -> Result<SyncReceipt, String> {
+fn begin_listener(app: &AppHandle, service: &Service, target: SocketAddrV4, hostname: &str) -> Result<Listener, String> {
+    let handle = app.clone();
+    pairing_service(app, service).start(target, hostname, Arc::new(move |batch, active| apply_from_phone(&handle, batch, active)))
+}
+
+fn apply_from_phone(app: &AppHandle, batch: SyncBatch, active: &std::collections::HashSet<Uuid>) -> Result<SyncReceipt, String> {
     let sync = app.state::<SyncState>();
     let assignments = app.state::<Assignments>();
-    let result = assignments.write(|store| match store.apply_sync(batch.clone(), local_now()) {
-        Err(error) if error == "link_review_required" => {
-            let preview = store.preview_sync_links(&batch)?;
-            let mut pending = sync.pending()?;
-            if pending.get(&batch.source_id).is_none_or(|current| current.batch.sequence <= batch.sequence) {
-                pending.insert(batch.source_id, Pending { batch: batch.clone(), preview });
+    let result = assignments.write(|store| {
+        store.restrict_pairings(active)?;
+        match store.apply_sync(batch.clone(), local_now()) {
+            Err(error) if error == "link_review_required" => {
+                let preview = store.preview_sync_links(&batch)?;
+                let mut pending = sync.pending()?;
+                if pending.get(&batch.source_id).is_none_or(|current| current.batch.sequence <= batch.sequence) {
+                    pending.insert(batch.source_id, Pending { batch: batch.clone(), preview });
+                }
+                Err(error)
             }
-            Err(error)
+            result => result,
         }
-        result => result,
     });
     if result.is_ok() {
         let mut pending = sync.pending()?;
         if pending.get(&batch.source_id).is_some_and(|current| current.batch.sequence <= batch.sequence) {
             pending.remove(&batch.source_id);
         }
+        drop(pending);
         after_change(app);
     }
     result
@@ -257,12 +275,16 @@ pub(crate) fn sync_settings(app: AppHandle) -> Result<Settings, String> {
     let state = app.state::<SyncState>();
     let control = state.control()?;
     let listener = control.listener.as_ref();
-    let sources = match state.service() {
-        Ok(service) => service.list()?.into_iter().map(|source| Source { id: source.source_id, name: source.list_name }).collect(),
-        Err(_) => Vec::new(),
-    };
+    // An unavailable registry must not make retained lists look revoked.
+    let sources = state.service()?.list()?.into_iter().map(|source| Source {
+        id: source.source_id, name: source.list_name,
+    }).collect();
     let last = app.state::<Assignments>().read(Store::sync_status)?.into_iter().map(|status| SyncResult {
         source_id: status.source_id, list_name: status.list_name,
+        two_way: status.two_way,
+        pending_count: status.pending_count,
+        conflict_count: status.conflict_count,
+        missing_count: status.missing_count,
         receipt: ReceiptView { value: status.receipt, committed_at: status.last_success.to_rfc3339() },
     }).collect();
     let pending = state.pending()?.values().map(|entry| {
@@ -276,9 +298,9 @@ pub(crate) fn sync_settings(app: AppHandle) -> Result<Settings, String> {
     let message = match listener.and_then(Listener::last_error) {
         Some("listener_failed") => "The listener stopped. Schoolwork will try to reconnect.".into(),
         Some("certificate_renewal_failed") => "Schoolwork could not renew the server certificate. Check its signing key.".into(),
-        Some("empty_list_unverified") => "The last request was an empty list. Schoolwork kept its existing reminders.".into(),
+        Some("empty_list_unverified") => "The last list was empty. Windows kept its previous copy. Check the list on iPhone and retry.".into(),
         Some("link_review_required") => "Review the legacy matches before applying this sync.".into(),
-        Some("unauthorized") => "The last request could not authenticate. Check the selected list and pairing token.".into(),
+        Some("unauthorized") => "The last request could not authenticate. Check the list on iPhone and pair it again if needed.".into(),
         Some(code) => format!("The last connection reported {}.", code.replace('_', " ")),
         None => control.message.clone(),
     };
@@ -336,8 +358,8 @@ pub(crate) fn configure_sync(app: AppHandle, enabled: bool, hostname: String, ad
 }
 
 #[tauri::command]
-pub(crate) fn pair_source(state: State<'_, SyncState>, name: String) -> Result<Pair, String> {
-    let pair = state.service()?.pair(name.trim())?;
+pub(crate) fn pair_source(app: AppHandle, state: State<'_, SyncState>, name: String) -> Result<Pair, String> {
+    let pair = pairing_service(&app, state.service()?).pair(name.trim())?;
     Ok(Pair { id: pair.source_id, name: pair.list_name, token: pair.pairing_token })
 }
 
@@ -375,24 +397,25 @@ pub(crate) fn revoke_source(app: AppHandle, state: State<'_, SyncState>, id: Uui
 pub(crate) fn accept_sync_links(app: AppHandle, id: Uuid, delivery_id: String, revision: Uuid) -> Result<(), String> {
     let state = app.state::<SyncState>();
     let assignments = app.state::<Assignments>();
-    assignments.write(|store| {
-        let pending = state.pending()?;
-        let entry = pending.get(&id).ok_or("Run the iPhone Shortcut again to refresh this review.")?;
-        if entry.preview.delivery_id != delivery_id || entry.preview.revision != revision {
-            return Err("This review changed. Review the latest matches before approving.".into());
-        }
-        store.approve_sync_links(&entry.batch, revision, local_now()).map_err(|error| {
-            if error == "link_preview_stale" {
-                "Your assignments changed since this review. Run the Shortcut again to refresh it.".into()
-            } else {
-                error
+    state.service()?.with_pending_delivery(id, &delivery_id, |active| {
+        assignments.write(|store| {
+            store.restrict_pairings(active)?;
+            let mut pending = state.pending()?;
+            let entry = pending.get(&id).ok_or("Sync again from the iPhone app or Shortcut to refresh this review.")?;
+            if entry.preview.delivery_id != delivery_id || entry.preview.revision != revision {
+                return Err("This review changed. Review the latest matches before approving.".into());
             }
+            store.approve_sync_links(&entry.batch, revision, local_now()).map_err(|error| {
+                if error == "link_preview_stale" {
+                    "Your assignments changed. Sync again from the iPhone app or Shortcut to refresh this review.".into()
+                } else {
+                    error
+                }
+            })?;
+            pending.remove(&id);
+            Ok(())
         })
     })?;
-    let mut pending = state.pending()?;
-    if pending.get(&id).is_some_and(|entry| entry.batch.delivery_id == delivery_id) {
-        pending.remove(&id);
-    }
     after_change(&app);
     Ok(())
 }

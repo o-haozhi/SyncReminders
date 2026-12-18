@@ -640,7 +640,20 @@ select {
 .field-note { margin-top: .35rem; font-size: .84rem; color: var(--quiet); }
 .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .45rem; margin-top: .9rem; }
 #reminders-import { width: min(42rem, calc(100% - 2rem)); }
-#sync-dialog { width: min(35rem, calc(100% - 2rem)); }
+#sync-dialog {
+  width: min(42rem, calc(100% - 2rem));
+  padding-top: 0;
+  scroll-padding-top: 4.5rem;
+}
+#sync-dialog > .dialog-heading {
+  background: var(--paper);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: .85rem 0 .55rem;
+  margin-bottom: .2rem;
+}
+#sync-confirm h2 { font-size: 1.15rem; margin-bottom: .55rem; }
 #organizer { width: min(39rem, calc(100% - 2rem)); }
 .organizer-create { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
 .organizer-create .button { margin-top: .45rem; }
@@ -660,7 +673,22 @@ select {
 .subtask-editor ul { margin: .25rem 0; padding: 0; list-style: none; }
 .subtask-editor li { display: flex; align-items: center; gap: .35rem; margin-bottom: .35rem; }
 .subtask-editor .subtask-title { flex: 1; }
-.sync-receiver-status { color: var(--quiet); font-size: .92rem; }
+.sync-receiver-status { color: var(--brand-deep); background: var(--brand-light); padding: .5rem .7rem; border-radius: .5rem; font-size: .92rem; }
+.sync-line, .sync-actions, .sync-counts { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.sync-line { justify-content: space-between; }
+.sync-actions { margin-top: .5rem; }
+.sync-actions .revoke { color: #962041; }
+.sync-mode, .sync-counts span { border-radius: .4rem; padding: .14rem .48rem; font-size: .81rem; font-weight: 600; }
+.sync-mode { background: var(--brand-light); color: var(--brand-deep); }
+.sync-counts { margin-top: .5rem; }
+.sync-mode.revoked, .sync-counts span { background: var(--sidebar-bg); color: #4c5469; }
+.sync-counts .needs-attention { background: #fff3d6; color: #7b4400; }
+.sync-time { font-size: .9rem; margin-top: .3rem; }
+.sync-time + .field-note { margin-top: .1rem; }
+#sync-sources .sync-card { padding: .75rem .85rem; margin-top: .6rem; border: 1px solid var(--line); border-radius: .65rem; }
+#sync-sources h4, #sync-sources .button { margin: 0; }
+#receiver-settings > summary { cursor: pointer; font-weight: 600; font-size: .93rem; }
+#hide-pairing { margin-top: .55rem; }
 .sync-section { border-top: 1px solid var(--line); margin-top: .9rem; padding-top: .75rem; }
 .sync-section h3, .sync-section h4 { font-size: 1rem; margin: 0; }
 .sync-section h4 { margin-top: .75rem; }
@@ -669,7 +697,7 @@ select {
 .sync-section details .button, .sync-section form .button { margin-top: .45rem; }
 #pair-qr-container svg {
   display: block;
-  width: min(100%, 320px);
+  width: min(100%, 320px, 64vh);
   height: auto;
   margin: 0 auto;
 }

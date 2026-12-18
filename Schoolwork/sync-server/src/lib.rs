@@ -9,7 +9,7 @@ mod tests;
 use schoolwork_core::{SyncBatch, SyncReceipt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::net::SocketAddrV4;
@@ -20,7 +20,8 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 pub use https::Listener;
-pub type BatchHandler = Arc<dyn Fn(SyncBatch) -> Result<SyncReceipt, String> + Send + Sync>;
+/// Called under the registry lock. Use the supplied active IDs instead of calling Service.
+pub type BatchHandler = Arc<dyn Fn(SyncBatch, &HashSet<Uuid>) -> Result<SyncReceipt, String> + Send + Sync>;
 
 const FORMAT_VERSION: u32 = 1;
 const TICKET_TTL_SECONDS: u64 = 15 * 60;
@@ -28,8 +29,13 @@ const MAX_TICKETS: usize = 256;
 const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_PAIRING_CODES: usize = 32;
 
+type ReplacementGuard = Arc<dyn Fn(Uuid) -> Result<(), String> + Send + Sync>;
+
 #[derive(Clone)]
-pub struct Service(Arc<Inner>);
+pub struct Service {
+    inner: Arc<Inner>,
+    before_replace: Option<ReplacementGuard>,
+}
 
 struct Inner {
     folder: PathBuf,
@@ -140,6 +146,10 @@ fn write_atomic(path: &Path, body: &[u8]) -> io::Result<()> {
 }
 
 impl Registry {
+    fn active_ids(&self) -> HashSet<Uuid> {
+        self.lists.iter().filter(|source| source.active()).map(|source| source.id).collect()
+    }
+
     fn read(path: &Path) -> Result<Self, String> {
         let file = match File::open(path) {
             Ok(file) => file,
@@ -188,15 +198,21 @@ impl Service {
         let folder = folder.as_ref().to_path_buf();
         fs::create_dir_all(&folder).map_err(|_| "Could not initialize iPhone Sync storage.")?;
         let registry = Registry::read(&folder.join("sources.json"))?;
-        Ok(Self(Arc::new(Inner { folder, registry: Mutex::new(registry) })))
+        Ok(Self { inner: Arc::new(Inner { folder, registry: Mutex::new(registry) }), before_replace: None })
+    }
+
+    /// Serialize the desktop consent reset with token rotation and uploads.
+    /// Like a batch handler this callback must not re-enter the registry.
+    pub fn with_replacement_guard(&self, guard: impl Fn(Uuid) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self { inner: self.inner.clone(), before_replace: Some(Arc::new(guard)) }
     }
 
     fn registry(&self) -> Result<MutexGuard<'_, Registry>, String> {
-        self.0.registry.lock().map_err(|_| "The iPhone Sync registry is unavailable.".into())
+        self.inner.registry.lock().map_err(|_| "The iPhone Sync registry is unavailable.".into())
     }
 
     fn path(&self) -> PathBuf {
-        self.0.folder.join("sources.json")
+        self.inner.folder.join("sources.json")
     }
 
     pub fn list(&self) -> Result<Vec<PairedList>, String> {
@@ -204,6 +220,22 @@ impl Service {
             source_id: source.id,
             list_name: source.name.clone(),
         }).collect())
+    }
+
+    /// Keep approval serialized with revocation and replacement. Both clear the
+    /// original tickets even if the same source ID is paired again.
+    /// The callback must not call back into Service.
+    pub fn with_pending_delivery<T>(
+        &self, id: Uuid, delivery_id: &str, approve: impl FnOnce(&HashSet<Uuid>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let registry = self.registry()?;
+        let ticket_id = Uuid::parse_str(delivery_id).map_err(|_| "Invalid delivery ID.")?;
+        if !registry.lists.iter().any(|source| source.id == id && source.active()
+            && source.tickets.iter().any(|ticket| ticket.id == ticket_id))
+        {
+            return Err("This review is no longer available. Pair again if needed and run sync again.".into());
+        }
+        approve(&registry.active_ids())
     }
 
     pub fn issue_pairing_code(&self, name: &str) -> Result<String, String> {
@@ -254,6 +286,9 @@ impl Service {
         let token = new_secret();
         let token_digest = digest(token.as_bytes());
         let source_id = if let Some(source) = next.lists.iter_mut().find(|source| source.name == name) {
+            // Reset before publishing the new credential. A failed reset
+            // leaves the old token in force and the QR available for retry.
+            if let Some(guard) = &self.before_replace { guard(source.id)?; }
             source.token_digest = token_digest;
             source.tickets.clear();
             source.id
@@ -285,7 +320,7 @@ impl Service {
 
     pub fn start(&self, bind: SocketAddrV4, hostname: &str, handle: BatchHandler) -> Result<Listener, String> {
         let registry = self.registry()?;
-        let identity = identity::Identity::open(&self.0.folder, registry.installation)?;
+        let identity = identity::Identity::open(&self.inner.folder, registry.installation)?;
         drop(registry);
         https::start(self.clone(), bind, hostname, identity, handle)
     }
@@ -365,7 +400,7 @@ impl Service {
             sequence: ticket.sequence,
             digest: fingerprint,
             items,
-        }).map_err(|error| match error.as_str() {
+        }, &registry.active_ids()).map_err(|error| match error.as_str() {
             "link_review_required" => Reject(409, "link_review_required"),
             "link_preview_stale" => Reject(409, "link_preview_stale"),
             "calendar_mismatch" => Reject(409, "calendar_mismatch"),
@@ -385,6 +420,7 @@ impl Service {
             "deleted": result.deleted,
             "edits": result.edits,
             "confirmed": result.confirmed,
+            "conflicts": result.conflicts,
         }))
     }
 }

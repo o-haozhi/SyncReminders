@@ -343,8 +343,9 @@
       </div>
       <p class="sync-receiver-status" id="sync-receiver-status" role="status">Checking sync settings…</p>
       <p id="sync-error" class="error" role="alert" hidden></p>
-      <form id="sync-config" class="sync-section">
-        <h3>Local receiver</h3>
+      <details id="receiver-settings" class="sync-section">
+        <summary>Local receiver settings</summary>
+        <form id="sync-config">
         <div class="deadline-fields">
           <div><label for="sync-hostname">Hostname</label><input id="sync-hostname" autocapitalize="off" spellcheck="false" required placeholder="schoolwork-pc.local"></div>
           <div><label for="sync-address">Wi‑Fi IPv4 address</label><input id="sync-address" spellcheck="false" required placeholder="192.168.1.20"></div>
@@ -355,23 +356,39 @@
           <button type="button" class="button" id="pause-sync" hidden>Pause sync</button>
           <button type="submit" class="button primary" id="enable-sync" disabled>Enable sync</button>
         </div>
+        </form>
         <div id="sync-certificate" hidden>
+          <p class="field-note">Only Shortcuts need a manually installed certificate. SyncReminders uses the pairing QR.</p>
           <label for="sync-certificate-path">Public certificate file</label>
           <input id="sync-certificate-path" readonly>
           <p class="field-note">Open this certificate on your iPhone. Install it, then enable full trust in Settings → General → About → Certificate Trust Settings.</p>
         </div>
-      </form>
+      </details>
       <section class="sync-section" aria-labelledby="pair-heading">
-        <h3 id="pair-heading">Paired Reminders lists</h3>
+        <div class="sync-line">
+          <h3 id="pair-heading">Reminders lists</h3>
+          <button type="button" class="button small" id="add-sync-list">Pair a list</button>
+        </div>
+        <p class="field-note" id="sync-guidance">On iPhone, use Sync Now for all paired lists or retry one list. Check the iPhone for failed or skipped attempts.</p>
+        <ul id="sync-sources" class="sync-list" aria-labelledby="pair-heading" aria-live="polite"></ul>
+      </section>
+      <section class="sync-section" id="review-sync-section" aria-labelledby="review-sync-heading" hidden>
+        <h3 id="review-sync-heading">Review legacy matches</h3>
+        <ul id="sync-pending" class="sync-list"></ul>
+      </section>
+      <section class="sync-section" aria-labelledby="pair-new-heading">
+        <h3 id="pair-new-heading">Pair a list</h3>
+        <p class="field-note" id="pair-help">Use the exact name of a different list for each pairing. New lists start one-way. Enable two-way edits for writable lists in SyncReminders on iPhone.</p>
         <form id="pair-form">
           <label for="pair-list">Apple Reminders list name</label>
-          <input id="pair-list" maxlength="100" required placeholder="Schoolwork Sync Test">
-          <button type="submit" class="button" id="pair-source" disabled>Generate pairing QR</button>
+          <input id="pair-list" maxlength="100" required pattern=".*\S.*" aria-describedby="pair-help" placeholder="Schoolwork">
+          <button type="submit" class="button primary" id="pair-source" disabled>Generate pairing QR</button>
           <button type="submit" class="button" id="pair-shortcut" disabled>Pair for Shortcut</button>
         </form>
         <div id="pair-companion" hidden>
-          <div id="pair-qr-container"></div>
-          <p class="field-note">Scan in SyncReminders within five minutes. The code can be used once.</p>
+          <h4 id="pair-qr-name"></h4>
+          <p class="field-note">Scan in SyncReminders within five minutes. Keep this single-use code private.</p>
+          <div id="pair-qr-container" tabindex="-1" role="img" aria-label="Pairing QR code. Manual entry is available below."></div>
           <label for="pair-payload">Pairing data for manual entry</label><input id="pair-payload" readonly spellcheck="false">
         </div>
         <div id="pair-credentials" hidden>
@@ -381,11 +398,7 @@
           <label for="pair-sync-url">Sync export URL</label><input id="pair-sync-url" readonly spellcheck="false">
           <p class="field-note">Copy these values before closing. Keep the token private and put it in the JSON body of both Shortcut requests.</p>
         </div>
-        <ul id="sync-sources" class="sync-list"></ul>
-      </section>
-      <section class="sync-section" id="review-sync-section" aria-labelledby="review-sync-heading" hidden>
-        <h3 id="review-sync-heading">Review legacy matches</h3>
-        <ul id="sync-pending" class="sync-list"></ul>
+        <button type="button" class="button small" id="hide-pairing" hidden>Hide pairing details</button>
       </section>
       <section class="sync-section" aria-labelledby="migrate-heading">
         <h3 id="migrate-heading">Bring over Schoolwork 2.4.2 data</h3>
@@ -395,6 +408,16 @@
           <button type="button" class="button" id="migrate-v2">Copy 2.4.2 data</button>
         </details>
       </section>
+    </dialog>
+    <dialog id="sync-confirm" aria-labelledby="sync-confirm-title" aria-describedby="sync-confirm-note">
+      <form method="dialog">
+        <h2 id="sync-confirm-title"></h2>
+        <p id="sync-confirm-note"></p>
+        <div class="dialog-actions">
+          <button class="button" value="cancel" autofocus>Cancel</button>
+          <button class="button danger" id="sync-confirm-action" value="confirm">Confirm</button>
+        </div>
+      </form>
     </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>

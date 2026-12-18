@@ -309,6 +309,7 @@ struct Data {
 pub struct Store {
     path: PathBuf,
     data: Data,
+    active_pairings: HashSet<Uuid>,
     startup_pending: HashSet<Uuid>,
     revision: Uuid,
 }
@@ -375,11 +376,12 @@ impl Store {
                 return Err("Duplicate assignment ID in saved data.".into());
             }
         }
-        Ok(Self { path, data, startup_pending: HashSet::new(), revision: Uuid::new_v4() })
+        Ok(Self { path, data, active_pairings: HashSet::new(), startup_pending: HashSet::new(), revision: Uuid::new_v4() })
     }
 
     pub fn check_on_launch(&mut self, now: NaiveDateTime) {
         self.startup_pending = self.data.assignments.iter()
+            .filter(|item| !item.alerts_paused())
             .filter(|item| {
                 item.in_reminder_period(now)
                     || (item.details.reminders != ReminderChoice::None && item.status(now) == Status::Overdue)
@@ -392,6 +394,7 @@ impl Store {
         let mut ordered: Vec<_> = self.data.assignments.iter().collect();
         ordered.sort_by_key(|item| (item.details.due_date.is_none(), item.details.deadline(), item.details.title.to_lowercase(), item.id));
         let notices = ordered.iter().filter_map(|item| {
+            if item.alerts_paused() { return None; }
             let slots = item.due(now);
             let startup = self.startup_pending.contains(&item.id);
             if slots.is_empty() && !startup {
@@ -417,7 +420,7 @@ impl Store {
     }
 
     pub fn has_due(&self, now: NaiveDateTime) -> bool {
-        !self.startup_pending.is_empty() || self.data.assignments.iter().any(|item| !item.due(now).is_empty())
+        !self.startup_pending.is_empty() || self.data.assignments.iter().any(|item| !item.alerts_paused() && !item.due(now).is_empty())
     }
 
     pub fn save(&mut self, id: Option<Uuid>, details: Draft, now: NaiveDateTime) -> Result<(), String> {
@@ -522,6 +525,7 @@ impl Store {
             if early_changed || deadline_changed {
                 item.reschedule_early(now);
             }
+            item.track_arrival_edits(&previous);
             if item.apple.is_none() {
                 let scope = context.map_or(EditScope::ThisAndFuture, |edit| edit.scope);
                 item.update_series(&previous, scope)?;
@@ -631,6 +635,7 @@ impl Store {
         }
         next.protect_successor(id);
         next.assignments.remove(index);
+        next.cancel_arrivals_from(id);
         self.commit(next)?;
         self.startup_pending.remove(&id);
         Ok(())

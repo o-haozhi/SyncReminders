@@ -144,6 +144,10 @@ export interface SyncSettings {
   last: {
     sourceId: string;
     listName: string;
+    twoWay: boolean;
+    pendingCount: number;
+    conflictCount: number;
+    missingCount: number;
     receipt: {
       added: number;
       updated: number;
@@ -463,6 +467,10 @@ function decodeSyncSettings(raw: unknown): SyncSettings {
       return {
         sourceId: id(status.sourceId),
         listName: text(status.listName, 'list name'),
+        twoWay: boolean(status.twoWay, 'two-way mode'),
+        pendingCount: count(status.pendingCount, 'pending reminders'),
+        conflictCount: count(status.conflictCount, 'conflicted reminders'),
+        missingCount: count(status.missingCount, 'missing reminders'),
         receipt: {
           added: count(receipt.added, 'added count'),
           updated: count(receipt.updated, 'updated count'),

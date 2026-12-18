@@ -24,6 +24,14 @@ fn start(service: &Service, folder: &Path, handler: BatchHandler) -> (Listener, 
     (listener, client)
 }
 
+fn store_handler(store: Arc<Mutex<Store>>) -> BatchHandler {
+    Arc::new(move |batch, active| {
+        let mut store = store.lock().unwrap();
+        store.restrict_pairings(active)?;
+        store.apply_sync(batch, local_now())
+    })
+}
+
 fn request(listener: &Listener, client: &ClientConfig, path: &str, payload: Value) -> (u16, Value) {
     let tls = ClientConnection::new(Arc::new(client.clone()), ServerName::try_from("localhost").unwrap()).unwrap();
     let socket = TcpStream::connect(listener.address()).unwrap();
@@ -66,7 +74,7 @@ fn ticket_sequence_survives_reload_and_revocation_preserves_source() {
 fn windows_start_restores_root_from_user_protected_key() {
     let folder = tempfile::tempdir().unwrap();
     let service = Service::open(folder.path()).unwrap();
-    let handle: BatchHandler = Arc::new(|_| Err("No request expected.".into()));
+    let handle: BatchHandler = Arc::new(|_, _| Err("No request expected.".into()));
     let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     let first = service.start(bind, "localhost", handle.clone()).unwrap();
     let root = fs::read(first.certificate_path()).unwrap();
@@ -86,7 +94,7 @@ fn pairing_code_is_single_use_and_expires_without_rotating_token() {
     let folder = tempfile::tempdir().unwrap();
     let service = Service::open(folder.path()).unwrap();
     let existing = service.pair(LIST).unwrap();
-    let handle: BatchHandler = Arc::new(|_| panic!("No snapshot expected"));
+    let handle: BatchHandler = Arc::new(|_, _| panic!("No snapshot expected"));
     let (listener, client) = start(&service, folder.path(), handle);
     let redeem = |list: &str, code: &str| {
         request(&listener, &client, "/v1/pair", json!({ "list_name": list, "code": code }))
@@ -129,7 +137,7 @@ fn trusted_loopback_replay_stale_tickets_and_empty_gate() {
     let store_path = folder.path().join("phase3-store.json");
     let open_store = || -> BatchHandler {
         let store = Mutex::new(Store::open(store_path.clone()).unwrap());
-        Arc::new(move |batch| store.lock().unwrap().apply_sync(batch, local_now()))
+        store_handler(Arc::new(store))
     };
     let (listener, client) = start(&service, folder.path(), open_store());
     let credentials = json!({ "list_name": LIST, "pairing_token": pair.pairing_token });
@@ -203,10 +211,7 @@ fn paired_https_writeback_delivers_then_confirms_edit_from_verified_phone_snapsh
     let service = Service::open(dir.path()).unwrap();
     let pair = service.pair(LIST).unwrap();
     let store = Arc::new(Mutex::new(Store::open(dir.path().join("store.json")).unwrap()));
-    let shared = store.clone();
-    let (listener, client) = start(&service, dir.path(), Arc::new(move |batch| {
-        shared.lock().unwrap().apply_sync(batch, local_now())
-    }));
+    let (listener, client) = start(&service, dir.path(), store_handler(store.clone()));
     let sync = |export: &str, outcomes: Option<Value>|
         paired_snapshot(&listener, &client, &pair.pairing_token, export, outcomes);
     let original = EXPORT.replace("---\ntitle:", "---\nid: ek-test\ntitle:");
@@ -239,10 +244,7 @@ fn paired_https_distinguishes_midnight_all_day_and_no_deadline() {
     let service = Service::open(dir.path()).unwrap();
     let pair = service.pair(LIST).unwrap();
     let store = Arc::new(Mutex::new(Store::open(dir.path().join("store.json")).unwrap()));
-    let shared = store.clone();
-    let (listener, client) = start(&service, dir.path(), Arc::new(move |batch| {
-        shared.lock().unwrap().apply_sync(batch, local_now())
-    }));
+    let (listener, client) = start(&service, dir.path(), store_handler(store.clone()));
     let sync = |export: &str, outcomes: Option<Value>|
         paired_snapshot(&listener, &client, &pair.pairing_token, export, outcomes);
     let midnight = EXPORT.replace("---\ntitle:", "---\nid: lab\ntitle:");
@@ -286,10 +288,7 @@ fn paired_snapshot_isolates_replacement_and_preserves_retained_pc_copy() {
     let service = Service::open(dir.path()).unwrap();
     let pair = service.pair(LIST).unwrap();
     let store = Arc::new(Mutex::new(Store::open(path.clone()).unwrap()));
-    let shared = store.clone();
-    let (listener, client) = start(&service, dir.path(), Arc::new(move |batch| {
-        shared.lock().unwrap().apply_sync(batch, local_now())
-    }));
+    let (listener, client) = start(&service, dir.path(), store_handler(store.clone()));
     let sync = |export: &str| paired_snapshot(&listener, &client, &pair.pairing_token, export, None);
     let original = EXPORT.replace("---\ntitle:", "---\nid: original\ntitle:");
     assert_eq!(sync(&original)["added"], 1);
@@ -328,10 +327,7 @@ fn native_quoted_notes_and_same_second_ids_round_trip_over_https() {
     let service = Service::open(dir.path()).unwrap();
     let pair = service.pair(LIST).unwrap();
     let store = Arc::new(Mutex::new(Store::open(dir.path().join("store.json")).unwrap()));
-    let shared = store.clone();
-    let (listener, client) = start(&service, dir.path(), Arc::new(move |batch| {
-        shared.lock().unwrap().apply_sync(batch, local_now())
-    }));
+    let (listener, client) = start(&service, dir.path(), store_handler(store.clone()));
     let notes = "Check \"sources\"\ndue: see rubric\r\n---\nflag: Yes\n   title: Extra\n\\end\n";
     let row = |id: &str, title: &str| format!(
         "---\n   id: {id}\n   title: {}\n   list: Test\n   due: 20 Dec 2030 at 12:00 AM\n   completed: No\n   created: 29/11/26, 7:15:23 AM GMT+9\n   notes: {}\n   flag: No\n   priority: none\n   tags: \n   parent: \n   subtask: \"\"\n   recurring: No",
@@ -347,4 +343,220 @@ fn native_quoted_notes_and_same_second_ids_round_trip_over_https() {
         assert_eq!(item["apple"]["notes"], notes);
         assert_eq!(item["apple"]["flagged"], false);
     }
+}
+
+struct Phone {
+    listener: Listener,
+    client: ClientConfig,
+    service: Service,
+    store: Arc<Mutex<Store>>,
+}
+
+impl Phone {
+    fn new(dir: &Path) -> Self {
+        let service = Service::open(dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open(dir.join("store.json")).unwrap()));
+        let (listener, client) = start(&service, dir, store_handler(store.clone()));
+        Self { listener, client, service, store }
+    }
+
+    fn pair(&self, list: &str) -> Pairing {
+        let code = self.service.issue_pairing_code(list).unwrap();
+        let (status, body) = request(&self.listener, &self.client, "/v1/pair", json!({
+            "list_name": list, "code": code,
+        }));
+        assert_eq!(status, 200);
+        let source = self.service.list().unwrap().into_iter().find(|s| s.list_name == list).unwrap();
+        Pairing {
+            source_id: source.source_id, list_name: source.list_name,
+            pairing_token: body["pairing_token"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    fn packet(&self, pair: &Pairing, rows: &[(&str, &str)], two_way: bool) -> Value {
+        let mut body = json!({"list_name": pair.list_name, "pairing_token": pair.pairing_token});
+        let (status, ticket) = request(&self.listener, &self.client, "/v1/sync-ticket", body.clone());
+        assert_eq!(status, 200, "{ticket}");
+        let mut export = String::from("Schoolwork export v2");
+        for (id, title) in rows {
+            export.push_str(&format!(
+                "\n---\n   id: {id}\n   title: {}\n   list: {}\n   due: 20 Dec 2030 at 12:00 AM\n   completed: No\n   created: 29/11/26, 7:15:23 AM GMT+9\n   notes: \"\"\n   flag: No\n   priority: none\n   tags: \n   parent: \n   subtask: \"\"\n   recurring: No",
+                json!(title), pair.list_name
+            ));
+        }
+        body["delivery_id"] = ticket["delivery_id"].clone();
+        body["calendar_id"] = json!(format!("cal-{}", pair.list_name));
+        body["two_way"] = json!(two_way);
+        body["writeback"] = json!(two_way);
+        body["count"] = json!(rows.len());
+        body["export"] = json!(export);
+        body
+    }
+
+    fn send(&self, packet: Value, expected: u16) -> Value {
+        let (status, response) = request(&self.listener, &self.client, "/v1/sync-text", packet);
+        assert_eq!(status, expected, "{response}");
+        response
+    }
+
+    fn rows(&self) -> Vec<Value> {
+        let view = serde_json::to_value(self.store.lock().unwrap().snapshot(local_now())).unwrap();
+        view["assignments"].as_array().unwrap().clone()
+    }
+
+    fn customize(&self, row: &Value, title: &str) {
+        let id = serde_json::from_value(row["id"].clone()).unwrap();
+        let mut draft: schoolwork_core::Draft = serde_json::from_value(row["details"].clone()).unwrap();
+        draft.course = "Math".into();
+        draft.reminders = schoolwork_core::ReminderChoice::None;
+        draft.title = title.into();
+        self.store.lock().unwrap().save(Some(id), draft, local_now()).unwrap();
+    }
+}
+
+#[test]
+fn https_failed_list_does_not_change_another_lists_receipt_or_pending_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone = Phone::new(dir.path());
+    let a = phone.pair("Schoolwork");
+    let b = phone.pair("Personal");
+    let school = || phone.packet(&a, &[("a", "Study")], true);
+    let personal = || phone.packet(&b, &[("b", "Study")], false);
+    let first = phone.send(school(), 200);
+    phone.customize(&phone.rows()[0], "PC");
+    assert_eq!(phone.send(personal(), 200)["added"], 1);
+    let before = phone.rows();
+    assert_eq!(before.len(), 2);
+    let mut wrong = personal();
+    wrong["calendar_id"] = json!("cal-Schoolwork");
+    assert_eq!(phone.send(wrong, 409)["error"], "calendar_mismatch");
+    let mut wrong = personal();
+    wrong["export"] = school()["export"].clone();
+    assert_eq!(phone.send(wrong, 422)["error"], "wrong_list_or_missing_title");
+    let mut wrong = personal();
+    wrong["delivery_id"] = school()["delivery_id"].clone();
+    assert_eq!(phone.send(wrong, 409)["error"], "expired_or_unknown_ticket");
+    assert_eq!(phone.send(phone.packet(&b, &[], false), 409)["error"], "empty_list_unverified");
+    let revoked = personal();
+    phone.service.revoke(b.source_id).unwrap();
+    assert_eq!(phone.send(revoked, 401)["error"], "unauthorized");
+    assert_eq!(phone.rows(), before);
+    let statuses = phone.store.lock().unwrap().sync_status();
+    assert_eq!(json!(statuses[0].receipt.receipt), first["receipt"]);
+    let response = phone.send(school(), 200);
+    assert_eq!(response["edits"][0]["pending"]["title"]["value"], "PC");
+    assert_eq!(response["conflicts"], 0);
+    let b = phone.pair("Personal");
+    let retry = phone.send(phone.packet(&b, &[("b", "Study")], false), 200);
+    assert_eq!(retry["unchanged"], 1);
+    assert_eq!(retry["edits"], json!([]));
+    assert_eq!(phone.rows().len(), 2);
+}
+
+#[test]
+fn https_move_to_just_paired_list_preserves_settings_in_both_orders() {
+    for destination_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = Phone::new(dir.path());
+        let a = phone.pair("Schoolwork");
+        let item = ("stable-id", "Study");
+        let anchor = ("anchor", "Lab");
+        phone.send(phone.packet(&a, &[item, anchor], true), 200);
+        let original = phone.rows().into_iter().find(|r| r["details"]["title"] == "Study").unwrap();
+        phone.customize(&original, "Study");
+        let b = phone.pair("Personal");
+        let mut packets = [phone.packet(&a, &[anchor], true), phone.packet(&b, &[item], false)];
+        if destination_first { packets.reverse(); }
+        for packet in &packets {
+            let response = phone.send(packet.clone(), 200);
+            assert_eq!(response["conflicts"], 0);
+            assert_eq!(response["edits"], json!([]));
+        }
+        for packet in [phone.packet(&a, &[anchor], true), phone.packet(&b, &[item], false)] {
+            assert_eq!(phone.send(packet, 200)["unchanged"], 1);
+        }
+        let rows = phone.rows();
+        assert_eq!(rows.len(), 2);
+        let moved = rows.iter().find(|r| r["apple"]["listName"] == "Personal").unwrap();
+        assert_ne!(moved["id"], original["id"]);
+        assert_eq!(moved["details"]["course"], "Math");
+        assert_eq!(moved["details"]["reminders"], "none");
+        assert_eq!(moved["apple"]["editable"], false);
+    }
+}
+
+#[test]
+fn https_lost_confirmation_retry_respects_newer_phone_value_and_other_list() {
+    for newer in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = Phone::new(dir.path());
+        let a = phone.pair("Schoolwork");
+        let b = phone.pair("Personal");
+        let school = |title: &str| phone.packet(&a, &[("a", title)], true);
+        phone.send(school("Original"), 200);
+        phone.customize(&phone.rows()[0], "PC");
+        let proposal = phone.send(school("Original"), 200);
+        assert_eq!(proposal["edits"][0]["pending"]["title"]["value"], "PC");
+        // Model a successful phone save with the confirmation request lost before delivery.
+        let personal = || phone.packet(&b, &[("b", "Original")], false);
+        assert_eq!(phone.send(personal(), 200)["conflicts"], 0);
+        let latest = if newer { "Newer phone edit" } else { "PC" };
+        let retry = school(latest);
+        let receipt = phone.send(retry.clone(), 200);
+        assert_eq!(receipt["edits"], json!([]));
+        assert_eq!(receipt["conflicts"], usize::from(newer));
+        assert_eq!(phone.send(retry, 200), receipt);
+        let repeat = phone.send(personal(), 200);
+        assert_eq!(repeat["unchanged"], 1);
+        assert_eq!(repeat["conflicts"], 0);
+        assert_eq!(repeat["edits"], json!([]));
+        let rows = phone.rows();
+        let school = rows.iter().find(|r| r["apple"]["listName"] == "Schoolwork").unwrap();
+        assert_eq!(school["details"]["title"], "PC");
+        let statuses = phone.store.lock().unwrap().sync_status();
+        let status = statuses.iter().find(|s| s.source_id == a.source_id).unwrap();
+        assert_eq!(status.pending_count, usize::from(newer));
+        assert_eq!(status.conflict_count, usize::from(newer));
+    }
+}
+
+#[test]
+fn failed_consent_reset_does_not_rotate_existing_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::open(dir.path()).unwrap();
+    let first = service.pair(LIST).unwrap();
+    let id = first.source_id;
+    let guarded = service.with_replacement_guard(move |source| {
+        assert_eq!(source, id);
+        Err("Cannot save".into())
+    });
+    assert!(guarded.pair(LIST).is_err());
+    let body = serde_json::to_vec(&json!({
+        "list_name": LIST, "pairing_token": first.pairing_token,
+    })).unwrap();
+    assert!(service.ticket(&body).is_ok());
+    assert!(guarded.pair("Personal").is_ok());
+    assert_eq!(service.pair(LIST).unwrap().source_id, id);
+    assert!(service.ticket(&body).is_err());
+}
+
+#[test]
+fn pending_approval_requires_original_active_delivery_even_after_repairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::open(dir.path()).unwrap();
+    let a = service.pair(LIST).unwrap();
+    let ticket = service.ticket(&serde_json::to_vec(&json!({
+        "list_name": LIST, "pairing_token": a.pairing_token,
+    })).unwrap()).unwrap();
+    let b = service.pair("Personal").unwrap();
+    let approve = |id| service.with_pending_delivery(id, ticket["delivery_id"].as_str().unwrap(), |active| {
+        assert!(service.inner.registry.try_lock().is_err());
+        Ok(active.clone())
+    });
+    assert_eq!(approve(a.source_id).unwrap(), HashSet::from([a.source_id, b.source_id]));
+    assert!(approve(b.source_id).is_err());
+    service.revoke(a.source_id).unwrap();
+    assert!(approve(a.source_id).is_err());
+    assert_eq!(service.pair(LIST).unwrap().source_id, a.source_id);
+    assert!(approve(a.source_id).is_err());
 }

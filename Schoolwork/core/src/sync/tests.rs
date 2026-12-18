@@ -781,6 +781,9 @@ fn field_choices_survive_restart_and_send_only_reviewed_or_independent_changes()
     other.title = "Other updated".into();
     let partial = store.apply_sync(snap(3, &phone, &other), now()).unwrap();
     assert_eq!(partial.updated, 2);
+    assert_eq!(partial.conflicts, 1);
+    let status = &store.sync_status()[0];
+    assert_eq!((status.pending_count, status.conflict_count, status.missing_count), (1, 1, 0));
     assert_eq!(partial.edits.len(), 1);
     assert_eq!(partial.edits[0].pending.title, None);
     assert_eq!(partial.edits[0].pending.deadline, None);
@@ -996,5 +999,252 @@ fn revoking_one_source_locks_edits_and_preserves_pending_work_across_restart() {
     store.restrict_pairings(&HashSet::from([other])).unwrap();
     for row in &store.snapshot(now()).assignments {
         assert_eq!(row.apple.as_ref().unwrap().editable, row.id != id);
+    }
+}
+
+mod move_tests {
+    use super::*;
+    use crate::{EarlyAlert, EarlyUnit};
+
+    const EARLY: EarlyAlert = EarlyAlert { amount: 2, unit: EarlyUnit::Hours };
+
+    fn reminder() -> SyncItem {
+        SyncItem { external_id: Some("event".into()), ..item("Private title", 0) }
+    }
+
+    fn delivery(source: Uuid, sequence: u64, event: Option<SyncItem>) -> SyncBatch {
+        let mut items: Vec<_> = event.into_iter().collect();
+        items.push(SyncItem { external_id: Some(format!("keep-{source}")), due_date: None, ..item("Keep", 1) });
+        let mut packet = batch(source, &source.to_string(), sequence, items);
+        packet.calendar_id = Some(format!("calendar-{source}"));
+        packet.two_way = true;
+        packet.writeback = true;
+        packet
+    }
+
+    fn event_row(store: &Store, id: Uuid) -> &Assignment {
+        store.data.assignments.iter().find(|row| row.apple.as_ref().is_some_and(|a|
+            a.source_id == id && a.external_id.as_deref() == Some("event"))).unwrap()
+    }
+
+    fn customize(store: &mut Store, source: Uuid, class: &str, choice: ReminderChoice, early: Option<EarlyAlert>) {
+        let row = event_row(store, source);
+        let mut details = row.details.clone();
+        details.course = class.into();
+        details.reminders = choice;
+        let mut extra = row.visible_extra();
+        extra.early_alert = early;
+        store.save_with_extra(Some(row.id), details, extra, now()).unwrap();
+    }
+
+    #[test]
+    fn replacement_resets_only_that_lists_consent_before_first_upload() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+        store.apply_sync(delivery(b, 1, None), now()).unwrap();
+        customize(&mut store, a, "Math", ReminderChoice::DueDay, Some(EARLY));
+        let id = event_row(&store, a).id;
+        store.set_submitted(id, true).unwrap();
+        let before = store.sync_status().into_iter().find(|s| s.source_id == a).unwrap();
+        store.reset_pairing_consent(a).unwrap();
+        let mut store = Store::open(path).unwrap();
+        let statuses = store.sync_status();
+        let replaced = statuses.iter().find(|s| s.source_id == a).unwrap();
+        assert!(!replaced.two_way);
+        assert!(statuses.iter().find(|s| s.source_id == b).unwrap().two_way);
+        assert_eq!(replaced.pending_count, 1);
+        assert_eq!(replaced.receipt.delivery_id, before.receipt.delivery_id);
+        assert!(store.set_submitted(id, false).is_err());
+        assert_eq!(event_row(&store, a).details.course, "Math");
+        assert_eq!(store.apply_sync(delivery(a, 2, Some(reminder())), now()).unwrap().edits.len(), 1);
+    }
+
+    #[test]
+    fn both_orders_preserve_settings_and_clear_them_on_return_even_with_missing_review() {
+        for destination_first in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("store.json");
+            let mut store = Store::open(path.clone()).unwrap();
+            let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+            store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+            store.apply_sync(delivery(b, 1, None), now()).unwrap();
+            customize(&mut store, a, "Math", ReminderChoice::DueDay, Some(EARLY));
+            let original = event_row(&store, a);
+            let original_id = original.id;
+            let mut details = original.details.clone();
+            details.title = "PC edit".into();
+            store.save(Some(original_id), details, now()).unwrap();
+            let status = serde_json::to_value(&store.sync_status()[0]).unwrap();
+            assert_eq!(status["twoWay"], true);
+            assert_eq!(status["pendingCount"], 1);
+            let mut pair = [delivery(a, 2, None), delivery(b, 2, Some(reminder()))];
+            if destination_first { pair.reverse(); }
+            for packet in pair {
+                let receipt = store.apply_sync(packet.clone(), now()).unwrap();
+                assert!(receipt.edits.is_empty());
+                assert_eq!(receipt.conflicts, usize::from(packet.source_id == a));
+                store = Store::open(path.clone()).unwrap();
+                assert_eq!(store.apply_sync(packet, now()).unwrap(), receipt);
+                store.check_on_launch(now());
+                assert!(store.snapshot(now()).notices.len() <= 1);
+            }
+            let status = &store.sync_status()[0];
+            assert_eq!((status.pending_count, status.missing_count, status.conflict_count), (1, 1, 0));
+            let dest = event_row(&store, b);
+            assert_ne!(dest.id, original_id);
+            assert_eq!(dest.details.title, "Private title");
+            assert_eq!(dest.details.course, "Math");
+            assert_eq!(dest.details.reminders, ReminderChoice::DueDay);
+            assert_eq!(dest.extra.early_alert, Some(EARLY));
+            assert!(dest.dismissed.contains(&Slot::DueDay));
+            assert_eq!(store.snapshot(now()).notices.len(), 1);
+            customize(&mut store, b, "", ReminderChoice::Both, None);
+            let mut back = [delivery(b, 3, None), delivery(a, 3, Some(reminder()))];
+            if destination_first { back.reverse(); }
+            for packet in back {
+                store.apply_sync(packet, now()).unwrap();
+                store = Store::open(path.clone()).unwrap();
+            }
+            let returned = event_row(&store, a);
+            assert_eq!(returned.id, original_id);
+            assert_eq!(returned.details.title, "PC edit");
+            assert_eq!(returned.details.course, "");
+            assert_eq!(returned.details.reminders, ReminderChoice::Both);
+            assert_eq!(returned.extra.early_alert, None);
+            let repeat = store.apply_sync(delivery(a, 4, Some(reminder())), now()).unwrap();
+            assert_eq!((repeat.updated, repeat.added, repeat.unchanged), (0, 0, 2));
+        }
+    }
+
+    #[test]
+    fn origin_empty_rejection_and_intervening_destination_edits_are_safe() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+        customize(&mut store, a, "Math", ReminderChoice::None, Some(EARLY));
+        store.apply_sync(delivery(b, 1, Some(reminder())), now()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut empty = delivery(a, 2, None);
+        empty.items.clear();
+        assert_eq!(store.apply_sync(empty, now()).unwrap_err(), "empty_list_unverified");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(event_row(&store, b).details.course, "");
+        customize(&mut store, b, "New", ReminderChoice::DayBefore, None);
+        customize(&mut store, b, "New", ReminderChoice::Both, None);
+        store = Store::open(path).unwrap();
+        store.apply_sync(delivery(b, 2, Some(reminder())), now()).unwrap();
+        store.apply_sync(delivery(a, 2, None), now()).unwrap();
+        let dest = event_row(&store, b);
+        assert_eq!(dest.details.course, "New");
+        assert_eq!(dest.details.reminders, ReminderChoice::Both);
+        assert_eq!(dest.extra.early_alert, Some(EARLY));
+    }
+
+    #[test]
+    fn fresh_pairing_survives_failed_sync_and_unrelated_delivery_without_retaining_apple_content() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+        store.apply_sync(delivery(c, 1, None), now()).unwrap();
+        store.restrict_pairings(&HashSet::from([a, b, c])).unwrap();
+        customize(&mut store, a, "Math", ReminderChoice::None, Some(EARLY));
+        store.apply_sync(delivery(a, 2, None), now()).unwrap();
+        store.apply_sync(delivery(c, 2, None), now()).unwrap();
+        let mut empty = delivery(b, 1, None);
+        empty.items.clear();
+        assert!(store.apply_sync(empty, now()).is_err());
+        assert!(!fs::read_to_string(&path).unwrap().contains("Private title"));
+        store = Store::open(path).unwrap();
+        let future = SyncItem { due_date: now().date().succ_opt(), ..reminder() };
+        store.apply_sync(delivery(b, 1, Some(future)), now()).unwrap();
+        let moved = event_row(&store, b);
+        assert_eq!(moved.details.course, "Math");
+        assert_eq!(moved.details.reminders, ReminderChoice::None);
+        assert!(moved.dismissed.is_empty());
+        assert!(store.data.sync_sources[0].departures.is_empty());
+    }
+
+    #[test]
+    fn a_confirmed_overlap_cancels_the_move_and_keeps_independent_settings() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path().join("store.json")).unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+        customize(&mut store, a, "Math", ReminderChoice::DueDay, Some(EARLY));
+        store.apply_sync(delivery(b, 1, Some(reminder())), now()).unwrap();
+        store.check_on_launch(now());
+        assert_eq!(store.snapshot(now()).notices.len(), 1);
+        store.apply_sync(delivery(a, 2, Some(reminder())), now()).unwrap();
+        store.check_on_launch(now());
+        assert_eq!(store.snapshot(now()).notices.len(), 2);
+        store.apply_sync(delivery(a, 3, None), now()).unwrap();
+        assert_eq!(event_row(&store, b).details.course, "");
+        assert_eq!(event_row(&store, b).extra.early_alert, None);
+    }
+
+    #[test]
+    fn old_receipts_open_with_live_status_and_no_stale_conflict_count() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        let a = Uuid::new_v4();
+        store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+        store.set_submitted(event_row(&store, a).id, true).unwrap();
+        let mut file: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let source = &mut file["sync_sources"][0];
+        for field in ["twoWay", "pendingCount", "conflictCount", "missingCount"] {
+            source["status"].as_object_mut().unwrap().remove(field);
+        }
+        source["status"]["receipt"].as_object_mut().unwrap().remove("conflicts");
+        source["deliveries"][0]["receipt"].as_object_mut().unwrap().remove("conflicts");
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let mut store = Store::open(path).unwrap();
+        let status = &store.sync_status()[0];
+        assert!(status.two_way);
+        assert_eq!(status.pending_count, 1);
+        assert_eq!(status.receipt.conflicts, 0);
+        store.revoke_pairing(a).unwrap();
+        assert!(!store.sync_status()[0].two_way);
+        assert_eq!(store.sync_status()[0].pending_count, 1);
+    }
+
+    #[test]
+    fn unproven_moves_never_transfer_private_settings() {
+        for case in ["changed", "time", "ambiguous", "same calendar", "revoked", "expired", "unbound", "single"] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut store = Store::open(folder.path().join("store.json")).unwrap();
+            let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+            customize(&mut store, a, "Math", ReminderChoice::None, Some(EARLY));
+            let mut target = delivery(b, 1, Some(reminder()));
+            if case == "same calendar" { target.calendar_id = delivery(a, 1, None).calendar_id; }
+            if case == "unbound" { target.calendar_id = None; }
+            if case == "time" { target.items[0].created_at = item("different", 10).created_at; }
+            if case == "changed" { target.items[0].external_id = Some("new".into()); }
+            if case == "expired" || case == "single" {
+                if case == "expired" { store.restrict_pairings(&HashSet::from([a, b])).unwrap(); }
+                store.apply_sync(delivery(a, 2, None), now()).unwrap();
+                if case == "expired" { store.apply_sync(delivery(b, 1, None), now()).unwrap(); }
+                assert!(store.data.sync_sources[0].departures.is_empty());
+                store.apply_sync(delivery(b, 2, Some(reminder())), now()).unwrap();
+            } else {
+                store.apply_sync(target, now()).unwrap();
+                if case == "ambiguous" { store.apply_sync(delivery(c, 1, Some(reminder())), now()).unwrap(); }
+                if case == "revoked" { store.revoke_pairing(b).unwrap(); }
+                store.apply_sync(delivery(a, 2, None), now()).unwrap();
+            }
+            for row in &store.data.assignments {
+                assert_eq!(row.details.course, "", "{case}");
+                assert_eq!(row.extra.early_alert, None);
+                assert_eq!(row.details.reminders, ReminderChoice::Both);
+            }
+        }
     }
 }
