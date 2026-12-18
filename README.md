@@ -23,7 +23,7 @@ Built with SwiftUI and targeted for iOS 16.0+, the companion app provides a stre
 - **QR Code Pairing**: Scan the QR in Schoolwork to exchange a five-minute, single-use code for a revocable sync credential. The companion trusts the receiver certificate from the QR.
 - **Secure Keychain Storage**: Pairing tokens and receiver endpoints are encrypted and stored in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 - **Paired lists** show each list’s mode, latest attempt and last successful delivery. Retry one list without resending the others.
-- **EventKit Diagnostic Probe**: Inspect reminder identifiers, due dates, notes, priorities, and export text. Tags shown in the probe are extracted from reminder notes. Identifier stability and all-day versus explicit midnight handling still need real-device verification.
+- **EventKit Diagnostic Probe**: Inspect reminder identifiers, due dates, notes, priorities, and export text. Tags shown in the probe are extracted from reminder notes.
 
 ### Project Structure
 - `SyncReminders/App/`: SwiftUI application lifecycle and entry point.
@@ -81,7 +81,7 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 **Upgrading an existing installation**
 
-Quit Schoolwork from the tray and back up your Windows profile first. Update Schoolwork before installing the new iPhone companion. Install over the existing app using the same signing identity and bundle ID. A valid single pairing upgrades in place, including consent and the last receipt. If prompted, tap **Verify List** and select the original list before syncing. Check consent again after verification. Windows accepts both export formats. The updated companion sends a versioned export so multiline notes can contain field names and row separators. Older receivers reject this format.
+Quit Schoolwork from the tray and back up your Windows profile first. Update Schoolwork before installing the new iPhone companion. Install over the existing app using the same signing identity and bundle ID. Check that your existing pairing, two-way setting and last receipt carry over. If prompted, tap **Verify List** and select the original list before syncing. Check consent again after verification. Windows accepts both export formats. The updated companion sends a versioned export so multiline notes can contain field names and row separators. Older receivers reject this format.
 
 **Rolling back** requires keeping the newer Windows profile separately and restoring the previous build with its matching backup. An older companion may require a fresh QR for one list. Never export Keychain credentials. Restoring a PC backup cannot undo changes already saved to Apple Reminders.
 
@@ -134,6 +134,7 @@ Use the latest copy each time. If the phone installs a second app, the original 
 
 ### 4. Recover a partial sync
 
+- **Two-way sync is off for this session** — If the phone could not save your choice, keep the app open. Unlock your iPhone and pull down to refresh the list screen, even if the PC is offline. Check that the warning disappears and the switch stays off before closing the app. Otherwise, the old setting may return at launch.
 - **One list failed** — Successful lists keep their results. Restore the original list or resolve the reported problem, pull down to refresh on iPhone and tap **Retry This List**. If a list became read-only, turn off two-way sync for it first.
 - **Needs review** — Check the affected reminder in Schoolwork. If the phone saved an edit before the connection dropped, retry to reconcile it. Review conflicts before choosing which changes to keep.
 - **Skipped** — Check full Reminders access, Local Network access, Wi-Fi, PC availability and the Windows sync switch. Retry each skipped list individually, or use **Sync Now** for all. A failure before delivery may be visible only on iPhone.
@@ -146,7 +147,7 @@ On iPhone, open the list’s menu and choose **Remove Pairing** to forget only t
 
 ## Windows and companion regression checks
 
-On Windows, build the standalone release as described above and quit Schoolwork from the tray. Run `node scripts/test_windows_sync.mjs` from the repository root with Node.js 22.4 or later and WebView2 installed. The test launches the release with an isolated temporary profile, checks the tray and visible window, and sends synthetic reminders to a loopback HTTPS receiver. It checks pairing, moves in both orders, pending edits, lost confirmations, list-specific revocation and replacement, and the two supported window sizes. It never connects to your phone.
+On Windows, build the standalone release as described above and quit Schoolwork from the tray. Run `node scripts/test_windows_sync.mjs` from the repository root with Node.js 22.4 or later and WebView2 installed. The test launches the release with an isolated temporary profile, checks the tray and visible window, and sends synthetic reminders to a loopback HTTPS receiver. It checks pairing, moves in both orders, settings after re-pairing, a title-only save in an open editor, pending edits, lost confirmations, list-specific revocation and replacement, and the two supported window sizes. It never connects to your phone.
 
 From the repository root run `python3 scripts/test_companion.py -v` (Windows with Python installed can use `py -3 scripts/test_companion.py -v`). This checks the temporary project copy and simulates an xtool build failure. With `swiftc` on PATH it also runs the Swift pairing, coordinator and writeback logic with simulated storage, calendars and network responses. Without a compiler that check reports a skip.
 
