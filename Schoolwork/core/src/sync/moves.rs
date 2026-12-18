@@ -133,8 +133,17 @@ fn live(row: &Assignment) -> Option<(&str, &AppleSource)> {
 
 pub(super) fn reconcile(old: &Data, pairings: &HashSet<Uuid>, next: &mut Data, batch: &SyncBatch, now: NaiveDateTime,
     invalidate: &mut Vec<Uuid>) {
-    let Some(calendar) = batch.calendar_id.as_deref() else { return };
     let current = batch.source_id;
+    let Some(calendar) = batch.calendar_id.as_deref() else {
+        // An accepted legacy snapshot ends this peer's wait without proving a move.
+        for source in &mut next.sync_sources {
+            source.departures.retain_mut(|group| {
+                group.awaiting.retain(|id| *id != current);
+                !group.awaiting.is_empty()
+            });
+        }
+        return;
+    };
     let peers: HashSet<_> = next.sync_sources.iter().filter(|s| !s.revoked &&
         s.calendar_id.as_deref().is_some_and(|c| c != calendar))
         .map(|s| s.status.source_id).collect();
@@ -230,11 +239,12 @@ pub(super) fn reconcile(old: &Data, pairings: &HashSet<Uuid>, next: &mut Data, b
     if !old.sync_sources.iter().any(|s| s.status.source_id == current && !s.revoked && s.calendar_id.is_some()) {
         return;
     }
-    // Registry IDs cover a paired list that has yet to deliver its first
-    // valid snapshot. Only a distinct bound calendar can consume a record.
-    let known: HashSet<_> = next.sync_sources.iter().map(|s| s.status.source_id).collect();
+    // New and legacy unbound pairings get one accepted snapshot to bind.
+    // Only a distinct bound calendar can consume a record.
+    let bound: HashSet<_> = next.sync_sources.iter().filter(|s| s.calendar_id.is_some())
+        .map(|s| s.status.source_id).collect();
     let mut awaiting: Vec<_> = peers.into_iter().collect();
-    awaiting.extend(pairings.difference(&known).copied());
+    awaiting.extend(pairings.difference(&bound).copied());
     // A re-paired list stays revoked until its first valid upload. Wait
     // for that upload without trusting its old rows as live move peers.
     awaiting.extend(next.sync_sources.iter().filter(|s| s.revoked

@@ -1038,6 +1038,49 @@ mod move_tests {
     }
 
     #[test]
+    fn legacy_destination_must_bind_on_its_next_accepted_snapshot_to_receive_settings() {
+        for case in ["re-paired", "upgrade", "same calendar", "revoked", "unbound", "changed creation"] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut store = Store::open(folder.path().join("store.json")).unwrap();
+            let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+            let active = HashSet::from([a, b]);
+            store.restrict_pairings(&active).unwrap();
+            store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+            let mut legacy = delivery(b, 1, None);
+            legacy.calendar_id = None;
+            legacy.two_way = false;
+            legacy.writeback = false;
+            store.apply_sync(legacy.clone(), now()).unwrap();
+            if case != "upgrade" {
+                store.revoke_pairing(b).unwrap();
+                store.reset_pairing_consent(b).unwrap();
+                store.restrict_pairings(&active).unwrap();
+            }
+            customize(&mut store, a, "Math", ReminderChoice::None, Some(EARLY));
+            store.apply_sync(delivery(a, 2, None), now()).unwrap();
+            if case == "revoked" { store.revoke_pairing(b).unwrap(); }
+            if case == "unbound" {
+                let packet = batch(b, &b.to_string(), 2, legacy.items);
+                store.apply_sync(packet, now()).unwrap();
+                assert!(store.data.sync_sources.iter().all(|s| s.departures.is_empty()));
+            }
+            let mut target = delivery(b, 3, Some(reminder()));
+            target.two_way = false;
+            if case == "same calendar" { target.calendar_id = delivery(a, 1, None).calendar_id; }
+            if case == "changed creation" { target.items[0].created_at = item("different", 10).created_at; }
+            assert!(store.apply_sync(target, now()).unwrap().edits.is_empty());
+            let row = event_row(&store, b);
+            let expected = if matches!(case, "re-paired" | "upgrade") {
+                ("Math", ReminderChoice::None, Some(EARLY))
+            } else {
+                ("", ReminderChoice::Both, None)
+            };
+            assert_eq!((row.details.course.as_str(), row.details.reminders, row.extra.early_alert), expected, "{case}");
+            assert!(store.set_submitted(row.id, true).is_err());
+        }
+    }
+
+    #[test]
     fn repaired_destination_waits_for_its_first_valid_snapshot() {
         for case in ["match", "changed creation", "revoked again", "same calendar"] {
             let folder = tempfile::tempdir().unwrap();
