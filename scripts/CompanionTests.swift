@@ -9,11 +9,13 @@ enum KeychainError: Error { case invalidRecord }
 final class KeychainService {
     static let shared = KeychainService()
     var data = Data()
+    var failSaves = false
     func loadPairings() throws -> (pairings: [PairingConfig], migrationPending: Bool) {
         let record = try PairingCollection.read(data)
         return (record.pairings, false)
     }
     func savePairings(_ configs: [PairingConfig]) throws {
+        if failSaves { throw KeychainError.invalidRecord }
         let record = PairingCollection(configs)
         _ = try record.validated()
         data = try JSONEncoder().encode(record)
@@ -188,6 +190,34 @@ struct CompanionTests {
         precondition(client.calls == ["School", "Home"] && manager.attempts["School"]?.state == .failed)
         precondition(manager.attempts["Home"]?.state == .success && manager.pairings[0] == school)
         let home = manager.pairings[1]
+
+        for viaSync in [false, true] {
+            store.failSaves = true
+            await reject { try await manager.setTwoWayOptIn(false, listName: "School") }
+            precondition(!manager.pairings[0].isTwoWay && manager.pendingOptOuts == ["School"])
+            client.calls = []
+            await manager.triggerSync(only: "Home")
+            precondition(client.calls == ["Home"] && manager.attempts["Home"]?.state == .attention)
+            let unchanged = try store.loadPairings().pairings
+            precondition(unchanged == [school, home] && manager.pendingOptOuts == ["School"])
+
+            client.calls = []
+            client.failure = .connectionFailed
+            store.failSaves = false
+            if viaSync {
+                await manager.triggerSync(only: "School")
+                precondition(client.calls == ["School"] && manager.attempts["School"]?.state == .failed)
+            } else {
+                await manager.refreshAuthAndLists()
+                precondition(client.calls.isEmpty)
+            }
+            var disabled = school
+            disabled.isTwoWay = false
+            let recovered = try store.loadPairings().pairings
+            precondition(recovered == [disabled, home] && manager.pendingOptOuts.isEmpty)
+            client.failure = nil
+            try await manager.setTwoWayOptIn(true, listName: "School")
+        }
 
         func edit(_ calendar: String) -> ReminderEdits {
             ReminderEdits(calendarId: calendar, externalId: "same-id",

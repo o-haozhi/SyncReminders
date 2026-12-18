@@ -39,6 +39,7 @@ public final class SyncManager: ObservableObject {
     public static let shared = SyncManager()
 
     @Published private(set) var pairings: [PairingConfig] = []
+    @Published private(set) var pendingOptOuts: Set<String> = []
     @Published private(set) var attempts: [String: ListSyncAttempt] = [:]
     @Published private(set) var authStatus: EventKitAuthStatus = .notDetermined
     @Published private(set) var availableLists: [ReminderListInfo] = []
@@ -77,12 +78,16 @@ public final class SyncManager: ObservableObject {
         do { try keychain.savePairings(updated) }
         catch { throw SyncIssue.storage }
         pairings = updated
+        // Every save replaces the whole collection, including any pending opt-outs.
+        pendingOptOuts.removeAll()
     }
 
     func setErrorMessage(_ message: String?) { errorMessage = message }
 
     func refreshAuthAndLists() async {
         loadIfNeeded()
+        // Sync also refreshes access before uploading. Retry even if the PC is offline.
+        if !pendingOptOuts.isEmpty { try? persist(pairings) }
         let status = await eventKit.currentStatus()
         authStatus = status
         if status == .fullAccess {
@@ -233,7 +238,7 @@ public final class SyncManager: ObservableObject {
         catch {
             if !enabled {
                 pairings = updated
-                throw SyncIssue("Two-way sync is off for this session. Could not save the change. Unlock your phone and sync before reopening the app.")
+                pendingOptOuts.insert(listName)
             }
             throw error
         }

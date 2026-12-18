@@ -156,6 +156,10 @@ private struct PairedListSection: View {
             }
             .padding(.vertical, 4)
             consent
+            if manager.pendingOptOuts.contains(config.listName) {
+                Label("Two-way sync is off for this session. The change hasn’t been saved. Unlock your phone and pull down to retry before closing the app.", systemImage: "exclamationmark.triangle")
+                    .foregroundColor(.red)
+            }
             if config.boundID == nil {
                 Button("Verify List") { verifying = true }
                     .disabled(busy || manager.authStatus != .fullAccess)
@@ -291,7 +295,10 @@ private struct PairedListSection: View {
             do {
                 try await manager.setTwoWayOptIn(enabled, listName: config.listName)
             } catch {
-                failure = error.localizedDescription
+                // The live opt-out warning clears automatically when storage recovers.
+                if enabled || !manager.pendingOptOuts.contains(config.listName) {
+                    failure = error.localizedDescription
+                }
             }
         }
     }
