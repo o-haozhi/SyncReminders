@@ -1115,7 +1115,11 @@ form.addEventListener('submit', async event => {
     reminders: reminderChoice(reminders.value),
   };
   save.disabled = true;
-  const context = editing ? { original: editing.details, scope: taskEditor.scope() } : undefined;
+  const context = editing ? {
+    original: editing.details,
+    originalEarlyAlert: editing.extra.earlyAlert ?? null,
+    scope: taskEditor.scope(),
+  } : undefined;
   const saved = await mutate(editorError, () => api.save(editing?.id ?? null, draft, extra, context));
   save.disabled = false;
   if (saved) {

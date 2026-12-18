@@ -54,7 +54,14 @@ pub struct Draft {
 #[serde(deny_unknown_fields)]
 pub struct EditContext {
     original: Draft,
+    #[serde(default, rename = "originalEarlyAlert", deserialize_with = "original_early_alert")]
+    original_early_alert: Option<Option<EarlyAlert>>,
     scope: EditScope,
+}
+
+// Older editors omit the baseline. Explicit null means the editor opened with no alert.
+fn original_early_alert<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<EarlyAlert>>, D::Error> {
+    Option::<EarlyAlert>::deserialize(deserializer).map(Some)
 }
 
 // Preserve concurrent changes to untouched fields, treating date and time as one value.
@@ -448,6 +455,9 @@ impl Store {
             let previous = item.clone();
             if let Some(context) = &context {
                 details.merge_edit(&context.original, &item.details)?;
+                if let (Some(original), Some(edited)) = (&context.original_early_alert, &mut extra) {
+                    merge_field(original, &item.extra.early_alert, &mut edited.early_alert)?;
+                }
             }
             if let Some(ref mut source) = item.apple {
                 if source.details.missing_review.is_some() {

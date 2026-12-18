@@ -896,7 +896,7 @@ fn stale_editor_merges_untouched_fields_and_rejects_competing_writes() {
     let original = row.details.clone();
     let id = row.id;
     let extra = row.visible_extra();
-    let context = || Some(EditContext { original: original.clone(), scope: EditScope::ThisAndFuture });
+    let context = || Some(EditContext { original: original.clone(), original_early_alert: None, scope: EditScope::ThisAndFuture });
     phone.title = "From phone".into();
     phone.due_time = Some(clock(0, 0, 0));
     store.apply_sync(writeback_snapshot(source, 2, vec![phone.clone()]), now()).unwrap();
@@ -1159,6 +1159,36 @@ mod move_tests {
             let repeat = store.apply_sync(delivery(a, 4, Some(reminder())), now()).unwrap();
             assert_eq!((repeat.updated, repeat.added, repeat.unchanged), (0, 0, 2));
         }
+    }
+
+    #[test]
+    fn title_only_save_preserves_alert_transferred_while_destination_editor_was_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+        store.apply_sync(delivery(b, 1, None), now()).unwrap();
+        customize(&mut store, a, "Math", ReminderChoice::None, Some(EARLY));
+        store.apply_sync(delivery(b, 2, Some(reminder())), now()).unwrap();
+
+        let dest = event_row(&store, b);
+        let (id, mut draft, extra) = (dest.id, dest.details.clone(), dest.visible_extra());
+        assert_eq!(extra.early_alert, None);
+        let context = serde_json::from_value(serde_json::json!({
+            "original": draft, "originalEarlyAlert": extra.early_alert, "scope": "thisAndFuture"
+        })).unwrap();
+        store.apply_sync(delivery(a, 2, None), now()).unwrap();
+        assert_eq!(event_row(&store, b).extra.early_alert, Some(EARLY));
+        draft.title = "New title".into();
+        store.save_edit(Some(id), draft, Some(extra), Some(context), now()).unwrap();
+
+        let store = Store::open(path).unwrap();
+        let saved = event_row(&store, b);
+        assert_eq!(saved.details.title, "New title");
+        assert_eq!(saved.details.course, "Math");
+        assert_eq!(saved.details.reminders, ReminderChoice::None);
+        assert_eq!(saved.extra.early_alert, Some(EARLY));
     }
 
     #[test]

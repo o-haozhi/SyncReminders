@@ -496,7 +496,9 @@ function decodeSyncSettings(raw: unknown): SyncSettings {
 
 export const api = {
   snapshot: async () => decodeSnapshot(await invoke('snapshot')),
-  save: async (id: string | null, details: Draft, extra?: TaskDetails, context?: { original: Draft; scope: EditScope }) =>
+  save: async (id: string | null, details: Draft, extra?: TaskDetails, context?: {
+    original: Draft; originalEarlyAlert: EarlyAlert | null; scope: EditScope;
+  }) =>
     decodeSnapshot(await invoke('save', { id, details, extra, context })),
   organize: async (action: OrganizerAction) => decodeSnapshot(await invoke('organize', { action })),
   setSubmitted: async (id: string, submitted: boolean) => decodeSnapshot(await invoke('set_submitted', { id, submitted })),

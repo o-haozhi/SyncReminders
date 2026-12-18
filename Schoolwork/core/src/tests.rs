@@ -322,6 +322,38 @@ fn old_completion_never_removes_a_later_successor() {
 }
 
 #[test]
+fn early_alert_edits_merge_against_the_value_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("store.json")).unwrap();
+    let now = local_now();
+    let details = draft("Lab", "2090-01-01", None);
+    let hours = |amount| Some(EarlyAlert { amount, unit: EarlyUnit::Hours });
+    let extra = |early_alert| AssignmentExtra { early_alert, ..Default::default() };
+    store.save_with_extra(None, details.clone(), extra(hours(1)), now).unwrap();
+    let id = Some(store.data.assignments[0].id);
+    let context = |original: Option<EarlyAlert>| Some(serde_json::from_value(serde_json::json!({
+        "original": details, "originalEarlyAlert": original, "scope": "thisAndFuture"
+    })).unwrap());
+
+    store.save_edit(id, details.clone(), Some(extra(hours(2))), context(hours(1)), now).unwrap();
+    assert_eq!(store.data.assignments[0].extra.early_alert, hours(2));
+    store.save_edit(id, details.clone(), Some(extra(hours(1))), context(hours(1)), now).unwrap();
+    assert_eq!(store.data.assignments[0].extra.early_alert, hours(2));
+    let error = store.save_edit(id, details.clone(), Some(extra(None)), context(hours(1)), now).unwrap_err();
+    assert!(error.contains("changed while you were editing"));
+    assert_eq!(store.data.assignments[0].extra.early_alert, hours(2));
+    store.save_edit(id, details.clone(), Some(extra(None)), context(hours(2)), now).unwrap();
+    assert_eq!(store.data.assignments[0].extra.early_alert, None);
+
+    let legacy: EditContext = serde_json::from_value(serde_json::json!({
+        "original": details, "scope": "thisAndFuture"
+    })).unwrap();
+    assert_eq!(legacy.original_early_alert, None);
+    store.save_edit(id, details, Some(extra(hours(3))), Some(legacy), now).unwrap();
+    assert_eq!(store.data.assignments[0].extra.early_alert, hours(3));
+}
+
+#[test]
 fn occurrence_override_restores_schedule_and_defaults_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.json");
@@ -334,7 +366,7 @@ fn occurrence_override_restores_schedule_and_defaults_after_restart() {
     let mut single = extra;
     single.notes = "This week".into();
     let changed = draft("Just once", "2090-01-03", Some(clock(9, 0, 0)));
-    let context = EditContext { original, scope: EditScope::ThisOccurrence };
+    let context = EditContext { original, original_early_alert: Some(None), scope: EditScope::ThisOccurrence };
     store.save_edit(Some(first), changed, Some(single), Some(context), local_now()).unwrap();
     let mut store = Store::open(path).unwrap();
     store.set_submitted(first, true).unwrap();
@@ -342,7 +374,7 @@ fn occurrence_override_restores_schedule_and_defaults_after_restart() {
     assert_eq!(successor.details, draft("Weekly", "2090-01-08", Some(clock(10, 0, 0))));
     assert_eq!(successor.extra.notes, "Regular");
     let second = successor.id;
-    let context = EditContext { original: successor.details.clone(), scope: EditScope::ThisAndFuture };
+    let context = EditContext { original: successor.details.clone(), original_early_alert: Some(None), scope: EditScope::ThisAndFuture };
     let changed = draft("New schedule", "2090-01-09", None);
     store.save_edit(Some(second), changed, None, Some(context), local_now()).unwrap();
     store.set_submitted(second, true).unwrap();
