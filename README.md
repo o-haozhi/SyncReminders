@@ -1,6 +1,6 @@
 # SyncReminders & Schoolwork
 
-Sync **Apple Reminders** on iPhone with **Schoolwork** on Windows over local Wi-Fi. One tap sends the paired list to the PC. Enabling **Two-Way Sync (Beta)** also lets the companion apply pending PC edits to that list.
+Sync **Apple Reminders** on iPhone with **Schoolwork** on Windows over local Wi-Fi. One tap sends all paired lists to one PC. Choose **Two-Way Sync (Beta)** separately for each writable list. For example, send Schoolwork edits both ways, keep Personal one-way and leave a third list private.
 
 ---
 
@@ -22,7 +22,7 @@ Built with SwiftUI and targeted for iOS 16.0+, the companion app provides a stre
 - **EventKit write-back** saves title, deadline and completion edits to existing non-recurring reminders in the opted-in writable list. The companion checks the current phone value before saving each field and reports confirmed and outstanding edits.
 - **QR Code Pairing**: Scan the QR in Schoolwork to exchange a five-minute, single-use code for a revocable sync credential. The companion trusts the receiver certificate from the QR.
 - **Secure Keychain Storage**: Pairing tokens and receiver endpoints are encrypted and stored in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
-- **List Switcher**: Easily switch between available Reminders lists or configure dedicated lists.
+- **Paired lists** show each list’s mode, latest attempt and last successful delivery. Retry one list without resending the others.
 - **EventKit Diagnostic Probe**: Inspect reminder identifiers, due dates, notes, priorities, and export text. Tags shown in the probe are extracted from reminder notes. Identifier stability and all-day versus explicit midnight handling still need real-device verification.
 
 ### Project Structure
@@ -68,12 +68,12 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 ## 🔒 Security & Data Invariants
 
-1. **Local Transport**: The companion sends reminder snapshots directly to Schoolwork over local Wi-Fi. The companion validates HTTPS against the receiver certificate supplied during pairing. Generate a fresh QR to upgrade an older pairing or reconnect after the PC receiver identity changes.
+1. **Local Transport**: The companion sends reminder snapshots directly to Schoolwork over local Wi-Fi. The companion validates HTTPS against the receiver certificate supplied during pairing. All lists must use the same PC address, port and certificate.
 2. **Authoritative Ownership**:
    - One-way lists follow the iPhone snapshot. For two-way lists, Windows keeps each pending edit until the phone value agrees. If both devices change the same field, the Windows reminder shows both values. Choose **Use iPhone** to accept the phone value or **Keep PC** to send the PC value on the next eligible sync. Other fields and reminders continue syncing. If an edited reminder disappears from the paired list, Windows offers **Keep PC-only copy** and **Discard PC edits**. Keeping it preserves your edits, notes and alert settings as an independent task. A replacement with a different phone ID syncs separately. If the original returns before you choose, Windows reconciles it with the existing task.
-   - Schoolwork on PC preserves local-only fields (course/class, PC alert preferences, notes).
+   - When you move a reminder between paired lists in Apple Reminders, its PC class and custom alerts follow if both the reminder ID and creation time still match. A new identifier or a matching title alone cannot transfer them. Pending PC edits stay with the original list for missing-item review. Sync both lists after a move. If the destination syncs first, it waits for the original list to confirm the move before applying settings or firing alerts. If the original syncs first, it keeps up to 5,000 sets of preferences until a match, revocation or the next successful snapshot from every eligible destination. A failed upload does not consume that opportunity.
    - PC-created reminders and unselected lists are never overwritten or deleted by sync.
-3. **Empty Snapshot Protection**: The receiver rejects empty snapshots with HTTP 409 (empty_list_unverified). Deleting the last reminder from an Apple list leaves its existing Windows copy intact.
+3. **Empty Snapshot Protection**: The receiver rejects empty snapshots with HTTP 409 (empty_list_unverified). Deleting or moving the last reminder leaves the previous Windows copy intact. Check the list on iPhone and retry when it contains an item. A verified nonempty sync can still remove other deleted reminders from Windows.
 
 ---
 
@@ -81,7 +81,9 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 **Upgrading an existing installation**
 
-Quit Schoolwork from the tray and back up your Windows profile first. Update Windows before installing the new iPhone companion. Windows accepts both export formats. The updated companion sends a versioned export so multiline notes can contain field names and row separators. Older receivers reject this format.
+Quit Schoolwork from the tray and back up your Windows profile first. Update Schoolwork before installing the new iPhone companion. Install over the existing app using the same signing identity and bundle ID. A valid single pairing upgrades in place, including consent and the last receipt. If prompted, tap **Verify List** and select the original list before syncing. Check consent again after verification. Windows accepts both export formats. The updated companion sends a versioned export so multiline notes can contain field names and row separators. Older receivers reject this format.
+
+**Rolling back** requires keeping the newer Windows profile separately and restoring the previous build with its matching backup. An older companion may require a fresh QR for one list. Never export Keychain credentials. Restoring a PC backup cannot undo changes already saved to Apple Reminders.
 
 New recurring reminders can store information about single-occurrence edits and undo. Keep your backup if you need to return to an older Windows build. Schoolwork blocks undo for earlier series completions when it cannot verify whether the next reminder has been edited.
 
@@ -103,6 +105,15 @@ The helper prints the temporary project directory and runs `xtool dev build` the
 
 Use `python3 scripts/build-xtool.py --prepare-only` to inspect the copy without building. Each run creates a fresh directory. Keep the printed path to inspect the output or run further xtool commands there. Rerun the helper after editing the source. Building alone does not install the app on your phone.
 
+To install, make your unlocked iPhone available to xtool in Linux or WSL. In the same shell, replace the example path below with the exact **Temporary project** path printed above. Run [xtool’s build and install command](https://xtool.sh/tutorials/xtool/first-app/) from that copy and follow the device and signing prompts.
+
+```bash
+cd /tmp/SyncReminders-EXAMPLE
+xtool dev
+```
+
+Use the latest copy each time. If the phone installs a second app, the original pairing has not been tested for migration.
+
 ### 2. Running Schoolwork on Windows
 1. Install Node.js, Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and WebView2.
 2. From the `Schoolwork/` directory, build the assets and standalone release binary:
@@ -113,14 +124,30 @@ Use `python3 scripts/build-xtool.py --prepare-only` to inspect the copy without 
    ```
 3. Run the resulting executable from `src-tauri\target\release\schoolwork.exe`.
 
-### 3. Pairing and Syncing
-1. In Schoolwork on PC, open **iPhone Sync** (`#sync-dialog`).
-2. Enable sync, enter the exact Reminders list name, and choose **Generate pairing QR**.
-3. In **SyncReminders**, tap **Settings** → **Scan Pairing QR Code** and point the camera at the PC screen. If camera scanning is unavailable, paste the pairing data into **Enter Pairing Data**. Keep that data private.
-4. Tap **Sync Now** to perform your first synchronization.
+### 3. Connect lists and sync
 
-## Verification Status
+1. Keep the PC awake with Schoolwork running on the same Wi-Fi as your iPhone. In **iPhone Sync**, enable sync. Under **Pair a list**, enter the exact Apple Reminders list name and choose **Generate pairing QR**.
+2. On iPhone, tap **Pair First List** or **Add List**, then **Scan Pairing QR Code**. You can also paste the private pairing data and tap **Review Pairing**. Verify the PC and list. If names repeat, choose the correct account and list before tapping **Pair List**.
+3. Repeat with a fresh QR for each additional list. Use distinct names, including differences beyond capitalization. Each Apple list can be connected only once. Newly paired lists start one-way.
+4. Turn on **Two-Way Sync (Beta)** only for lists where you want PC edits. Read-only lists and recurring reminders cannot receive edits. Turning it off stops further writes and leaves outstanding PC work available for review. A save that already reached Reminders stays on your phone.
+5. Tap **Sync Now** and keep the app open. Lists run in the order shown. **Sync This List** runs just one. Check the current result separately from **Last success**. On Windows, **iPhone Sync** shows the mode, pending work and last receipt known to the PC.
 
-- The Windows x64 release build, strict TypeScript check and Vite production bundle passed.
-- All 53 Rust core tests and 12 sync-server tests passed. Coverage includes concurrent edits, recurring reminders, alert rescheduling, pairing revocation and HTTPS delivery of both export formats.
-- The updated iPhone export still needs an Xcode build and real-device verification. Windows loopback tests use simulated companion requests.
+### 4. Recover a partial sync
+
+- **One list failed** — Successful lists keep their results. Restore the original list or resolve the reported problem, pull down to refresh on iPhone and tap **Retry This List**. If a list became read-only, turn off two-way sync for it first.
+- **Needs review** — Check the affected reminder in Schoolwork. If the phone saved an edit before the connection dropped, retry to reconcile it. Review conflicts before choosing which changes to keep.
+- **Skipped** — Check full Reminders access, Local Network access, Wi-Fi, PC availability and the Windows sync switch. Retry each skipped list individually, or use **Sync Now** for all. A failure before delivery may be visible only on iPhone.
+- **Expired or revoked pairing** — Generate a fresh QR for the exact existing name. In the list’s menu, choose **Re-pair List**, scan, then choose **Review Replacement** and **Replace Pairing**. This resets only that list to one-way. If interrupted, start again with a new QR. A redeemed code can invalidate the old credential even if the reply was lost.
+- **Unexpected PC address or certificate** — Stop and verify the change directly on your PC. Restore the original receiver if possible. To switch intentionally, revoke the old pairings on Windows where available, remove all saved connections on iPhone, then pair each list again using fresh codes from the trusted PC.
+
+### 5. Disconnect a list
+
+On iPhone, open the list’s menu and choose **Remove Pairing** to forget only that connection. Removing it offline leaves its Windows credential valid. To invalidate the credential, open **iPhone Sync** in Schoolwork and choose **Revoke pairing** for that list. Windows keeps the existing rows read-only. Neither action deletes Apple reminders.
+
+## Windows and companion regression checks
+
+On Windows, build the standalone release as described above and quit Schoolwork from the tray. Run `node scripts/test_windows_sync.mjs` from the repository root with Node.js 22.4 or later and WebView2 installed. The test launches the release with an isolated temporary profile, checks the tray and visible window, and sends synthetic reminders to a loopback HTTPS receiver. It checks pairing, moves in both orders, pending edits, lost confirmations, list-specific revocation and replacement, and the two supported window sizes. It never connects to your phone.
+
+From the repository root run `python3 scripts/test_companion.py -v` (Windows with Python installed can use `py -3 scripts/test_companion.py -v`). This checks the temporary project copy and simulates an xtool build failure. With `swiftc` on PATH it also runs the Swift pairing, coordinator and writeback logic with simulated storage, calendars and network responses. Without a compiler that check reports a skip.
+
+Use disposable reminders and a backed-up profile for device verification. Check the in-place upgrade, a two-list repeat sync, an unselected list, a genuinely read-only list, opt-out during sync and a lost confirmation after a real EventKit save. Repeat with a newer phone edit before retrying. The command-line tests cannot verify device permissions, Keychain access, signing, real saves or log privacy.
