@@ -223,7 +223,11 @@ try {
       id: item.id,
       details: { ...item.details, ...changed },
       extra: { ...item.extra, ...extra },
-      context: { original: item.details, scope: 'thisAndFuture' },
+      context: {
+        original: item.details,
+        originalEarlyAlert: item.extra.earlyAlert ?? null,
+        scope: 'thisAndFuture',
+      },
     });
   const lab = reminder('lab', 'Move me', 23, { note, midnight: true });
   const ca = reminder('control-a', 'Same', 25),
@@ -379,6 +383,85 @@ try {
   console.log(
     'PASS replacement invalidates only the previous token and resets consent before the next sync.',
   );
+
+  await click('close-sync');
+  await evaluate('', 'Emulation.clearDeviceMetricsOverride', {});
+  await click('tile-all');
+  // Reuse C as the origin because A was revoked in the preceding checks.
+  const transfer = reminder('transfer', 'Transfer settings', 38);
+  const custom = { amount: 37, unit: 'minutes' };
+  const checkTransfer = (item, alert) => {
+    assert.ok(item, 'Missing transferred reminder');
+    assert.equal(item.details.course, 'Physics');
+    assert.equal(item.details.reminders, 'none');
+    assert.deepEqual(item.extra.earlyAlert ?? null, alert);
+  };
+  await send(c, [replacement, transfer]);
+  await save(
+    await getItem(c, transfer.title),
+    { course: 'Physics', reminders: 'none' },
+    { earlyAlert: custom },
+  );
+  await send(b, [cb, lab]);
+  assert.equal((await getItem(b, cb.title)).apple.editable, true);
+  await invoke('revoke_source', { id: b.id });
+  const repaired = await pair(b.name);
+  assert.equal(repaired.id, b.id);
+  assert.equal((await ticket(b)).status, 401);
+  assert.equal((await status(repaired)).twoWay, false);
+  assert.equal((await getItem(repaired, cb.title)).apple.editable, false);
+  // P6-01: departure must precede the first snapshot from the new pairing.
+  await send(c, [replacement]);
+  assert.equal(await getItem(c, transfer.title), undefined);
+  const arrival = await send(repaired, [cb, lab, transfer], false);
+  assert.equal(arrival.edits.length, 0);
+  const transferred = await getItem(repaired, transfer.title);
+  checkTransfer(transferred, custom);
+  assert.equal(transferred.apple.editable, false);
+  console.log('PASS departure before first re-paired snapshot preserves PC settings and resets consent.');
+
+  // P6-02: reverse the move, opening the editable copy while both lists still contain it.
+  const openTransfer = async (title) => {
+    const selector = `button[aria-label="Edit ${title}"]`;
+    const button = 'document.querySelector(' + JSON.stringify(selector) + ')';
+    assert.ok(await until(() => evaluate(button + ' !== null')), 'No edit button for ' + title);
+    await evaluate(button + '.click()');
+    assert.ok(await evaluate(get('editor') + '.open'));
+    assert.equal(await evaluate(get('title') + '.value'), title);
+  };
+  const submitTransfer = async () => {
+    await click('save');
+    assert.ok(await until(() => evaluate('!' + get('editor') + '.open')), 'Editor did not save');
+  };
+  await send(c, [replacement, transfer]);
+  assert.ok(
+    await until(() => evaluate(
+      `Array.from(document.querySelectorAll('.task-title')).filter(
+        el => el.textContent === ${JSON.stringify(transfer.title)}
+      ).length === 2`,
+    )),
+    'Both copies must be visible before editing the destination',
+  );
+  await openTransfer(transfer.title);
+  assert.equal(await evaluate(get('early-alert-toggle') + '.value'), 'none');
+  await send(repaired, [cb, lab], false);
+  checkTransfer(await getItem(c, transfer.title), custom);
+  assert.ok(await evaluate(get('editor') + '.open'));
+  assert.equal(await evaluate(get('early-alert-toggle') + '.value'), 'none');
+  const renamed = 'Transfer renamed';
+  await evaluate(get('title') + '.value = ' + JSON.stringify(renamed));
+  await submitTransfer();
+  checkTransfer(await getItem(c, renamed), custom);
+  await openTransfer(renamed);
+  assert.equal(await evaluate(get('early-alert-toggle') + '.value'), 'custom');
+  await evaluate(`{
+    const select = ${get('early-alert-toggle')};
+    select.value = 'none';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }`);
+  await submitTransfer();
+  checkTransfer(await getItem(c, renamed), null);
+  console.log('PASS title-only save in a stale editor preserves the transferred alert until explicitly cleared.');
 } finally {
   socket?.close();
   if (child.exitCode === null) {
