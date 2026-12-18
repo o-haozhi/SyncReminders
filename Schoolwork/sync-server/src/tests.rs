@@ -348,3 +348,84 @@ fn native_quoted_notes_and_same_second_ids_round_trip_over_https() {
         assert_eq!(item["apple"]["flagged"], false);
     }
 }
+
+#[test]
+fn failed_consent_reset_does_not_rotate_existing_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::open(dir.path()).unwrap();
+    let first = service.pair(LIST).unwrap();
+    let id = first.source_id;
+    let guarded = service.with_replacement_guard(move |source| {
+        assert_eq!(source, id);
+        Err("Cannot save".into())
+    });
+    assert!(guarded.pair(LIST).is_err());
+    let body = serde_json::to_vec(&json!({
+        "list_name": LIST, "pairing_token": first.pairing_token,
+    })).unwrap();
+    assert!(service.ticket(&body).is_ok());
+    assert!(guarded.pair("Personal").is_ok());
+    assert_eq!(service.pair(LIST).unwrap().source_id, id);
+    assert!(service.ticket(&body).is_err());
+}
+
+#[test]
+fn pending_approval_requires_original_active_delivery_even_after_repairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::open(dir.path()).unwrap();
+    let a = service.pair(LIST).unwrap();
+    let ticket = service.ticket(&serde_json::to_vec(&json!({
+        "list_name": LIST, "pairing_token": a.pairing_token,
+    })).unwrap()).unwrap();
+    let b = service.pair("Personal").unwrap();
+    let approve = |id| service.with_pending_delivery(id, ticket["delivery_id"].as_str().unwrap(), |active| {
+        assert!(service.inner.registry.try_lock().is_err());
+        Ok(active.clone())
+    });
+    assert_eq!(approve(a.source_id).unwrap(), HashSet::from([a.source_id, b.source_id]));
+    assert!(approve(b.source_id).is_err());
+    service.revoke(a.source_id).unwrap();
+    assert!(approve(a.source_id).is_err());
+    assert_eq!(service.pair(LIST).unwrap().source_id, a.source_id);
+    assert!(approve(a.source_id).is_err());
+}
+
+#[test]
+fn direct_qr_replacement_invalidates_the_review_even_when_the_source_id_stays_the_same() {
+    let folder = tempfile::tempdir().unwrap();
+    let service = Service::open(folder.path()).unwrap();
+    let first = service.pair(LIST).unwrap();
+    let id = first.source_id;
+    let resets = Arc::new(Mutex::new(Vec::new()));
+    let recorded = resets.clone();
+    let guarded = service.with_replacement_guard(move |source| {
+        recorded.lock().unwrap().push(source);
+        Ok(())
+    });
+    let (listener, client) = start(&guarded, folder.path(), Arc::new(|_| panic!("No snapshot expected")));
+    let ticket = |token: &str| {
+        request(&listener, &client, "/v1/sync-ticket", json!({ "list_name": LIST, "pairing_token": token }))
+    };
+    let (status, prior) = ticket(&first.pairing_token);
+    assert_eq!(status, 200);
+    let approve = |receipt: &Value| service.with_pending_delivery(
+        id, receipt["delivery_id"].as_str().unwrap(), |_| Ok(())
+    );
+    let code = service.issue_pairing_code(LIST).unwrap();
+    let redeem = |value: &str| request(
+        &listener, &client, "/v1/pair", json!({ "list_name": LIST, "code": value })
+    );
+    assert_eq!(redeem("invalid").0, 409);
+    assert!(resets.lock().unwrap().is_empty());
+    assert!(approve(&prior).is_ok());
+    let (status, replacement) = redeem(&code);
+    assert_eq!(status, 200);
+    assert_eq!(redeem(&code).0, 409);
+    assert_eq!(*resets.lock().unwrap(), vec![id]);
+    assert_eq!(ticket(&first.pairing_token).0, 401);
+    assert!(approve(&prior).is_err());
+    let (status, current) = ticket(replacement["pairing_token"].as_str().unwrap());
+    assert_eq!(status, 200);
+    assert!(approve(&current).is_ok());
+    assert!(approve(&prior).is_err());
+}

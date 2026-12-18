@@ -186,9 +186,19 @@ fn current_address(configuration: &Configuration) -> Result<Ipv4Addr, String> {
     Err("The selected Wi-Fi address is unavailable. Check the network or update Settings.".into())
 }
 
+fn pairing_service(app: &AppHandle, service: &Service) -> Service {
+    let handle = app.clone();
+    service.with_replacement_guard(move |id| {
+        handle.state::<Assignments>().write(|store| store.reset_pairing_consent(id))?;
+        handle.state::<SyncState>().pending()?.remove(&id);
+        after_change(&handle);
+        Ok(())
+    })
+}
+
 fn begin_listener(app: &AppHandle, service: &Service, target: SocketAddrV4, hostname: &str) -> Result<Listener, String> {
     let handle = app.clone();
-    service.start(target, hostname, Arc::new(move |batch| apply_from_phone(&handle, batch)))
+    pairing_service(app, service).start(target, hostname, Arc::new(move |batch| apply_from_phone(&handle, batch)))
 }
 
 fn apply_from_phone(app: &AppHandle, batch: SyncBatch) -> Result<SyncReceipt, String> {
@@ -210,6 +220,7 @@ fn apply_from_phone(app: &AppHandle, batch: SyncBatch) -> Result<SyncReceipt, St
         if pending.get(&batch.source_id).is_some_and(|current| current.batch.sequence <= batch.sequence) {
             pending.remove(&batch.source_id);
         }
+        drop(pending);
         after_change(app);
     }
     result
@@ -336,8 +347,8 @@ pub(crate) fn configure_sync(app: AppHandle, enabled: bool, hostname: String, ad
 }
 
 #[tauri::command]
-pub(crate) fn pair_source(state: State<'_, SyncState>, name: String) -> Result<Pair, String> {
-    let pair = state.service()?.pair(name.trim())?;
+pub(crate) fn pair_source(app: AppHandle, state: State<'_, SyncState>, name: String) -> Result<Pair, String> {
+    let pair = pairing_service(&app, state.service()?).pair(name.trim())?;
     Ok(Pair { id: pair.source_id, name: pair.list_name, token: pair.pairing_token })
 }
 
@@ -375,24 +386,25 @@ pub(crate) fn revoke_source(app: AppHandle, state: State<'_, SyncState>, id: Uui
 pub(crate) fn accept_sync_links(app: AppHandle, id: Uuid, delivery_id: String, revision: Uuid) -> Result<(), String> {
     let state = app.state::<SyncState>();
     let assignments = app.state::<Assignments>();
-    assignments.write(|store| {
-        let pending = state.pending()?;
-        let entry = pending.get(&id).ok_or("Run the iPhone Shortcut again to refresh this review.")?;
-        if entry.preview.delivery_id != delivery_id || entry.preview.revision != revision {
-            return Err("This review changed. Review the latest matches before approving.".into());
-        }
-        store.approve_sync_links(&entry.batch, revision, local_now()).map_err(|error| {
-            if error == "link_preview_stale" {
-                "Your assignments changed since this review. Run the Shortcut again to refresh it.".into()
-            } else {
-                error
+    state.service()?.with_pending_delivery(id, &delivery_id, |active| {
+        assignments.write(|store| {
+            store.restrict_pairings(active)?;
+            let mut pending = state.pending()?;
+            let entry = pending.get(&id).ok_or("Sync again from the iPhone app or Shortcut to refresh this review.")?;
+            if entry.preview.delivery_id != delivery_id || entry.preview.revision != revision {
+                return Err("This review changed. Review the latest matches before approving.".into());
             }
+            store.approve_sync_links(&entry.batch, revision, local_now()).map_err(|error| {
+                if error == "link_preview_stale" {
+                    "Your assignments changed. Sync again from the iPhone app or Shortcut to refresh this review.".into()
+                } else {
+                    error
+                }
+            })?;
+            pending.remove(&id);
+            Ok(())
         })
     })?;
-    let mut pending = state.pending()?;
-    if pending.get(&id).is_some_and(|entry| entry.batch.delivery_id == delivery_id) {
-        pending.remove(&id);
-    }
     after_change(&app);
     Ok(())
 }

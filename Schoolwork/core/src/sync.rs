@@ -369,6 +369,21 @@ impl Store {
         self.disable_pairings(|id| !active.contains(&id))
     }
 
+    /// A new credential must opt in independently. Keep the calendar binding,
+    /// pending operations and last receipt for this same list.
+    pub fn reset_pairing_consent(&mut self, id: Uuid) -> Result<(), String> {
+        if !self.data.sync_sources.iter().any(|s| s.status.source_id == id && s.two_way) {
+            return Ok(());
+        }
+        let mut next = self.data.clone();
+        for source in &mut next.sync_sources {
+            if source.status.source_id == id {
+                source.two_way = false;
+            }
+        }
+        self.commit(next)
+    }
+
     pub fn revoke_pairing(&mut self, revoked: Uuid) -> Result<(), String> {
         self.disable_pairings(|id| id == revoked)
     }
@@ -546,6 +561,7 @@ impl Store {
                     if source.details.missing_review.is_none() {
                         source.details.conflicts = FieldConflicts::default();
                         source.details.missing_review = Some(Uuid::new_v4());
+                        invalidate_startup.push(stored.id);
                         receipt.updated += 1;
                     }
                     return true;

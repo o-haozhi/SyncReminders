@@ -161,6 +161,11 @@ impl Assignment {
         }
     }
 
+    // A missing row is retained only so the user can review unsynced edits.
+    fn alerts_paused(&self) -> bool {
+        self.apple.as_ref().is_some_and(|apple| apple.details.missing_review.is_some())
+    }
+
     fn schedule(&self) -> Vec<(Slot, NaiveDateTime)> {
         let Some(deadline) = self.details.deadline() else { return Vec::new(); };
         let date = deadline.date();
@@ -380,6 +385,7 @@ impl Store {
 
     pub fn check_on_launch(&mut self, now: NaiveDateTime) {
         self.startup_pending = self.data.assignments.iter()
+            .filter(|item| !item.alerts_paused())
             .filter(|item| {
                 item.in_reminder_period(now)
                     || (item.details.reminders != ReminderChoice::None && item.status(now) == Status::Overdue)
@@ -392,6 +398,7 @@ impl Store {
         let mut ordered: Vec<_> = self.data.assignments.iter().collect();
         ordered.sort_by_key(|item| (item.details.due_date.is_none(), item.details.deadline(), item.details.title.to_lowercase(), item.id));
         let notices = ordered.iter().filter_map(|item| {
+            if item.alerts_paused() { return None; }
             let slots = item.due(now);
             let startup = self.startup_pending.contains(&item.id);
             if slots.is_empty() && !startup {
@@ -417,7 +424,7 @@ impl Store {
     }
 
     pub fn has_due(&self, now: NaiveDateTime) -> bool {
-        !self.startup_pending.is_empty() || self.data.assignments.iter().any(|item| !item.due(now).is_empty())
+        !self.startup_pending.is_empty() || self.data.assignments.iter().any(|item| !item.alerts_paused() && !item.due(now).is_empty())
     }
 
     pub fn save(&mut self, id: Option<Uuid>, details: Draft, now: NaiveDateTime) -> Result<(), String> {
