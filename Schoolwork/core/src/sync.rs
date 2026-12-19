@@ -932,7 +932,9 @@ impl Store {
         }
         moves::reconcile(&self.data, &self.active_pairings, &mut next, batch, now, &mut invalidate_startup);
         next.organizer.apply_apple_list(batch.source_id, &batch.list_name)?;
-        if batch.writeback && batch.two_way && batch.outcomes.is_none() {
+        // A desktop link approval commits a held snapshot after the phone request
+        // has ended. Only a live response can issue pending edits to the phone.
+        if approved_revision.is_none() && batch.writeback && batch.two_way && batch.outcomes.is_none() {
             if let Some(calendar_id) = &batch.calendar_id {
                 receipt.edits = next.assignments.iter_mut().filter_map(|row| {
                     let apple = row.apple.as_mut()?;

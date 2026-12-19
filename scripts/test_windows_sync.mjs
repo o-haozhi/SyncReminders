@@ -496,12 +496,26 @@ try {
   const stale = await requestLink();
   await save(beforeReview, { course: 'Art' });
   await assert.rejects(invoke('accept_sync_links', stale), /assignments changed/);
+  // Leave an independent PC change pending while the other row needs link approval.
+  const controlBefore = await getItem(audit, anchor.title);
+  const newTitle = 'Control revised';
+  await save(controlBefore, { title: newTitle });
   const current = await requestLink();
   assert.equal((await send(newD, [cc, hold], false)).unchanged, 2);
   await invoke('accept_sync_links', current);
   assert.equal((await getItem(audit, originalRow.title)).id, beforeReview.id);
   assert.equal((await getItem(audit, originalRow.title)).details.course, 'Art');
   console.log('PASS approval survives another list delivery and rejects same-list changes.');
+
+  // P6-11: undo the unsent PC edit. The phone later adopts the same new title.
+  await save(await getItem(audit, newTitle), { title: anchor.title });
+  assert.equal((await status(audit)).pendingCount, 0);
+  anchor.title = newTitle;
+  const afterUndo = await send(audit, [anchor, linkedRow]);
+  assert.deepEqual(afterUndo.edits, []);
+  assert.equal(afterUndo.conflicts, 0);
+  assert.equal((await getItem(audit, newTitle)).id, controlBefore.id);
+  console.log('PASS desktop link approval leaves an unrelated edit unsent and its undo preserves a later phone change.');
 
   await click('open-sync');
   const available = id => until(() => evaluate(get(id) + '?.disabled === false'));

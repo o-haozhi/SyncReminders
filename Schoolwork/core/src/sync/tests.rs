@@ -588,6 +588,84 @@ fn writeback_snapshot(source: Uuid, seq: u64, items: Vec<SyncItem>) -> SyncBatch
     delivery
 }
 
+// P6-11: a held snapshot is approved in the desktop dialog, after the phone
+// request has ended. Undoing an unsent change must leave the phone free to
+// adopt that same value independently, even across a Windows restart.
+fn check_desktop_approval_undo(change: impl FnOnce(&mut SyncItem)) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let mut lab = item("Lab", 0);
+    lab.external_id = Some("lab".into());
+    let mut other = item("Needs review", 1);
+    other.external_id = Some("old-id".into());
+    let mut control = item("Control", 2);
+    control.external_id = Some("control".into());
+    let snapshot = |seq, lab: &SyncItem, other: &SyncItem| {
+        writeback_snapshot(source, seq, vec![lab.clone(), other.clone(), control.clone()])
+    };
+    store.apply_sync(snapshot(1, &lab, &other), now()).unwrap();
+    let id = store.data.assignments[0].id;
+    let original = store.data.assignments[0].details.clone();
+    let control_id = store.data.assignments[2].id;
+    store.set_submitted(control_id, true).unwrap();
+
+    let mut revised = lab.clone();
+    change(&mut revised);
+    if revised.completed != lab.completed {
+        store.set_submitted(id, revised.completed).unwrap();
+    } else {
+        let mut draft = original.clone();
+        draft.title = revised.title.clone();
+        draft.due_date = revised.due_date;
+        draft.due_time = revised.due_time;
+        store.save(Some(id), draft, now()).unwrap();
+    }
+
+    other.external_id = Some("replacement-id".into());
+    let held = snapshot(2, &lab, &other);
+    assert_eq!(store.apply_sync(held.clone(), now()).unwrap_err(), "link_review_required");
+    let review = store.preview_sync_links(&held).unwrap();
+    let approved = store.approve_sync_links(&held, review.revision, now()).unwrap();
+
+    // Only the control should still have a pending edit after the undo.
+    if revised.completed != lab.completed {
+        store.set_submitted(id, lab.completed).unwrap();
+    } else {
+        store.save(Some(id), original, now()).unwrap();
+    }
+    drop(store);
+    let mut store = Store::open(path).unwrap();
+    let live = store.apply_sync(snapshot(3, &revised, &other), now()).unwrap();
+    assert_eq!(live.edits.len(), 1, "an undone edit would overwrite the phone");
+    assert_eq!(live.edits[0].external_id, "control");
+    assert!(live.edits[0].pending.completed.as_ref().unwrap().value);
+    assert_eq!(live.conflicts, 0);
+    let row = store.data.assignments.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.details.title, revised.title);
+    assert_eq!(row.details.due_date, revised.due_date);
+    assert_eq!(row.details.due_time, revised.due_time);
+    assert_eq!(row.submitted, revised.completed);
+    assert!(row.apple.as_ref().unwrap().pending.is_none());
+    assert!(approved.edits.is_empty());
+}
+
+#[test]
+fn desktop_approval_preserves_phone_title_after_pc_undo() {
+    check_desktop_approval_undo(|item| item.title = "Lab revised".into());
+}
+
+#[test]
+fn desktop_approval_preserves_phone_deadline_after_pc_undo() {
+    check_desktop_approval_undo(|item| item.due_time = Some(clock(17, 30, 0)));
+}
+
+#[test]
+fn desktop_approval_preserves_phone_completion_after_pc_undo() {
+    check_desktop_approval_undo(|item| item.completed = true);
+}
+
 #[test]
 fn missing_review_survives_restart_and_keeps_an_independent_pc_copy() {
     let folder = tempfile::tempdir().unwrap();
