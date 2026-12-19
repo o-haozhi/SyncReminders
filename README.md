@@ -81,7 +81,7 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 
 **Upgrading an existing installation**
 
-Quit Schoolwork from the tray and back up your Windows profile first. Update Schoolwork before installing the new iPhone companion. Install over the existing app using the same signing identity and bundle ID. Check that your existing pairing, two-way setting and last receipt carry over. If prompted, tap **Verify List** and select the original list before syncing. Check consent again after verification. Windows accepts both export formats. The updated companion sends a versioned export so multiline notes can contain field names and row separators. Older receivers reject this format.
+Quit Schoolwork from the tray and back up your Windows profile first. Update Schoolwork before installing the new iPhone companion. Install over the existing app using the same signing identity and bundle ID. Check that your existing pairing, two-way setting and last receipt carry over. If prompted, tap **Verify List** and select the original list before syncing. Check consent again after verification. Windows accepts both export formats. The updated companion sends a versioned export so multiline notes can contain field names and row separators. When Apple supplies no creation date, the companion marks it unknown. Windows can still update that reminder by its exact ID in the same list. It will leave PC settings behind if it cannot verify a move to another list. Update Windows first because earlier receivers may reject these reminders.
 
 **Rolling back** requires keeping the newer Windows profile separately and restoring the previous build with its matching backup. An older companion may require a fresh QR for one list. Never export Keychain credentials. Restoring a PC backup cannot undo changes already saved to Apple Reminders.
 
@@ -136,14 +136,17 @@ Use the latest copy each time. If the phone installs a second app, the original 
 
 - **Two-way sync is off for this session** — If the phone could not save your choice, keep the app open. Unlock your iPhone and pull down to refresh the list screen, even if the PC is offline. Check that the warning disappears and the switch stays off before closing the app. Otherwise, the old setting may return at launch.
 - **One list failed** — Successful lists keep their results. Restore the original list or resolve the reported problem, pull down to refresh on iPhone and tap **Retry This List**. If a list became read-only, turn off two-way sync for it first.
-- **Needs review** — Check the affected reminder in Schoolwork. If the phone saved an edit before the connection dropped, retry to reconcile it. Review conflicts before choosing which changes to keep.
+- **Needs review** — In Schoolwork, open **iPhone Sync** and choose **Review** for the affected list. The view includes completed reminders and ignores your usual filters. If the phone saved an edit before the connection dropped, retry to reconcile it. Review conflicts before choosing which changes to keep.
+- **Wrong calendar** — If the PC reports a mismatch, tap **Verify List** on iPhone. Check the account, color and list ID, then link the original list. Sync that list once in one-way mode. After success you can opt back into two-way sync. The PC retains the original calendar binding.
+- **Pair for Shortcut is disabled** — A list already linked to an Apple calendar requires the companion. Generate a fresh pairing QR for that list if you need to reconnect.
+- **Pairing registry unavailable** — Windows pauses syncing and retains paired rows as read-only. PC-created reminders remain usable. Restore access to the existing registry and reopen Schoolwork.
 - **Skipped** — Check full Reminders access, Local Network access, Wi-Fi, PC availability and the Windows sync switch. Retry each skipped list individually, or use **Sync Now** for all. A failure before delivery may be visible only on iPhone.
 - **Expired or revoked pairing** — Generate a fresh QR for the exact existing name. In the list’s menu, choose **Re-pair List**, scan, then choose **Review Replacement** and **Replace Pairing**. This resets only that list to one-way. If interrupted, start again with a new QR. A redeemed code can invalidate the old credential even if the reply was lost.
 - **Unexpected PC address or certificate** — Stop and verify the change directly on your PC. Restore the original receiver if possible. To switch intentionally, revoke the old pairings on Windows where available, remove all saved connections on iPhone, then pair each list again using fresh codes from the trusted PC.
 
 ### 5. Disconnect a list
 
-On iPhone, open the list’s menu and choose **Remove Pairing** to forget only that connection. Removing it offline leaves its Windows credential valid. To invalidate the credential, open **iPhone Sync** in Schoolwork and choose **Revoke pairing** for that list. Windows keeps the existing rows read-only. Neither action deletes Apple reminders.
+On iPhone, open the list’s menu and choose **Remove Pairing** to forget only that connection. Removing it offline leaves its Windows credential valid. To invalidate the credential, open **iPhone Sync** in Schoolwork and choose **Revoke pairing** for that list. Windows keeps the existing rows and pending decisions read-only until you pair the list again and sync it successfully. Neither action deletes Apple reminders.
 
 ## Windows and companion regression checks
 
