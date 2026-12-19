@@ -186,6 +186,7 @@ impl Data {
                 let r = rows[&c.origin];
                 let d = &r.details;
                 c.phase = Phase::Sent(AgreedState {
+                    notes: None, priority: None,
                     title: d.title.clone(),
                     due_date: d.due_date,
                     due_time: d.due_time,
@@ -263,6 +264,7 @@ impl Data {
                             created_at: item.created_at,
                             details: item.metadata(&b.list_name),
                             agreed: Some(AgreedState {
+                                notes: None, priority: None,
                                 title: item.title.clone(),
                                 due_date: item.due_date,
                                 due_time: item.due_time,
@@ -319,6 +321,7 @@ fn bind(row: &mut Assignment, base: &AgreedState, mut apple: AppleSource) -> Res
     let mut pc_due = (row.details.due_date, row.details.due_time);
     let mut phone_due = (phone.due_date, phone.due_time);
     let pending = PendingEdits {
+        notes: None, priority: None,
         title: merge(
             &mut row.details.title,
             &base.title,

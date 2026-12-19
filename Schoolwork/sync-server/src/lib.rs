@@ -34,6 +34,7 @@ type ReplacementGuard = Arc<dyn Fn(Uuid) -> Result<(), String> + Send + Sync>;
 #[derive(Clone)]
 pub struct Service {
     inner: Arc<Inner>,
+    field_review: bool,
     before_replace: Option<ReplacementGuard>,
 }
 
@@ -111,6 +112,8 @@ struct SyncRequest {
     #[serde(default)]
     writeback: bool,
     #[serde(default)]
+    field_capable: bool,
+    #[serde(default)]
     create_capable: bool,
     #[serde(default, deserialize_with = "create_results")]
     create_results: BTreeMap<Uuid, String>,
@@ -150,6 +153,10 @@ fn create_results<'de, D: serde::Deserializer<'de>>(input: D) -> Result<BTreeMap
 
 #[derive(Debug)]
 struct Reject(u16, &'static str);
+
+fn valid_identifier(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id && id.chars().count() <= 256 && !id.chars().any(char::is_control)
+}
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -223,13 +230,18 @@ impl Service {
         let folder = folder.as_ref().to_path_buf();
         fs::create_dir_all(&folder).map_err(|_| "Could not initialize iPhone Sync storage.")?;
         let registry = Registry::read(&folder.join("sources.json"))?;
-        Ok(Self { inner: Arc::new(Inner { folder, registry: Mutex::new(registry) }), before_replace: None })
+        Ok(Self { inner: Arc::new(Inner { folder, registry: Mutex::new(registry) }), before_replace: None, field_review: false })
+    }
+
+    /// Enable negotiated field writeback for an explicit review profile only.
+    pub fn with_field_review(&self, enabled: bool) -> Self {
+        Self { field_review: enabled, ..self.clone() }
     }
 
     /// Serialize the desktop consent reset with token rotation and uploads.
     /// Like a batch handler this callback must not re-enter the registry.
     pub fn with_replacement_guard(&self, guard: impl Fn(Uuid) -> Result<(), String> + Send + Sync + 'static) -> Self {
-        Self { inner: self.inner.clone(), before_replace: Some(Arc::new(guard)) }
+        Self { before_replace: Some(Arc::new(guard)), ..self.clone() }
     }
 
     fn registry(&self) -> Result<MutexGuard<'_, Registry>, String> {
@@ -366,7 +378,11 @@ impl Service {
         source.tickets.push(Ticket { id, sequence: source.sequence, issued_at });
         next.write(&self.path()).map_err(|_| Reject(503, "ticket_service_unavailable"))?;
         *registry = next;
-        Ok(serde_json::json!({ "ok": true, "delivery_id": id, "create_capable": true }))
+        let mut ticket = serde_json::json!({ "ok": true, "delivery_id": id, "create_capable": true });
+        if self.field_review {
+            ticket["field_capable"] = serde_json::json!(true);
+        }
+        Ok(ticket)
     }
 
     fn sync(
@@ -376,7 +392,9 @@ impl Service {
         shutdown: &AtomicBool,
     ) -> Result<serde_json::Value, Reject> {
         let request: SyncRequest = serde_json::from_slice(body).map_err(|_| Reject(422, "invalid_snapshot"))?;
-        if request.export.len() > https::MAX_SNAPSHOT_BODY
+        let max_outcomes = if request.field_capable { https::MAX_FIELD_OUTCOMES } else { 15_000 };
+        if body.len() > https::MAX_SNAPSHOT_BODY + max_outcomes * 64
+            || request.export.len() > https::MAX_SNAPSHOT_BODY
             || (request.outcomes.is_none() && request.create_results.is_empty() && body.len() > https::MAX_SNAPSHOT_BODY)
         {
             return Err(Reject(413, "snapshot_too_large"));
@@ -391,7 +409,12 @@ impl Service {
         if request.count > 5000 {
             return Err(Reject(422, "invalid_count"));
         }
-        let items = export::parse(&request.export, &source.name, request.count)
+        if request.field_capable && (!self.field_review || !request.two_way || !request.writeback
+            || request.calendar_id.as_deref().is_none_or(|id| !valid_identifier(id)))
+        {
+            return Err(Reject(422, "invalid_field_capability"));
+        }
+        let items = export::parse(&request.export, &source.name, request.count, request.field_capable)
             .map_err(|reason| Reject(422, reason))?;
         if items.is_empty() {
             return Err(Reject(409, "empty_list_unverified"));
@@ -406,8 +429,16 @@ impl Service {
         fingerprint_hasher.update(&[0]);
         fingerprint_hasher.update(if request.two_way { b"1" } else { b"0" });
         if request.writeback { fingerprint_hasher.update(b"writeback-v1"); }
+        if request.field_capable {
+            // Only quoted snapshots can round-trip exact notes and require an ID on every row.
+            if items.iter().any(|item| item.notes.len() > 32 * 1024 || item.notes.contains('\0'))
+            {
+                return Err(Reject(422, "invalid_snapshot"));
+            }
+            fingerprint_hasher.update(b"\0fields-v1\0");
+        }
         if let Some(results) = &request.outcomes {
-            if !request.writeback || !request.two_way || request.calendar_id.is_none() || results.len() > 15_000 {
+            if !request.writeback || !request.two_way || request.calendar_id.is_none() || results.len() > max_outcomes {
                 return Err(Reject(422, "invalid_writeback_results"));
             }
             fingerprint_hasher.update([0]);
@@ -437,6 +468,7 @@ impl Service {
         let fingerprint: String = fingerprint_hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         let result = handle(SyncBatch {
             writeback: request.writeback,
+            field_capable: request.field_capable,
             create_capable: request.create_capable,
             create_results: request.create_results,
             outcomes: request.outcomes,

@@ -13,6 +13,11 @@ pub struct FieldConflict<T> {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FieldConflicts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<FieldConflict<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<FieldConflict<String>>,
+
     pub title: Option<FieldConflict<String>>,
     pub deadline: Option<FieldConflict<Deadline>>,
     pub completed: Option<FieldConflict<bool>>,
@@ -22,7 +27,9 @@ impl FieldConflicts {
     pub(super) fn valid_for(&self, row: &Assignment, pending: Option<&PendingEdits>) -> bool {
         if self.is_empty() { return true; }
         let Some(pending) = pending else { return false; };
-        self.title.as_ref().is_none_or(|c| {
+        self.notes.as_ref().is_none_or(|c| !c.id.is_nil() && pending.notes.is_some() && c.phone.len() <= 32768)
+        && self.priority.as_ref().is_none_or(|c| !c.id.is_nil() && pending.priority.is_some() && super::valid_priority(&c.phone))
+        && self.title.as_ref().is_none_or(|c| {
             !c.id.is_nil() && pending.title.is_some() && super::valid_text(&c.phone, 160)
         }) && self.deadline.as_ref().is_none_or(|c| {
             let (due_date, due_time) = c.phone;
@@ -32,7 +39,7 @@ impl FieldConflicts {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.title.is_none() && self.deadline.is_none() && self.completed.is_none()
+        self.notes.is_none() && self.priority.is_none() && self.title.is_none() && self.deadline.is_none() && self.completed.is_none()
     }
 }
 
@@ -122,13 +129,38 @@ impl Store {
         let mut next = self.data.clone();
         let row = next.assignments.iter_mut().find(|row| row.id == id).ok_or(STALE)?;
         row.ensure_not_revoked(&next.sync_sources)?;
+        if let Some(view) = row.apple_view(&next.sync_sources) {
+            let needs_fields = view.conflicts.notes.iter().chain(view.conflicts.priority.iter())
+                .any(|conflict| conflict.id == conflict_id);
+            if needs_fields && !view.field_editable {
+                return Err("Sync with field review enabled before resolving this change.".into());
+            }
+        }
         let apple = row.apple.as_mut().ok_or(STALE)?;
         let conflicts = &mut apple.details.conflicts;
         let agreed = apple.agreed.as_mut().ok_or(STALE)?;
         let pending = apple.pending.as_mut().ok_or(STALE)?;
         let before = (row.details.deadline(), row.submitted);
 
-        if let Some(conflict) = conflicts.title.as_ref().filter(|c| c.id == conflict_id) {
+        if let Some(conflict) = conflicts.notes.as_ref().filter(|c| c.id == conflict_id) {
+            agreed.notes = Some(conflict.phone.clone());
+            if matches!(choice, ConflictChoice::UsePhone) {
+                apple.details.notes = conflict.phone.clone();
+                agreed.notes = None;
+            }
+            resolve_operation(&mut pending.notes, choice)?;
+            if let Some(issued) = &mut apple.issued { issued.notes = None; }
+            conflicts.notes = None;
+        } else if let Some(conflict) = conflicts.priority.as_ref().filter(|c| c.id == conflict_id) {
+            agreed.priority = Some(conflict.phone.clone());
+            if matches!(choice, ConflictChoice::UsePhone) {
+                apple.details.priority = conflict.phone.clone();
+                agreed.priority = None;
+            }
+            resolve_operation(&mut pending.priority, choice)?;
+            if let Some(issued) = &mut apple.issued { issued.priority = None; }
+            conflicts.priority = None;
+        } else if let Some(conflict) = conflicts.title.as_ref().filter(|c| c.id == conflict_id) {
             agreed.title = conflict.phone.clone();
             if matches!(choice, ConflictChoice::UsePhone) { row.details.title = agreed.title.clone(); }
             resolve_operation(&mut pending.title, choice)?;

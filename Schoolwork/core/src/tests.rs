@@ -366,7 +366,7 @@ fn occurrence_override_restores_schedule_and_defaults_after_restart() {
     let mut single = extra;
     single.notes = "This week".into();
     let changed = draft("Just once", "2090-01-03", Some(clock(9, 0, 0)));
-    let context = EditContext { original, original_early_alert: Some(None), scope: EditScope::ThisOccurrence };
+    let context = EditContext { field_edits: None, original, original_early_alert: Some(None), scope: EditScope::ThisOccurrence };
     store.save_edit(Some(first), changed, Some(single), Some(context), local_now()).unwrap();
     let mut store = Store::open(path).unwrap();
     store.set_submitted(first, true).unwrap();
@@ -374,7 +374,7 @@ fn occurrence_override_restores_schedule_and_defaults_after_restart() {
     assert_eq!(successor.details, draft("Weekly", "2090-01-08", Some(clock(10, 0, 0))));
     assert_eq!(successor.extra.notes, "Regular");
     let second = successor.id;
-    let context = EditContext { original: successor.details.clone(), original_early_alert: Some(None), scope: EditScope::ThisAndFuture };
+    let context = EditContext { field_edits: None, original: successor.details.clone(), original_early_alert: Some(None), scope: EditScope::ThisAndFuture };
     let changed = draft("New schedule", "2090-01-09", None);
     store.save_edit(Some(second), changed, None, Some(context), local_now()).unwrap();
     store.set_submitted(second, true).unwrap();

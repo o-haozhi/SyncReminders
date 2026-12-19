@@ -668,6 +668,7 @@ impl DirectPhone {
         let body = json!({"list_name": pair.list_name, "pairing_token": pair.pairing_token});
         let ticket = self.service.ticket(&serde_json::to_vec(&body).unwrap()).unwrap();
         assert_eq!(ticket["create_capable"], true);
+        assert_eq!(ticket.get("field_capable"), self.service.field_review.then_some(&json!(true)));
         snapshot_packet(pair, rows, two_way, body, ticket)
     }
 
@@ -750,4 +751,74 @@ fn create_receipt_replay_never_reissues_a_write_and_mapping_preserves_origin() {
     let rows = phone.rows();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().any(|r| r["id"] == create["originId"]));
+}
+
+#[test]
+fn field_capable_requires_native_consent_and_valid_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = DirectPhone::new(dir.path());
+    phone.service = phone.service.with_field_review(true);
+    let pair = phone.service.pair(LIST).unwrap();
+    let mut body = phone.packet(&pair, &[("a", "A")], true);
+    body["field_capable"] = json!(true);
+    for (key, value) in [
+        ("writeback", json!(false)), ("two_way", json!(false)),
+        ("calendar_id", Value::Null), ("calendar_id", json!(" ")),
+        ("field_capable", Value::Null), ("field_capable", json!("true")),
+    ] {
+        let mut bad = body.clone();
+        bad[key] = value;
+        phone.send(bad, 422);
+    }
+    for (old, new) in [
+        ("export v2", "export"), ("id: a", "id:"), ("id: a", "id: a "), ("id: a", "id: a\0b"),
+        ("priority: none", "priority: urgent"), ("notes: \"\"", "notes: null"),
+        ("notes: \"\"", "notes: \"\\u0000\""),
+        ("notes: \"\"", &format!("notes: \"{}\"", "x".repeat(32769))),
+    ] {
+        let mut bad = body.clone();
+        bad["export"] = json!(body["export"].as_str().unwrap().replace(old, new));
+        phone.send(bad, 422);
+    }
+    assert!(phone.rows().is_empty());
+    let notes = " \tfirst\r\n---\nflag: Yes\n  ";
+    body["export"] = json!(body["export"].as_str().unwrap()
+        .replace("notes: \"\"", &format!("notes: {}", json!(notes)))
+        .replace("priority: none", "priority: high"));
+    let handler = store_handler(phone.store.clone());
+    let verify: BatchHandler = Arc::new(move |batch, active| {
+        assert!(batch.field_capable);
+        assert_eq!(batch.items[0].notes, notes);
+        assert_eq!(batch.items[0].priority, "high");
+        handler(batch, active)
+    });
+    phone.service.sync(&serde_json::to_vec(&body).unwrap(), &verify, &AtomicBool::new(false)).unwrap();
+    phone.send(body.clone(), 200);
+    body["field_capable"] = json!(false);
+    assert_eq!(phone.send(body, 409)["error"], "delivery_conflict");
+}
+
+#[test]
+fn field_capable_false_preserves_legacy_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = DirectPhone::new(dir.path());
+    phone.service = phone.service.with_field_review(true);
+    let pair = phone.service.pair(LIST).unwrap();
+    let mut body = phone.packet(&pair, &[("a", "A")], true);
+    let initial = phone.send(body.clone(), 200);
+    body["field_capable"] = json!(false);
+    assert_eq!(phone.send(body.clone(), 200)["receipt"], initial["receipt"]);
+    body["field_capable"] = json!(true);
+    assert_eq!(phone.send(body, 409)["error"], "delivery_conflict");
+}
+
+#[test]
+fn default_service_does_not_offer_or_accept_field_writeback() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone = DirectPhone::new(dir.path());
+    let pair = phone.service.pair(LIST).unwrap();
+    let mut body = phone.packet(&pair, &[("a", "A")], true);
+    body["field_capable"] = json!(true);
+    assert_eq!(phone.send(body, 422)["error"], "invalid_field_capability");
+    assert!(phone.rows().is_empty());
 }

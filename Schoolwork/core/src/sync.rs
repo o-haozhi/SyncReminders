@@ -9,6 +9,7 @@ const MAX_ITEMS: usize = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncBatch {
+    pub field_capable: bool,
     pub create_capable: bool,
     pub create_results: BTreeMap<Uuid, String>,
     pub writeback: bool,
@@ -42,6 +43,10 @@ pub struct SyncItem {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AgreedState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
     pub title: String,
     pub due_date: Option<NaiveDate>,
     pub due_time: Option<NaiveTime>,
@@ -58,6 +63,10 @@ pub struct PendingField<T> {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PendingEdits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<PendingField<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<PendingField<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<PendingField<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +85,8 @@ pub use conflicts::{ConflictChoice, FieldConflicts, MissingChoice};
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AppleDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_review: Option<Uuid>,
     #[serde(default, skip_serializing_if = "FieldConflicts::is_empty")]
     pub conflicts: FieldConflicts,
@@ -89,6 +100,8 @@ pub struct AppleDetails {
     pub recurring: bool,
     #[serde(default)]
     pub editable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub field_editable: bool,
     // Projected from the list for the Windows snapshot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revoked: bool,
@@ -188,6 +201,8 @@ pub struct SyncStatus {
 #[serde(deny_unknown_fields)]
 pub(super) struct SyncSourceState {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) field_capable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     create_capable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) revoked: bool,
@@ -265,6 +280,27 @@ fn record_timestamp<K: std::hash::Hash + Eq>(
 }
 
 impl SyncBatch {
+    fn merge_string_field(
+        &self, pending: &mut Option<PendingField<String>>, issued: Option<&PendingField<String>>,
+        baseline: Option<&String>, phone: &String, confirmed: &mut Vec<Uuid>,
+    ) -> Option<String> {
+        if let Some(edit) = pending {
+            if self.can_edit_fields() && self.confirms(edit.op_id) && edit.value == *phone {
+                if self.outcomes.is_some() { confirmed.push(edit.op_id); }
+                *pending = None;
+            } else if !self.can_edit_fields() || !self.observed_issued(issued, phone) {
+                return Some(baseline.unwrap_or(phone).clone());
+            }
+        }
+        // Clean rows already hold the current phone value in AppleDetails.
+        // Only a pending edit needs a second copy for comparison.
+        pending.as_ref().map(|_| phone.clone())
+    }
+
+    fn can_edit_fields(&self) -> bool {
+        self.field_capable && self.two_way && self.writeback && self.calendar_id.is_some()
+    }
+
     fn confirms(&self, id: Uuid) -> bool {
         self.outcomes.as_ref().is_none_or(|results| matches!(results.get(&id),
             Some(OperationOutcome::Applied | OperationOutcome::AlreadyApplied)))
@@ -283,6 +319,8 @@ impl SyncBatch {
             || !valid_delivery_id(&self.delivery_id)
             || !valid_digest(&self.digest)
             || self.items.len() > MAX_ITEMS
+            || (self.field_capable && (!self.can_edit_fields()
+                || self.items.iter().any(|row| row.external_id.is_none() || row.notes.contains('\0'))))
         {
             return Err("invalid_snapshot".into());
         }
@@ -314,6 +352,10 @@ impl SyncBatch {
     }
 }
 
+pub(super) fn valid_priority(value: &str) -> bool {
+    matches!(value, "none" | "low" | "medium" | "high")
+}
+
 pub(super) fn valid_text(value: &str, max_chars: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max_chars && !value.contains('\0')
 }
@@ -331,7 +373,7 @@ impl AppleDetails {
     fn valid(&self) -> bool {
         valid_text(&self.list_name, 100)
             && self.notes.len() <= 32 * 1024
-            && matches!(self.priority.as_str(), "none" | "low" | "medium" | "high")
+            && valid_priority(&self.priority)
             && self.tags.len() <= 128
             && self.tags.iter().all(|value| valid_text(value, 512))
             && self.subtasks.len() <= 256
@@ -352,6 +394,7 @@ impl SyncItem {
 
     fn metadata(&self, list_name: &str) -> AppleDetails {
         AppleDetails {
+            source_id: None,
             list_name: list_name.to_owned(),
             notes: self.notes.clone(),
             flagged: self.flagged,
@@ -359,7 +402,7 @@ impl SyncItem {
             tags: self.tags.clone(),
             subtasks: self.subtasks.clone(),
             recurring: self.recurring,
-            editable: false,
+            editable: false, field_editable: false,
             revoked: false,
             suspended: false,
             pending_fields: Vec::new(),
@@ -378,7 +421,7 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
             && !source.status.source_id.is_nil()
             && valid_text(&source.status.list_name, 100)
             && source.calendar_id.as_deref().is_none_or(|id| valid_text(id, 256))
-            && (!source.create_capable || (source.two_way && source.calendar_id.is_some() && !source.revoked))
+            && (!(source.create_capable || source.field_capable) || (source.two_way && source.calendar_id.is_some() && !source.revoked))
             && moves::valid_history(source)
             && source.sequence > 0
             && source.deliveries.len() <= RECEIPTS_PER_LIST
@@ -403,13 +446,23 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
             });
             let valid_agreed = source.agreed.as_ref().is_none_or(|agreed| {
                 valid_text(&agreed.title, 160)
+                    && agreed.notes.as_ref().is_none_or(|n| n.len() <= 32768)
+                    && agreed.priority.as_deref().is_none_or(valid_priority)
             });
-            let valid_pending = source.pending.as_ref().is_none_or(|pending| {
-                pending.title.as_ref().is_none_or(|p| !p.op_id.is_nil() && valid_text(&p.value, 160))
+            let valid_pending = source.pending.iter().chain(source.issued.iter()).all(|pending| {
+                pending.notes.as_ref().is_none_or(|p| !p.op_id.is_nil() && p.value.len() <= 32768 && !p.value.contains('\0'))
+                    && pending.priority.as_ref().is_none_or(|p| !p.op_id.is_nil() && valid_priority(&p.value))
+                    && pending.title.as_ref().is_none_or(|p| !p.op_id.is_nil() && valid_text(&p.value, 160))
                     && pending.deadline.as_ref().is_none_or(|p| !p.op_id.is_nil())
                     && pending.completed.as_ref().is_none_or(|p| !p.op_id.is_nil())
             });
-            if item.reminder_source.is_some() || !sources.contains(&source.source_id)
+            let fields_match = source.pending.as_ref().is_none_or(|pending| {
+                pending.notes.as_ref().is_none_or(|p| p.value == source.details.notes
+                    && source.agreed.as_ref().is_some_and(|a| a.notes.is_some()))
+                && pending.priority.as_ref().is_none_or(|p| p.value == source.details.priority
+                    && source.agreed.as_ref().is_some_and(|a| a.priority.is_some()))
+            });
+            if !fields_match || item.reminder_source.is_some() || !sources.contains(&source.source_id)
                 || !source.details.valid()
                 || (source.created_at.is_none() && (source.external_id.is_none() || source.arrival.is_some()))
                 || !valid_ext
@@ -432,6 +485,12 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
 }
 
 impl Store {
+    pub fn disable_field_review(&mut self) {
+        for source in &mut self.data.sync_sources {
+            source.field_capable = false;
+        }
+    }
+
     /// Called on startup and migration. An unavailable registry says nothing
     /// about revocations. Keep this failure outside Data, even across PC saves.
     pub fn initialize_pairings(&mut self, active: Result<HashSet<Uuid>, String>) -> Result<(), String> {
@@ -482,6 +541,7 @@ impl Store {
             if source.status.source_id == id {
                 source.create_capable = false;
                 source.two_way = false;
+                source.field_capable = false;
             }
         }
         self.commit(next)
@@ -502,6 +562,7 @@ impl Store {
                 source.departures.clear();
                 source.create_capable = false;
                 source.two_way = false;
+                source.field_capable = false;
                 changed = true;
             }
         }
@@ -769,7 +830,15 @@ impl Store {
                 item.completed
             };
 
-            let pending_opt = if pending.title.is_none() && pending.deadline.is_none() && pending.completed.is_none() {
+            let agreed_notes = batch.merge_string_field(
+                &mut pending.notes, issued.and_then(|p| p.notes.as_ref()),
+                previous_agreed.as_ref().and_then(|a| a.notes.as_ref()), &item.notes, &mut receipt.confirmed,
+            );
+            let agreed_priority = batch.merge_string_field(
+                &mut pending.priority, issued.and_then(|p| p.priority.as_ref()),
+                previous_agreed.as_ref().and_then(|a| a.priority.as_ref()), &item.priority, &mut receipt.confirmed,
+            );
+            let pending_opt = if pending == PendingEdits::default() {
                 None
             } else {
                 Some(pending)
@@ -798,6 +867,7 @@ impl Store {
             };
 
             let agreed = AgreedState {
+                notes: agreed_notes, priority: agreed_priority,
                 title: agreed_title,
                 due_date: agreed_due_date,
                 due_time: agreed_due_time,
@@ -807,7 +877,19 @@ impl Store {
             let mut meta = item.metadata(&batch.list_name);
             if let Some(pending) = &pending_opt {
                 let old = stored.apple.as_ref().map(|source| &source.details.conflicts);
+                if let Some(edit) = &pending.notes { meta.notes = edit.value.clone(); }
+                if let Some(edit) = &pending.priority { meta.priority = edit.value.clone(); }
                 meta.conflicts = FieldConflicts {
+                    // Older snapshots can lack exact field values. Never replace
+                    // or silently resolve an outstanding decision with one.
+                    notes: if batch.can_edit_fields() {
+                        batch.field_conflict(pending.notes.as_ref(), agreed.notes.as_ref().unwrap_or(&item.notes),
+                            &item.notes, old.and_then(|c| c.notes.as_ref()))
+                    } else { old.and_then(|c| c.notes.clone()) },
+                    priority: if batch.can_edit_fields() {
+                        batch.field_conflict(pending.priority.as_ref(), agreed.priority.as_ref().unwrap_or(&item.priority),
+                            &item.priority, old.and_then(|c| c.priority.as_ref()))
+                    } else { old.and_then(|c| c.priority.clone()) },
                     title: batch.field_conflict(pending.title.as_ref(), &agreed.title, &item.title,
                         old.and_then(|c| c.title.as_ref())),
                     deadline: batch.field_conflict(pending.deadline.as_ref(),
@@ -825,7 +907,15 @@ impl Store {
                 created_at: item.created_at,
                 details: meta,
                 agreed: Some(agreed),
-                issued: pending_opt.as_ref().and(issued).cloned(),
+                issued: pending_opt.as_ref().and_then(|pending| {
+                    let mut sent = issued?.clone();
+                    if pending.notes.is_none() { sent.notes = None; }
+                    if pending.priority.is_none() { sent.priority = None; }
+                    if pending.title.is_none() { sent.title = None; }
+                    if pending.deadline.is_none() { sent.deadline = None; }
+                    if pending.completed.is_none() { sent.completed = None; }
+                    (sent != PendingEdits::default()).then_some(sent)
+                }),
                 pending: pending_opt,
             };
 
@@ -869,6 +959,7 @@ impl Store {
         for (idx, item) in batch.items.iter().enumerate() {
             if !consumed.contains(&idx) {
                 let agreed = AgreedState {
+                    notes: None, priority: None,
                     title: item.title.clone(),
                     due_date: item.due_date,
                     due_time: item.due_time,
@@ -911,6 +1002,7 @@ impl Store {
         let delivery = Delivery { sequence: batch.sequence, digest: batch.digest.clone(), receipt: receipt.clone() };
         if let Some(source) = next.sync_sources.iter_mut().find(|source| source.status.source_id == batch.source_id) {
             source.create_capable = batch.can_create();
+            source.field_capable = batch.can_edit_fields();
             source.revoked = false;
             source.status = status;
             if source.calendar_id.is_none() {
@@ -922,7 +1014,7 @@ impl Store {
             source.deliveries.push_back(delivery);
         } else {
             next.sync_sources.push(SyncSourceState {
-                create_capable: batch.can_create(), revoked: false, departures: Vec::new(),
+                field_capable: batch.can_edit_fields(), create_capable: batch.can_create(), revoked: false, departures: Vec::new(),
                 status,
                 calendar_id: batch.calendar_id.clone(),
                 two_way: batch.two_way,
@@ -942,17 +1034,28 @@ impl Store {
                     if !stored_matches.contains_key(&row.id) { return None; }
                     let mut deliver = apple.pending.clone()?;
                     let conflicts = &apple.details.conflicts;
+                    if !batch.can_edit_fields() || conflicts.notes.is_some() { deliver.notes = None; }
+                    if !batch.can_edit_fields() || conflicts.priority.is_some() { deliver.priority = None; }
                     if conflicts.title.is_some() { deliver.title = None; }
                     if conflicts.deadline.is_some() { deliver.deadline = None; }
                     if conflicts.completed.is_some() { deliver.completed = None; }
                     if deliver == PendingEdits::default() { return None; }
+                    let mut agreed = apple.agreed.clone()?;
+                    if deliver.notes.is_none() { agreed.notes = None; }
+                    if deliver.priority.is_none() { agreed.priority = None; }
                     let edit = ReminderEdits {
                         calendar_id: calendar_id.clone(),
                         external_id: apple.external_id.clone()?,
-                        agreed: apple.agreed.clone()?,
+                        agreed,
                         pending: deliver,
                     };
-                    apple.issued = Some(edit.pending.clone());
+                    // A filtered response cannot cancel a previous in-flight write.
+                    let issued = apple.issued.get_or_insert_with(PendingEdits::default);
+                    if edit.pending.notes.is_some() { issued.notes = edit.pending.notes.clone(); }
+                    if edit.pending.priority.is_some() { issued.priority = edit.pending.priority.clone(); }
+                    if edit.pending.title.is_some() { issued.title = edit.pending.title.clone(); }
+                    if edit.pending.deadline.is_some() { issued.deadline = edit.pending.deadline.clone(); }
+                    if edit.pending.completed.is_some() { issued.completed = edit.pending.completed.clone(); }
                     Some(edit)
                 }).collect();
             }

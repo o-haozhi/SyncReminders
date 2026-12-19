@@ -115,7 +115,7 @@ struct PendingView {
 }
 
 impl SyncState {
-    pub(crate) fn open(folder: PathBuf, v3_path: PathBuf, v2_path: PathBuf) -> Self {
+    pub(crate) fn open(folder: PathBuf, v3_path: PathBuf, v2_path: PathBuf, field_review: bool) -> Self {
         let configuration_path = folder.join("iphone-sync.json");
         let loaded = read_configuration(&configuration_path);
         let (configuration, configuration_error) = match loaded {
@@ -124,7 +124,8 @@ impl SyncState {
         };
         Self {
             configuration_path,
-            service: Service::open(folder.join("iphone-pairing")),
+            service: Service::open(folder.join("iphone-pairing"))
+                .map(|service| service.with_field_review(field_review)),
             control: Mutex::new(Control { configuration, configuration_error, listener: None, message: String::new() }),
             pending: Mutex::new(BTreeMap::new()), v3_path, v2_path,
         }
@@ -467,7 +468,7 @@ mod tests {
     fn invalid_registry_is_not_an_empty_active_set() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
-        let open = || SyncState::open(root.to_owned(), root.join("store.json"), root.join("legacy.json"));
+        let open = || SyncState::open(root.to_owned(), root.join("store.json"), root.join("legacy.json"), false);
         let registry = root.join("iphone-pairing").join("sources.json");
         assert!(open().active_sources().unwrap().is_empty());
         let empty = fs::read(&registry).unwrap();

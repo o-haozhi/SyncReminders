@@ -111,13 +111,16 @@ fn item(row: &[String], list_name: &str, quoted: bool) -> Result<SyncItem, &'sta
     })
 }
 
-pub fn parse(text: &str, list_name: &str, count: usize) -> Result<Vec<SyncItem>, &'static str> {
+pub fn parse(text: &str, list_name: &str, count: usize, field_capable: bool) -> Result<Vec<SyncItem>, &'static str> {
     let mut lines = text.lines();
     let quoted = match lines.next() {
         Some("Schoolwork export") => false,
         Some("Schoolwork export v2") => true,
         _ => return Err("missing_export_marker"),
     };
+    if field_capable && !quoted {
+        return Err("invalid_field_capability");
+    }
     let mut items = Vec::new();
     let mut current: Option<Vec<String>> = None;
     for line in lines {
@@ -143,6 +146,10 @@ pub fn parse(text: &str, list_name: &str, count: usize) -> Result<Vec<SyncItem>,
                     return Err("unexpected_export_field");
                 }
                 let value = value.strip_prefix(' ').unwrap_or(value);
+                // Do not silently normalize an identifier used for writeback.
+                if field_capable && key == "id" && !super::valid_identifier(value) {
+                    return Err("invalid_snapshot");
+                }
                 if quoted && matches!(key, "title" | "notes" | "subtask") {
                     row.push(serde_json::from_str::<String>(value).map_err(|_| "invalid_quoted_field")?);
                 } else {
@@ -170,7 +177,10 @@ pub fn parse(text: &str, list_name: &str, count: usize) -> Result<Vec<SyncItem>,
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    fn parse(text: &str, list: &str, count: usize) -> Result<Vec<super::SyncItem>, &'static str> {
+        super::parse(text, list, count, false)
+    }
+    use super::NaiveTime;
 
     const EXPORT: &str = "Schoolwork export\n---\n   title: Grocery\n   list: Test\n   due: 29 Nov 2026 at 12:00\u{202f}AM\n   completed: No\n   created: 28/11/26, 3:53:33\u{202f}PM GMT+9\n   notes: Test\nTwo lines\n   flag: Yes\n   priority: Low\n   tags: Schoolwork-midnight\n   parent:\n   subtask: Milk\nWater";
 

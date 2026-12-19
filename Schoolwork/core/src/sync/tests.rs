@@ -19,7 +19,7 @@ fn item(title: &str, seconds: i64) -> SyncItem {
 
 fn batch(source_id: Uuid, list_name: &str, sequence: u64, items: Vec<SyncItem>) -> SyncBatch {
     SyncBatch {
-        create_capable: false, create_results: Default::default(),
+        field_capable: false, create_capable: false, create_results: Default::default(),
         writeback: false,
         outcomes: None,
         source_id, list_name: list_name.into(),
@@ -994,7 +994,7 @@ fn stale_editor_merges_untouched_fields_and_rejects_competing_writes() {
     let original = row.details.clone();
     let id = row.id;
     let extra = row.visible_extra();
-    let context = || Some(EditContext { original: original.clone(), original_early_alert: None, scope: EditScope::ThisAndFuture });
+    let context = || Some(EditContext { field_edits: None, original: original.clone(), original_early_alert: None, scope: EditScope::ThisAndFuture });
     phone.title = "From phone".into();
     phone.due_time = Some(clock(0, 0, 0));
     store.apply_sync(writeback_snapshot(source, 2, vec![phone.clone()]), now()).unwrap();
@@ -2006,4 +2006,190 @@ mod creation_tests {
         store.resolve_creation(second, c.op_id, "local", None, now()).unwrap();
         assert!(store.data.assignments.iter().find(|r| r.id == second).unwrap().extra.list_id.is_none());
     }
+}
+
+fn field_snapshot(source: Uuid, seq: u64, phone: &SyncItem) -> SyncBatch {
+    let mut b = writeback_snapshot(source, seq, vec![phone.clone()]);
+    b.field_capable = true;
+    b
+}
+
+fn field_save(store: &mut Store, original: &Draft, fields: serde_json::Value) -> Result<(), String> {
+    let context = serde_json::from_value(json!({
+        "original": original, "scope": "thisAndFuture", "fieldEdits": fields,
+    })).unwrap();
+    store.save_edit(Some(store.data.assignments[0].id), original.clone(), None, Some(context), now())
+}
+
+#[test]
+fn field_edits_merge_without_overwriting_unrelated_changes_and_validate_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data.json")).unwrap();
+    let source = Uuid::new_v4();
+    let mut phone = item("Old", 0);
+    phone.external_id = Some("id".into());
+    store.apply_sync(field_snapshot(source, 1, &phone), now()).unwrap();
+    let original = store.data.assignments[0].details.clone();
+    phone.title = "New".into();
+    phone.priority = "medium".into();
+    store.apply_sync(field_snapshot(source, 2, &phone), now()).unwrap();
+    let edit = |value: &str| json!({"sourceId": source, "notes": {"original": "test note", "value": value}});
+    let mut stale = edit("");
+    stale["priority"] = json!({"original":"low","value":"none"});
+    assert!(field_save(&mut store, &original, stale).is_err());
+    for invalid in ["bad\0".into(), "é".repeat(16385)] {
+        assert!(field_save(&mut store, &original, edit(&invalid)).is_err());
+    }
+    let mut wrong = edit("");
+    wrong["sourceId"] = json!(Uuid::new_v4());
+    assert!(field_save(&mut store, &original, wrong).is_err());
+    field_save(&mut store, &original, edit("")).unwrap();
+    assert!(field_save(&mut store, &original, edit("stale")).is_err());
+    let row = &store.data.assignments[0];
+    assert_eq!(row.details.title, "New");
+    let apple = row.apple_view(&store.data.sync_sources).unwrap();
+    assert_eq!(apple.notes, "");
+    assert_eq!(apple.priority, "medium");
+    assert_eq!(apple.source_id, Some(source));
+    field_save(&mut store, &original, json!({"sourceId":source,"notes":{"original":"","value":"test note"}})).unwrap();
+    assert!(store.data.assignments[0].apple.as_ref().unwrap().pending.is_none());
+    store.disable_field_review();
+    assert!(field_save(&mut store, &original, edit("")).is_err());
+}
+
+#[test]
+fn filtered_field_dispatch_survives_restart_retry_and_independent_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let mut phone = item("Old", 0);
+    phone.external_id = Some("id".into());
+    store.apply_sync(field_snapshot(source, 1, &phone), now()).unwrap();
+    let id = store.data.assignments[0].id;
+    let mut draft = store.data.assignments[0].details.clone();
+    let note = "  line one\r\n line two \n";
+    field_save(&mut store, &draft, json!({"sourceId":source,
+        "notes":{"original":"test note","value":note},
+        "priority":{"original":"low","value":"high"}})).unwrap();
+    let first = store.apply_sync(field_snapshot(source, 2, &phone), now()).unwrap().edits.remove(0);
+    assert_eq!(first.pending.notes.as_ref().unwrap().value, note);
+    draft.title = "PC".into();
+    store.save(Some(id), draft, now()).unwrap();
+    let mut legacy = writeback_snapshot(source, 3, vec![phone.clone()]);
+    legacy.items[0].notes = note.into();
+    let filtered = store.apply_sync(legacy, now()).unwrap().edits.remove(0);
+    assert!(filtered.pending.title.is_some());
+    assert!(filtered.pending.notes.is_none() && filtered.pending.priority.is_none());
+    assert!(filtered.agreed.notes.is_none() && filtered.agreed.priority.is_none());
+    drop(store);
+    let mut store = Store::open(path).unwrap();
+    let apple = store.data.assignments[0].apple.as_ref().unwrap();
+    assert_eq!(apple.issued.as_ref().unwrap().notes, first.pending.notes);
+    let retry = store.apply_sync(field_snapshot(source, 4, &phone), now()).unwrap().edits.remove(0);
+    assert_eq!(retry.pending.notes, first.pending.notes);
+    assert_eq!(retry.pending.priority, first.pending.priority);
+    phone.notes = "iPhone".into();
+    phone.priority = "medium".into();
+    phone.title = "PC".into();
+    assert!(store.apply_sync(field_snapshot(source, 5, &phone), now()).unwrap().edits.is_empty());
+    let conflicts = store.data.assignments[0].apple.as_ref().unwrap().details.conflicts.clone();
+    // A one-way/legacy snapshot can lack exact values. It cannot settle
+    // a field decision, even if it happens to match the PC edit.
+    let mut legacy = writeback_snapshot(source, 6, vec![phone.clone()]);
+    legacy.items[0].notes = note.into();
+    legacy.items[0].priority = "high".into();
+    assert!(store.apply_sync(legacy, now()).unwrap().edits.is_empty());
+    let note_id = conflicts.notes.as_ref().unwrap().id;
+    assert_eq!(store.data.assignments[0].apple.as_ref().unwrap().details.conflicts, conflicts);
+    assert!(store.resolve_sync_conflict(id, note_id, ConflictChoice::UsePhone, now()).is_err());
+    store.apply_sync(field_snapshot(source, 7, &phone), now()).unwrap();
+    store.resolve_sync_conflict(id, note_id, ConflictChoice::UsePhone, now()).unwrap();
+    store.resolve_sync_conflict(id, conflicts.priority.unwrap().id, ConflictChoice::KeepPc, now()).unwrap();
+    let next = store.apply_sync(field_snapshot(source, 8, &phone), now()).unwrap().edits.remove(0);
+    assert!(next.pending.notes.is_none());
+    assert_eq!(next.agreed.priority.as_deref(), Some("medium"));
+    let op = next.pending.priority.unwrap().op_id;
+    assert_ne!(op, first.pending.priority.unwrap().op_id);
+    phone.priority = "high".into();
+    let mut result = field_snapshot(source, 9, &phone);
+    result.outcomes = Some(BTreeMap::from([(op, OperationOutcome::Applied)]));
+    assert_eq!(store.apply_sync(result, now()).unwrap().confirmed, vec![op]);
+    let apple = store.data.assignments[0].apple.as_ref().unwrap();
+    assert_eq!(apple.details.notes, "iPhone");
+    assert!(apple.pending.is_none() && apple.issued.is_none());
+}
+
+#[test]
+fn pre_field_store_round_trips_without_optional_baselines() {
+    let legacy = json!({"title":"Lab","dueDate":null,"dueTime":null,"completed":false});
+    let agreed: AgreedState = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(agreed).unwrap(), legacy);
+}
+
+#[test]
+fn non_review_store_remains_legacy_shaped_and_reopens_for_an_opted_in_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.json");
+    let source = Uuid::new_v4();
+    let mut phone = item("Lab", 0);
+    phone.external_id = Some("lab".into());
+    let mut store = Store::open(path.clone()).unwrap();
+    store.apply_sync(writeback_snapshot(source, 1, vec![phone.clone()]), now()).unwrap();
+    drop(store);
+    let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let apple = &on_disk["assignments"][0]["apple"];
+    assert_eq!(apple["details"]["notes"], "test note");
+    for field in ["notes", "priority"] {
+        assert!(apple["agreed"].get(field).is_none());
+    }
+    assert!(apple["details"].get("fieldEditable").is_none());
+    assert!(apple["details"].get("sourceId").is_none());
+    assert!(on_disk["sync_sources"][0].get("field_capable").is_none());
+    let mut store = Store::open(path).unwrap();
+    let draft = store.data.assignments[0].details.clone();
+    let fields = json!({"sourceId":source,"notes":{"original":"test note","value":"PC"}});
+    assert!(field_save(&mut store, &draft, fields.clone()).is_err());
+    let receipt = store.apply_sync(field_snapshot(source, 2, &phone), now()).unwrap();
+    assert_eq!(receipt.unchanged, 1);
+    field_save(&mut store, &draft, fields).unwrap();
+    phone.priority = "high".into();
+    let edit = store.apply_sync(field_snapshot(source, 3, &phone), now()).unwrap().edits.remove(0);
+    assert_eq!(edit.agreed.notes.as_deref(), Some("test note"));
+    assert!(edit.pending.priority.is_none() && edit.agreed.priority.is_none());
+    assert_eq!(store.data.assignments[0].apple.as_ref().unwrap().details.priority, "high");
+}
+
+#[test]
+fn field_review_approval_and_missing_copy_never_issue_or_drop_a_local_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("test.json")).unwrap();
+    let source = Uuid::new_v4();
+    let mut phone = item("Lab", 0);
+    phone.external_id = Some("lab".into());
+    let mut other = item("Replacement", 1);
+    other.external_id = Some("old".into());
+    let mut first = field_snapshot(source, 1, &phone);
+    first.items.push(other.clone());
+    store.apply_sync(first, now()).unwrap();
+    let draft = store.data.assignments[0].details.clone();
+    let id = store.data.assignments[0].id;
+    let edit = json!({"sourceId":source,"notes":{"original":"test note","value":"  PC note\n"},
+        "priority":{"original":"low","value":"medium"}});
+    field_save(&mut store, &draft, edit).unwrap();
+    other.external_id = Some("new".into());
+    let mut held = field_snapshot(source, 2, &phone);
+    held.items.push(other.clone());
+    assert_eq!(store.apply_sync(held.clone(), now()).unwrap_err(), "link_review_required");
+    let revision = store.preview_sync_links(&held).unwrap().revision;
+    assert!(store.approve_sync_links(&held, revision, now()).unwrap().edits.is_empty());
+    assert!(store.data.assignments[0].apple.as_ref().unwrap().issued.is_none());
+    let receipt = store.apply_sync(field_snapshot(source, 3, &other), now()).unwrap();
+    assert!(receipt.edits.is_empty());
+    let review = store.data.assignments[0].apple.as_ref().unwrap().details.missing_review.unwrap();
+    store.resolve_missing_reminder(id, review, MissingChoice::KeepCopy).unwrap();
+    let row = store.data.assignments.iter().find(|r| r.id == id).unwrap();
+    assert!(row.apple.is_none());
+    assert_eq!(row.extra.notes, "  PC note\n");
+    assert_eq!(row.extra.priority, crate::Priority::Medium);
 }

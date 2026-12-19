@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 const MAX_HEADERS: usize = 16 * 1024;
 pub(super) const MAX_SNAPSHOT_BODY: usize = 256 * 1024;
 // A verification snapshot can carry one compact outcome per edited field.
-const MAX_BODY: usize = MAX_SNAPSHOT_BODY + 15_000 * 64;
+pub(super) const MAX_FIELD_OUTCOMES: usize = 5_000 * 5;
+const MAX_BODY: usize = MAX_SNAPSHOT_BODY + MAX_FIELD_OUTCOMES * 64;
 const MAX_TICKET_BODY: usize = 4 * 1024;
 const MAX_CLIENTS: usize = 8;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);

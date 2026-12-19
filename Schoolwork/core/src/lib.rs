@@ -53,10 +53,47 @@ pub struct Draft {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditContext {
+    #[serde(default, rename = "fieldEdits")]
+    field_edits: Option<FieldEdits>,
     original: Draft,
     #[serde(default, rename = "originalEarlyAlert", deserialize_with = "original_early_alert")]
     original_early_alert: Option<Option<EarlyAlert>>,
     scope: EditScope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FieldEdits {
+    source_id: Uuid,
+    notes: Option<StringEdit>,
+    priority: Option<StringEdit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StringEdit {
+    original: String,
+    value: String,
+}
+
+impl StringEdit {
+    fn apply(
+        &self, current: &mut String, baseline: &mut Option<String>,
+        pending: &mut Option<sync::PendingField<String>>, issued: bool, conflict: bool,
+    ) -> Result<(), String> {
+        if conflict || self.original != *current {
+            return Err("Review the latest iPhone field before editing it.".into());
+        }
+        if self.value != *current {
+            let agreed = baseline.get_or_insert_with(|| current.clone());
+            *pending = (issued || self.value != *agreed).then(|| sync::PendingField {
+                op_id: Uuid::new_v4(), value: self.value.clone(),
+            });
+            if pending.is_none() { *baseline = None; }
+            current.clone_from(&self.value);
+        }
+        Ok(())
+    }
 }
 
 // Older editors omit the baseline. Explicit null means the editor opened with no alert.
@@ -155,9 +192,13 @@ impl Assignment {
         details.suspended = list.is_none();
         let is_two_way = list.is_some_and(|s| !s.revoked && s.two_way && s.calendar_id.is_some());
         let editable = is_two_way && source.external_id.is_some() && !details.recurring && details.missing_review.is_none();
+        details.source_id = Some(source.source_id);
         details.editable = editable;
+        details.field_editable = editable && list.is_some_and(|s| s.field_capable);
         let mut pending_fields = Vec::new();
         if let Some(ref p) = source.pending {
+            if p.notes.is_some() { pending_fields.push("notes".to_owned()); }
+            if p.priority.is_some() { pending_fields.push("priority".to_owned()); }
             if p.title.is_some() { pending_fields.push("title".to_owned()); }
             if p.deadline.is_some() { pending_fields.push("deadline".to_owned()); }
             if p.completed.is_some() { pending_fields.push("completed".to_owned()); }
@@ -469,6 +510,8 @@ impl Store {
         &mut self, id: Option<Uuid>, mut details: Draft, mut extra: Option<AssignmentExtra>,
         context: Option<EditContext>, now: NaiveDateTime,
     ) -> Result<(), String> {
+        let fields = context.as_ref().and_then(|c| c.field_edits.as_ref());
+        if fields.is_some() && id.is_none() { return Err("Choose an existing iPhone reminder.".into()); }
         if let Some(extra) = &mut extra { extra.trim_values(); }
         details.title = details.title.trim().to_owned();
         details.course = details.course.trim().to_owned();
@@ -480,6 +523,19 @@ impl Store {
                 .ok_or("That assignment could not be found.")?;
             if item.apple.is_some() { self.require_pairings()?; }
             item.ensure_not_revoked(&next.sync_sources)?;
+            if let Some(edits) = fields {
+                if !item.apple_view(&next.sync_sources).is_some_and(|a| a.field_editable)
+                    || !item.apple.as_ref().is_some_and(|a| a.source_id == edits.source_id)
+                    || (edits.notes.is_none() && edits.priority.is_none())
+                {
+                    return Err("Reopen an eligible iPhone reminder to edit notes or priority.".into());
+                }
+                if edits.notes.as_ref().is_some_and(|e| e.value.len() > 32768 || e.value.contains('\0'))
+                    || edits.priority.as_ref().is_some_and(|e| !sync::valid_priority(&e.value))
+                {
+                    return Err("Invalid reminder notes or priority.".into());
+                }
+            }
             let previous = item.clone();
             if let Some(context) = &context {
                 details.merge_edit(&context.original, &item.details)?;
@@ -498,7 +554,7 @@ impl Store {
                 {
                     return Err("Choose the PC or iPhone value on the reminder before editing this field.".into());
                 }
-                if title_changed || deadline_changed {
+                if title_changed || deadline_changed || fields.is_some() {
                     let is_two_way = next.sync_sources.iter().any(|s| s.status.source_id == source.source_id && s.two_way && s.calendar_id.is_some());
                     let has_ext_id = source.external_id.is_some();
                     let is_recurring = source.details.recurring;
@@ -512,6 +568,7 @@ impl Store {
 
                     // Eligible: persist pending changes and track agreed baseline
                     let agreed = source.agreed.get_or_insert_with(|| sync::AgreedState {
+                        notes: None, priority: None,
                         title: item.details.title.clone(),
                         due_date: item.details.due_date,
                         due_time: item.details.due_time,
@@ -519,6 +576,16 @@ impl Store {
                     });
                     let mut pending = source.pending.take().unwrap_or_default();
 
+                    if let Some(edit) = fields.and_then(|e| e.notes.as_ref()) {
+                        edit.apply(&mut source.details.notes, &mut agreed.notes, &mut pending.notes,
+                            source.issued.as_ref().is_some_and(|p| p.notes.is_some()),
+                            source.details.conflicts.notes.is_some())?;
+                    }
+                    if let Some(edit) = fields.and_then(|e| e.priority.as_ref()) {
+                        edit.apply(&mut source.details.priority, &mut agreed.priority, &mut pending.priority,
+                            source.issued.as_ref().is_some_and(|p| p.priority.is_some()),
+                            source.details.conflicts.priority.is_some())?;
+                    }
                     if title_changed {
                         if details.title == agreed.title
                         && source.issued.as_ref().is_none_or(|sent| sent.title.is_none()) {
@@ -543,7 +610,7 @@ impl Store {
                         }
                     }
 
-                    source.pending = if pending.title.is_none() && pending.deadline.is_none() && pending.completed.is_none() {
+                    source.pending = if pending == sync::PendingEdits::default() {
                         None
                     } else {
                         Some(pending)
@@ -622,6 +689,7 @@ impl Store {
             }
 
             let agreed = source.agreed.get_or_insert_with(|| sync::AgreedState {
+                notes: None, priority: None,
                 title: item.details.title.clone(),
                 due_date: item.details.due_date,
                 due_time: item.details.due_time,
@@ -640,7 +708,7 @@ impl Store {
                 });
             }
 
-            source.pending = if pending.title.is_none() && pending.deadline.is_none() && pending.completed.is_none() {
+            source.pending = if pending == sync::PendingEdits::default() {
                 None
             } else {
                 Some(pending)

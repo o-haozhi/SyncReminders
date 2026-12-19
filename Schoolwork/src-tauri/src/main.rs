@@ -175,6 +175,31 @@ fn update_reminder_window(app: &AppHandle) {
     }
 }
 
+// The review switch must never enable writes for the normal profile,
+// including when a test path aliases it through a junction or "..".
+fn separate_profile(test: Option<&std::path::Path>, normal: &std::path::Path) -> bool {
+    let Some(test) = test.filter(|path| path.is_absolute()) else { return false; };
+    let Ok(test) = test.canonicalize() else { return false; };
+    if !test.is_dir() { return false; }
+    match normal.canonicalize() {
+        Ok(normal) => normal != test,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+#[test]
+fn review_requires_an_existing_separate_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let normal = temp.path();
+    let profile = normal.join("test");
+    assert!(!separate_profile(None, normal));
+    assert!(!separate_profile(Some(normal), normal));
+    assert!(!separate_profile(Some(&profile), normal));
+    std::fs::create_dir(&profile).unwrap();
+    assert!(separate_profile(Some(&profile), normal));
+    assert!(!separate_profile(Some(&profile.join("..")), normal));
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
@@ -199,10 +224,16 @@ fn main() {
                     Some(path) => path.join("v2-copy.json"),
                     None => local_data.join("app.schoolwork.desktop").join("assignments.json"),
                 });
-            let folder = test_folder.unwrap_or(app.path().app_local_data_dir()?);
+            let app_folder = app.path().app_local_data_dir()?;
+            let review = std::env::var("SCHOOLWORK_FIELD_REVIEW").as_deref() == Ok("1")
+                && separate_profile(test_folder.as_deref(), &app_folder);
+            let folder = test_folder.unwrap_or(app_folder);
             let v3_path = folder.join("assignments-v3.json");
-            let sync = sync_integration::SyncState::open(folder, v3_path.clone(), v2_path);
+            let sync = sync_integration::SyncState::open(folder, v3_path.clone(), v2_path, review);
             let store = Store::open_or_migrate(v3_path, None).and_then(|mut store| {
+                if !review {
+                    store.disable_field_review();
+                }
                 store.initialize_pairings(sync.active_sources())?;
                 store.check_on_launch(local_now());
                 Ok(store)
