@@ -30,6 +30,7 @@ const child = spawn(executable, ['--background'], {
   env: {
     ...process.env,
     SCHOOLWORK_TEST_DATA_DIR: folder,
+    SCHOOLWORK_FIELD_REVIEW: '1',
     WEBVIEW2_USER_DATA_FOLDER: join(folder, 'webview'),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + port,
   },
@@ -191,7 +192,7 @@ try {
       'created: 29/11/26, 7:15:' + r.second + ' AM GMT+9',
       'notes: ' + JSON.stringify(r.note || ''),
       'flag: No',
-      'priority: None',
+      'priority: ' + (r.priority ?? 'None'),
       'tags: ' + (r.midnight ? 'Schoolwork-midnight' : ''),
       'parent:',
       'subtask: ""',
@@ -201,6 +202,7 @@ try {
     const tick = await ticket(source);
     assert.equal(tick.status, 200);
     if (fields.create_capable) assert.equal(tick.data.create_capable, true);
+    if (fields.field_capable) assert.equal(tick.data.field_capable, true);
     const body = {
       ...source.auth,
       calendar_id: source.cal,
@@ -711,6 +713,174 @@ try {
   assert.deepEqual(bound.extra.earlyAlert, { amount: 15, unit: 'minutes' });
   assert.ok(!bound.creation && bound.apple);
   console.log('PASS paired full editor, explicit midnight, completion, class and local alert retention.');
+
+  const fieldsList = await pair('Notes review');
+  const fieldRow = reminder('field-item', 'Field review', 52, { note, priority: 'Low' });
+  const weekly = reminder('field-weekly', 'Weekly notes', 53, { repeat: true });
+  const reviewRows = [fieldRow, weekly];
+  const exchange = (fields = {}) =>
+    send(fieldsList, reviewRows, true, 200, { field_capable: true, ...fields });
+  const selectList = async source => {
+    const id = 'row-list-' + source.id;
+    await waitForDom(get(id) + ' != null');
+    await click(id);
+  };
+  const fieldLayout = async selectors => {
+    for (const [width, height] of [[970, 680], [520, 470]]) {
+      await evaluate('', 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      await delay(80);
+      const sizes = await evaluate(JSON.stringify(['html', '#assignment-scroll', ...selectors]) +
+        '.map(s=>{const e=document.querySelector(s); return [s,e?.clientWidth,e?.scrollWidth]})');
+      assert.ok(sizes.every(([, w, full]) => w > 0 && full <= w + 1), JSON.stringify({width, sizes}));
+    }
+    await evaluate('', 'Emulation.clearDeviceMetricsOverride', {});
+  };
+  const openFields = async (item, editable) => {
+    const button = get('task-card-' + item.id) + "?.querySelector('.card-actions button[aria-label^=Edit]')";
+    await waitForDom(button + ' != null');
+    await evaluate(button + '.click()');
+    await waitForDom(get('editor') + '.open');
+    assert.equal(await evaluate(get('apple-fields') + '.hidden'), false);
+    assert.equal(await evaluate(get('apple-notes') + '.readOnly'), !editable);
+    assert.equal(await evaluate(get('apple-priority') + '.disabled'), !editable);
+    if (!editable) await click('cancel');
+  };
+  await click('add');
+  await waitForDom(get('editor') + '.open');
+  assert.equal(await evaluate(get('apple-fields') + '.hidden'), true);
+  await click('cancel');
+  await send(fieldsList, reviewRows, false);
+  await selectList(fieldsList);
+  await openFields(await getItem(fieldsList, fieldRow.title), false);
+  fieldRow.title = 'Legacy companion';
+  await send(fieldsList, reviewRows);
+  const legacy = await getItem(fieldsList, fieldRow.title);
+  assert.equal(legacy.apple.fieldEditable ?? false, false);
+  const card = get('task-card-' + legacy.id);
+  const rendered = () => waitForDom(card + '?.textContent.includes(' + JSON.stringify(fieldRow.title) + ')');
+  await rendered();
+  await openFields(legacy, false);
+  fieldRow.title = 'Field companion';
+  await exchange();
+  await rendered();
+  await openFields(await getItem(fieldsList, weekly.title), false);
+  console.log('PASS local editor hides Apple fields and one-way, legacy and recurring reminders lock them.');
+
+  const currentReminder = () => byId(legacy.id);
+  const editFields = async (notes, priority) => {
+    const item = await currentReminder();
+    assert.equal(item.apple.fieldEditable, true);
+    await openFields(item, true);
+    for (const [field, value] of Object.entries({ notes, priority })) {
+      const control = get('apple-' + field);
+      assert.equal(await evaluate(control + '.value'), item.apple[field]);
+      await evaluate(control + '.value = ' + JSON.stringify(value));
+      for (const event of ['input', 'change']) {
+        await evaluate(control + ".dispatchEvent(new Event('" + event + "', { bubbles: true }))");
+      }
+    }
+    await click('save');
+    await waitForDom('!' + get('editor') + '.open');
+    const saved = await currentReminder();
+    assert.equal(saved.apple.notes, notes);
+    assert.equal(saved.apple.priority, priority);
+  };
+  const command = async () => {
+    const { edits } = await exchange();
+    assert.equal(edits.length, 1);
+    assert.equal(edits[0].externalId, fieldRow.id);
+    assert.equal(edits[0].calendarId, fieldsList.cal);
+    return edits[0];
+  };
+  const acknowledge = async pending => {
+    const ids = Object.values(pending).map(field => field.opId);
+    const ack = await exchange({ outcomes: Object.fromEntries(ids.map(id => [id, 'applied'])) });
+    assert.deepEqual(ack.confirmed.slice().sort(), ids.sort());
+    assert.equal((await status(fieldsList)).pendingCount, 0);
+    assert.deepEqual((await exchange()).edits, []);
+  };
+  const spaced = '  📝 漢字\n---\n"quoted"\n  ';
+  await editFields(spaced, 'high');
+  fieldRow.title = 'Phone renamed';
+  const requestFields = await command();
+  assert.equal(requestFields.agreed.notes, note);
+  assert.equal(requestFields.agreed.priority, 'low');
+  assert.deepEqual(Object.keys(requestFields.pending).sort(), ['notes', 'priority']);
+  assert.equal(requestFields.pending.notes.value, spaced);
+  assert.equal(requestFields.pending.priority.value, 'high');
+  assert.equal((await currentReminder()).details.title, fieldRow.title);
+  fieldRow.note = spaced;
+  fieldRow.priority = 'High';
+  await acknowledge(requestFields.pending);
+  await rendered();
+  console.log('PASS editor preserves whitespace and Unicode across a phone rename, field commands and confirmation.');
+
+  await editFields('', 'none');
+  fieldRow.note = 'Competing phone note ' + 'W'.repeat(360);
+  fieldRow.priority = 'Medium';
+  assert.deepEqual((await exchange()).edits, []);
+  await waitForDom(card + '?.querySelector(".sync-conflict[data-field]") != null');
+  await fieldLayout(['#task-card-' + legacy.id, '.sync-conflict[data-field]', '.sync-conflict[data-field] button']);
+  const choose = async (field, label) => {
+    const selector = '.sync-conflict[data-field="' + field + '"] button[aria-label^="' + label + '"]';
+    const button = card + '?.querySelector(' + JSON.stringify(selector) + ')';
+    await waitForDom(button + ' != null');
+    await evaluate(button + '.click()');
+    await waitForDom(button + ' == null');
+  };
+  await choose('priority', 'Use iPhone');
+  assert.equal((await currentReminder()).apple.priority, 'medium');
+  assert.ok((await currentReminder()).apple.conflicts.notes);
+  await choose('notes', 'Keep PC');
+  const clear = await command();
+  assert.deepEqual(Object.keys(clear.pending), ['notes']);
+  assert.equal(clear.agreed.notes, fieldRow.note);
+  assert.equal(clear.pending.notes.value, '');
+  fieldRow.note = '';
+  await acknowledge(clear.pending);
+  assert.equal((await currentReminder()).apple.notes, '');
+  console.log('PASS separate priority and notes conflicts honor Use iPhone and Keep PC, including a notes clear.');
+
+  await editFields(spaced, 'none');
+  fieldRow.title = 'Downgraded companion';
+  const downgraded = await send(fieldsList, reviewRows);
+  assert.deepEqual(downgraded.edits, []);
+  assert.equal((await currentReminder()).apple.fieldEditable ?? false, false);
+  await rendered();
+  await openFields(await currentReminder(), false);
+  await save(await currentReminder(), { title: 'Legacy title edit' });
+  const mixed = await send(fieldsList, reviewRows);
+  assert.equal(mixed.edits.length, 1);
+  assert.deepEqual(Object.keys(mixed.edits[0].pending), ['title']);
+  assert.equal(mixed.edits[0].agreed.notes, undefined);
+  assert.equal(mixed.edits[0].agreed.priority, undefined);
+  fieldRow.title = mixed.edits[0].pending.title.value;
+  assert.equal(fieldRow.title, 'Legacy title edit');
+  const restored = await command();
+  assert.equal(restored.pending.notes.value, spaced);
+  assert.equal(restored.pending.priority.value, 'none');
+  fieldRow.note = spaced;
+  fieldRow.priority = 'None';
+  await acknowledge(restored.pending);
+  console.log('PASS legacy delivery receives no field commands and pending changes resume on upgrade.');
+
+  // A phone change after the Windows editor opened must survive an unrelated save.
+  await rendered();
+  await openFields(await currentReminder(), true);
+  await fieldLayout(['#editor', '#apple-fields', '#apple-notes', '#apple-priority']);
+  const localNote = 'PC edits only the note';
+  await evaluate(get('apple-notes') + '.value = ' + JSON.stringify(localNote));
+  fieldRow.priority = 'Low';
+  await exchange();
+  await click('save');
+  await waitForDom('!' + get('editor') + '.open');
+  const single = await command();
+  assert.deepEqual(Object.keys(single.pending), ['notes']);
+  assert.equal(single.pending.notes.value, localNote);
+  assert.equal((await currentReminder()).apple.priority, 'low');
+  fieldRow.note = localNote;
+  await acknowledge(single.pending);
+  console.log('PASS compact field controls, long conflicts and an independent phone priority edit during a PC notes save.');
 } finally {
   socket?.close();
   if (child.exitCode === null) {

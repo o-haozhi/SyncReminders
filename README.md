@@ -23,7 +23,7 @@ Built with SwiftUI and targeted for iOS 16.0+, the companion app provides a stre
 - **QR Code Pairing**: Scan the QR in Schoolwork to exchange a five-minute, single-use code for a revocable sync credential. The companion trusts the receiver certificate from the QR.
 - **Secure Keychain Storage**: Pairing tokens and receiver endpoints are encrypted and stored in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 - **Paired lists** show each list’s mode, latest attempt and last successful delivery. Retry one list without resending the others.
-- **EventKit Diagnostic Probe**: Inspect reminder identifiers, due dates, notes, priorities, and export text. Tags shown in the probe are extracted from reminder notes.
+- **EventKit Diagnostic Probe** reads a selected list by its calendar ID. It shows summary counts first. Reveal the private report only when you need identifiers, exact notes, raw priority, dates or the export preview. Copying the report includes that information. Hashtags and the flag estimate come from notes. High priority alone no longer sets the flag estimate.
 
 ### Project Structure
 - `SyncReminders/App/`: SwiftUI application lifecycle and entry point.
@@ -132,6 +132,27 @@ Use the latest copy each time. If the phone installs a second app, the original 
 4. Turn on **Two-Way Sync (Beta)** only for lists where you want PC edits. Read-only lists and recurring reminders cannot receive edits. Turning it off stops further writes and leaves outstanding PC work available for review. A save that already reached Reminders stays on your phone.
 5. Tap **Sync Now** and keep the app open. Lists run in the order shown. **Sync This List** runs just one. Check the current result separately from **Last success**. On Windows, **iPhone Sync** shows the mode, pending work and last receipt known to the PC.
 
+### Review notes and priority on a test list
+
+Ordinary profiles keep Apple notes and priority read-only. This optional test can change real reminders. Use a disposable list with plain text, a separate Windows test profile and a matching companion. Do not use a personal list or a paired list containing important notes.
+
+1. Quit Schoolwork from the tray. Open a new PowerShell window in the repository root and run the following commands. Keep the folder for repeat runs.
+
+```powershell
+$profilePath = Join-Path $env:TEMP ("Schoolwork-Review-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $profilePath
+$env:SCHOOLWORK_TEST_DATA_DIR = $profilePath
+$env:SCHOOLWORK_FIELD_REVIEW = "1"
+& .\Schoolwork\src-tauri\target\release\schoolwork.exe
+```
+
+2. Pair the disposable list with this test profile. Leave at least one reminder in it. On iPhone enable **Two-Way Sync (Beta)** for this list and **Review notes and priority** for this app session. Use **Sync This List**. The session switch covers all eligible two-way lists on the test receiver.
+3. On Windows, open **Edit** for an existing non-recurring reminder. Change **Notes** or **Priority** and save. An empty note clears it. Sync the same list again. Check Apple Reminders and the next receipt before moving on. The controls stay read-only for older companions, recurring items and one-way lists.
+4. If both devices change a field, compare the values and choose **Keep PC** or **Use iPhone** for that field. A pending change stays on Windows if field review stops. Restore both switches and sync again to resume.
+5. Turn off field review, quit Schoolwork from the tray and close the test PowerShell window. Launch normally to return to your usual Windows profile. An iPhone app restart also resets the review switch.
+
+New Windows drafts still send only the title, deadline and completion. Wait for confirmation before testing notes and priority. Rich formatting, native flags, tags, attachments and subtask relationships remain unverified.
+
 ### Add a reminder from Windows
 
 1. Back up the Windows profile and update Windows first. Install the matching companion over the existing app. In the companion, enable **Two-Way Sync (Beta)** on a writable list containing at least one reminder. Tap **Sync Now** to let Windows know the list supports creation.
@@ -164,7 +185,7 @@ On iPhone, open the list’s menu and choose **Remove Pairing** to forget only t
 
 ## Windows and companion regression checks
 
-On Windows, build the standalone release as described above and quit Schoolwork from the tray. Run `node scripts/test_windows_sync.mjs` from the repository root with Node.js 22.4 or later and WebView2 installed. The test launches the release with an isolated temporary profile, checks the tray and visible window, and sends synthetic reminders to a loopback HTTPS receiver. It checks pairing, moves in both orders, settings after re-pairing, a title-only save in an open editor, pending edits, creation through Quick Add and the full editor, lost confirmations, manual recovery, list-specific revocation and replacement, and the two supported window sizes. It never connects to your phone.
+On Windows, build the standalone release as described above and quit Schoolwork from the tray. Run `node scripts/test_windows_sync.mjs` from the repository root with Node.js 22.4 or later and WebView2 installed. The test launches the release with an isolated temporary profile, checks the tray and visible window, and sends synthetic reminders to a loopback HTTPS receiver. It checks pairing, moves in both orders, settings after re-pairing, a title-only save in an open editor, pending edits, creation through Quick Add and the full editor, lost confirmations, manual recovery, list-specific revocation and replacement, gated notes and priority changes, independent conflicts, older clients and the two supported window sizes. It never connects to your phone.
 
 From the repository root run `python3 scripts/test_companion.py -v` (Windows with Python installed can use `py -3 scripts/test_companion.py -v`). This checks the temporary project copy and simulates an xtool build failure. With `swiftc` on PATH it also runs the Swift pairing, coordinator and writeback logic with simulated storage, calendars and network responses. Without a compiler that check reports a skip.
 

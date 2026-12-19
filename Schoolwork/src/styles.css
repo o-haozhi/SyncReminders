@@ -582,6 +582,15 @@ button#creation-summary { cursor: pointer; border: 0; }
   border-radius: .5rem;
 }
 .sync-conflict legend { font-weight: 600; }
+.sync-conflict[data-field] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .5rem;
+}
+.sync-conflict[data-field] .conflict-option { flex-direction: column; min-width: 0; }
+.sync-conflict[data-field] button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.sync-conflict[data-field] span { width: 100%; max-height: 10rem; overflow: auto; white-space: break-spaces; }
+#apple-notes { width: 100%; resize: vertical; padding: .5rem; border: 1px solid #c4cbde; border-radius: .4rem; background: var(--paper); }
 .conflict-option { display: flex; align-items: baseline; gap: .5rem; margin: .25rem 0; }
 .conflict-option button { flex-shrink: 0; }
 .conflict-option span { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -731,6 +740,12 @@ select {
 .reminder-header h1 { font-size: 1.28rem; letter-spacing: -.02em; }
 .notices { overflow: auto; }
 .notices li { border: 1px solid var(--line); border-radius: .55rem; background: var(--paper); padding: .65rem .75rem; margin-bottom: .35rem; }
+
+@media (max-width: 720px) {
+  .task-card.field-review { grid-template-columns: auto minmax(0, 1fr); }
+  .task-card.field-review .card-actions { grid-column: 2; flex-wrap: wrap; }
+  .sync-conflict[data-field] button { padding-inline: .4rem; }
+}
 
 @media (max-width: 640px) {
   .app { grid-template-columns: clamp(12rem, 30vw, 15rem) minmax(0, 1fr); }

@@ -242,6 +242,18 @@
           </div>
         </div>
         <p id="apple-edit-note" class="field-note" hidden></p>
+        <div id="apple-fields" hidden>
+          <label for="apple-notes">Notes <span id="apple-notes-status"></span></label>
+          <textarea id="apple-notes" rows="3" aria-describedby="apple-notes-help"></textarea>
+          <p id="apple-notes-help" class="field-note">Up to 32,768 UTF-8 bytes. Leave blank to clear notes.</p>
+          <label for="apple-priority">Priority <span id="apple-priority-status"></span></label>
+          <select id="apple-priority">
+            <option value="none">None</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+          </select>
+        </div>
         <div id="task-placement" class="deadline-fields">
           <div><label for="task-list">List</label><select id="task-list"></select></div>
           <div id="task-section-field" hidden><label for="task-section">Section</label><select id="task-section"></select></div>

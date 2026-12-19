@@ -1,6 +1,6 @@
 import './styles.css';
 import { listen } from '@tauri-apps/api/event';
-import { api, reminderChoice, type Assignment, type Draft, type TaskDetails } from './bridge';
+import { api, priority, reminderChoice, type AppleDetails, type Assignment, type Draft, type FieldEdits, type TaskDetails } from './bridge';
 import { element, errorText, message, node } from './ui';
 import { setupReminderImport } from './reminders-import';
 import { setupPhoneSync } from './phone-sync';
@@ -664,9 +664,15 @@ function restoreCompletionFocus(): void {
 
 function addConflictChoices(body: HTMLElement, item: Assignment): void {
   if (!item.apple) return;
-  const { title, deadline, completed } = item.apple.conflicts;
+  const { title, deadline, completed, notes, priority } = item.apple.conflicts;
+  const paused = !allowFields(item.apple);
+  if (paused && (notes || priority)) {
+    body.append(node('p', 'task-notes', 'Sync with field review enabled to resolve notes or priority.'));
+  }
   const add = (field: string, conflictId: string, pc: string, phone: string): void => {
     const group = node('fieldset', 'sync-conflict', '');
+    const compare = field === 'Notes' || field === 'Priority';
+    if (compare) group.dataset.field = field.toLowerCase();
     group.append(node('legend', '', field + ' needs review'));
     for (const [choice, label, value] of [['keepPc', 'Keep PC', pc], ['usePhone', 'Use iPhone', phone]] as const) {
       const option = node('div', 'conflict-option', '');
@@ -675,12 +681,24 @@ function addConflictChoices(body: HTMLElement, item: Assignment): void {
       button.setAttribute('aria-label', label + ' ' + field + ' for ' + item.details.title + ': ' + value);
       button.addEventListener('click', () => void mutate(pageError,
         () => api.resolveSyncConflict(item.id, conflictId, choice)));
-      option.append(button, node('span', '', value));
+      const preview = node('span', '', value);
+      if (compare) {
+        button.setAttribute('aria-label', label + ' ' + field + ' for ' + item.details.title);
+        button.disabled = paused;
+        preview.tabIndex = 0;
+        preview.dir = 'auto';
+      }
+      option.append(button, preview);
       group.append(option);
     }
     body.append(group);
   };
   if (title) add('Title', title.id, item.details.title, title.phone);
+  if (notes) {
+    const display = (value: string) => value === '' ? '(Empty)' : value.trim() ? value : '(Whitespace only)\n' + value;
+    add('Notes', notes.id, display(item.apple.notes), display(notes.phone));
+  }
+  if (priority) add('Priority', priority.id, item.apple.priority, priority.phone);
   if (deadline) {
     const format = (date: string | null, time: string | null): string =>
       date ? (time ? date + ' at ' + time.slice(0, 5) : date + ' (all day)') : 'No date';
@@ -872,7 +890,10 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
   if (item.createdOnPc && apple && !locked && !apple.missingReview && !apple.pendingFields.length && !Object.values(apple.conflicts).some(Boolean)) {
     metaLine.append(node('span', 'meta-pill creation-status', 'Confirmed on iPhone'));
   }
-  if (!locked) addConflictChoices(body, item);
+  if (!locked) {
+    if (apple?.conflicts.notes || apple?.conflicts.priority) card.classList.add('field-review');
+    addConflictChoices(body, item);
+  }
 
   // Subtasks
   if (details.subtasks.length > 0) {
@@ -1114,6 +1135,48 @@ quickAddForm.addEventListener('submit', async event => {
   }
 });
 
+const appleNotes = element('apple-notes', HTMLTextAreaElement);
+const applePriority = element('apple-priority', HTMLSelectElement);
+
+function allowFields(apple: AppleDetails): boolean {
+  return Boolean(apple.sourceId && apple.fieldEditable && apple.editable && !apple.recurring &&
+    !apple.suspended && !apple.revoked && !apple.missingReview);
+}
+
+function openAppleFields(apple?: AppleDetails | null): void {
+  element('apple-fields', HTMLDivElement).hidden = !apple;
+  appleNotes.value = apple?.notes ?? '';
+  applePriority.value = apple?.priority ?? 'none';
+  const editable = apple && allowFields(apple);
+  appleNotes.readOnly = !editable || Boolean(apple?.conflicts.notes);
+  applePriority.disabled = !editable || Boolean(apple?.conflicts.priority);
+  element('apple-notes-help', HTMLParagraphElement).hidden = appleNotes.readOnly;
+  if (!apple) return;
+  for (const field of ['notes', 'priority'] as const) {
+    element('apple-' + field + '-status', HTMLSpanElement).textContent =
+      apple.conflicts[field] ? 'Needs review' : !editable ? 'Read-only' :
+        apple.pendingFields.includes(field) ? 'Pending sync' : '';
+  }
+}
+
+function readAppleFields(apple?: AppleDetails | null): FieldEdits | undefined {
+  if (!apple?.sourceId || !allowFields(apple)) return;
+  const edits: FieldEdits = { sourceId: apple.sourceId };
+  // Textareas expose LF even for CRLF input. Keep the exact snapshot as the stale-edit guard.
+  const value = appleNotes.value;
+  if (!apple.conflicts.notes && value !== apple.notes.replace(/\r\n?/g, '\n')) {
+    if (value.includes('\0') || new TextEncoder().encode(value).length > 32768) {
+      appleNotes.focus();
+      throw new Error('Notes must fit in 32,768 UTF-8 bytes and contain no null characters.');
+    }
+    edits.notes = { original: apple.notes, value };
+  }
+  if (!apple.conflicts.priority && applePriority.value !== apple.priority) {
+    edits.priority = { original: apple.priority, value: priority(applePriority.value) };
+  }
+  return edits.notes || edits.priority ? edits : undefined;
+}
+
 function openEditor(item?: Assignment): void {
   if (!data || changing || item?.apple?.revoked || item?.apple?.suspended || item?.apple?.missingReview) return;
   editing = item;
@@ -1128,6 +1191,7 @@ function openEditor(item?: Assignment): void {
 
   const defaultList = currentView.startsWith('list:') ? currentView.slice(5) : '';
   taskEditor.open(data.organizer, item, defaultList, data.createListIds);
+  openAppleFields(item?.apple);
 
   title.readOnly = readOnlyApple || Boolean(item?.apple?.conflicts.title);
   dueDate.readOnly = readOnlyApple || Boolean(item?.apple?.conflicts.deadline);
@@ -1222,8 +1286,10 @@ editor.addEventListener('cancel', event => {
 form.addEventListener('submit', async event => {
   event.preventDefault();
   let extra: ReturnType<typeof taskEditor.read>;
+  let fieldEdits: FieldEdits | undefined;
   try {
     extra = taskEditor.read();
+    fieldEdits = readAppleFields(editing?.apple);
   } catch (error) {
     message(editorError, errorText(error));
     return;
@@ -1240,6 +1306,7 @@ form.addEventListener('submit', async event => {
     original: editing.details,
     originalEarlyAlert: editing.extra.earlyAlert ?? null,
     scope: taskEditor.scope(),
+    ...(fieldEdits ? { fieldEdits } : {}),
   } : undefined;
   const paired = !editing && data?.organizer.lists.some(l => l.apple && l.id === extra?.listId);
   const saved = await mutate(editorError, () => paired && extra ? api.queueCreation(draft, extra) : api.save(editing?.id ?? null, draft, extra, context));

@@ -88,6 +88,12 @@ interface FieldConflict<T> {
   phone: T;
 }
 
+export interface FieldEdits {
+  sourceId: string;
+  notes?: { original: string; value: string };
+  priority?: { original: Priority; value: Priority };
+}
+
 export interface AppleDetails {
   revoked: boolean;
   suspended: boolean;
@@ -96,11 +102,15 @@ export interface AppleDetails {
     title: FieldConflict<string> | null;
     deadline: FieldConflict<[string | null, string | null]> | null;
     completed: FieldConflict<boolean> | null;
+    notes: FieldConflict<string> | null;
+    priority: FieldConflict<Priority> | null;
   };
   listName: string;
   notes: string;
   flagged: boolean;
-  priority: string;
+  priority: Priority;
+  fieldEditable: boolean;
+  sourceId: string | null;
   tags: string[];
   subtasks: string[];
   recurring: boolean;
@@ -392,11 +402,15 @@ function appleDetails(raw: unknown): AppleDetails | null {
       title: fieldConflict(conflicts.title, phone => text(phone, 'iPhone title')),
       deadline: fieldConflict(conflicts.deadline, conflictDeadline),
       completed: fieldConflict(conflicts.completed, phone => boolean(phone, 'iPhone completion')),
+      notes: fieldConflict(conflicts.notes, phone => string(phone, 'iPhone notes')),
+      priority: fieldConflict(conflicts.priority, priority),
     },
     listName: text(value.listName, 'Apple list name'),
     notes: string(value.notes, 'notes'),
     flagged: boolean(value.flagged, 'flag'),
-    priority: text(value.priority, 'priority'),
+    priority: priority(value.priority),
+    fieldEditable: boolean(value.fieldEditable ?? false, 'Apple field editing'),
+    sourceId: optionalId(value.sourceId ?? null),
     tags: list(value.tags, 'tags').map(tag => text(tag, 'tag')),
     subtasks: list(value.subtasks, 'subtasks').map(task => text(task, 'subtask')),
     recurring: boolean(value.recurring ?? false, 'Apple reminder recurrence'),
@@ -525,6 +539,7 @@ export const api = {
   snapshot: async () => decodeSnapshot(await invoke('snapshot')),
   save: async (id: string | null, details: Draft, extra?: TaskDetails, context?: {
     original: Draft; originalEarlyAlert: EarlyAlert | null; scope: EditScope;
+    fieldEdits?: FieldEdits;
   }) =>
     decodeSnapshot(await invoke('save', { id, details, extra, context })),
   organize: async (action: OrganizerAction) => decodeSnapshot(await invoke('organize', { action })),
