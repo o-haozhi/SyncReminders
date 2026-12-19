@@ -374,23 +374,10 @@ impl Phone {
     }
 
     fn packet(&self, pair: &Pairing, rows: &[(&str, &str)], two_way: bool) -> Value {
-        let mut body = json!({"list_name": pair.list_name, "pairing_token": pair.pairing_token});
+        let body = json!({"list_name": pair.list_name, "pairing_token": pair.pairing_token});
         let (status, ticket) = request(&self.listener, &self.client, "/v1/sync-ticket", body.clone());
         assert_eq!(status, 200, "{ticket}");
-        let mut export = String::from("Schoolwork export v2");
-        for (id, title) in rows {
-            export.push_str(&format!(
-                "\n---\n   id: {id}\n   title: {}\n   list: {}\n   due: 20 Dec 2030 at 12:00 AM\n   completed: No\n   created: 29/11/26, 7:15:23 AM GMT+9\n   notes: \"\"\n   flag: No\n   priority: none\n   tags: \n   parent: \n   subtask: \"\"\n   recurring: No",
-                json!(title), pair.list_name
-            ));
-        }
-        body["delivery_id"] = ticket["delivery_id"].clone();
-        body["calendar_id"] = json!(format!("cal-{}", pair.list_name));
-        body["two_way"] = json!(two_way);
-        body["writeback"] = json!(two_way);
-        body["count"] = json!(rows.len());
-        body["export"] = json!(export);
-        body
+        snapshot_packet(pair, rows, two_way, body, ticket)
     }
 
     fn send(&self, packet: Value, expected: u16) -> Value {
@@ -646,4 +633,121 @@ fn direct_qr_replacement_invalidates_the_review_even_when_the_source_id_stays_th
     assert_eq!(status, 200);
     assert!(approve(&current).is_ok());
     assert!(approve(&prior).is_err());
+}
+
+fn snapshot_packet(pair: &Pairing, rows: &[(&str, &str)], two_way: bool, mut body: Value, ticket: Value) -> Value {
+    let mut export = String::from("Schoolwork export v2");
+    for (id, title) in rows {
+        export.push_str(&format!(
+            "\n---\n   id: {id}\n   title: {}\n   list: {}\n   due: 20 Dec 2030 at 12:00 AM\n   completed: No\n   created: 29/11/26, 7:15:23 AM GMT+9\n   notes: \"\"\n   flag: No\n   priority: none\n   tags: \n   parent: \n   subtask: \"\"\n   recurring: No",
+            json!(title), pair.list_name
+        ));
+    }
+    body["delivery_id"] = ticket["delivery_id"].clone();
+    body["calendar_id"] = json!(format!("cal-{}", pair.list_name));
+    body["two_way"] = json!(two_way);
+    body["writeback"] = json!(two_way);
+    body["count"] = json!(rows.len());
+    body["export"] = json!(export);
+    body
+}
+struct DirectPhone {
+    service: Service,
+    store: Arc<Mutex<Store>>,
+}
+
+impl DirectPhone {
+    fn new(dir: &Path) -> Self {
+        Self {
+            service: Service::open(dir).unwrap(),
+            store: Arc::new(Mutex::new(Store::open(dir.join("store.json")).unwrap())),
+        }
+    }
+
+    fn packet(&self, pair: &Pairing, rows: &[(&str, &str)], two_way: bool) -> Value {
+        let body = json!({"list_name": pair.list_name, "pairing_token": pair.pairing_token});
+        let ticket = self.service.ticket(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(ticket["create_capable"], true);
+        snapshot_packet(pair, rows, two_way, body, ticket)
+    }
+
+    fn send(&self, packet: Value, expected: u16) -> Value {
+        let result = self.service.sync(&serde_json::to_vec(&packet).unwrap(),
+            &store_handler(self.store.clone()), &AtomicBool::new(false));
+        match result {
+            Ok(value) => { assert_eq!(expected, 200, "{value}"); value }
+            Err(Reject(status, error)) => { assert_eq!(expected, status, "{error}"); json!({"error":error}) }
+        }
+    }
+
+    fn rows(&self) -> Vec<Value> {
+        let view = serde_json::to_value(self.store.lock().unwrap().snapshot(local_now())).unwrap();
+        view["assignments"].as_array().unwrap().clone()
+    }
+}
+
+#[test]
+fn create_requires_consent_and_unique_verified_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone = DirectPhone::new(dir.path());
+    let pair = phone.service.pair(LIST).unwrap();
+    let mut body = phone.packet(&pair, &[("a", "A"), ("b", "B")], true);
+    let legacy = phone.send(body.clone(), 200);
+    assert!(legacy.get("creates").is_none());
+    body["create_capable"] = json!(true);
+    assert_eq!(phone.send(body.clone(), 409)["error"], "delivery_conflict");
+    for (field, value) in [("writeback", json!(false)), ("two_way", json!(false)), ("calendar_id", Value::Null)] {
+        let mut disabled = body.clone();
+        disabled[field] = value;
+        phone.send(disabled, 422);
+    }
+    let op = "ac51ffdc-3dbc-4ef1-9a23-222222222222".to_owned();
+    for results in [
+        json!({(op.clone()): "missing"}),
+        json!({(op.clone()): "a", (Uuid::new_v4().to_string()): "a"}),
+        json!({(op.clone()): "a", (op.to_uppercase()): "b"}),
+        json!({(Uuid::nil().to_string()): "a"}),
+    ] {
+        body["create_results"] = results;
+        phone.send(body.clone(), 422);
+    }
+    body["create_capable"] = json!(false);
+    body["create_results"] = json!({(op): "a"});
+    phone.send(body, 422);
+}
+
+#[test]
+fn create_receipt_replay_never_reissues_a_write_and_mapping_preserves_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone = DirectPhone::new(dir.path());
+    let pair = phone.service.pair(LIST).unwrap();
+    let packet = |rows: &[(&str, &str)]| {
+        let mut body = phone.packet(&pair, rows, true);
+        body["create_capable"] = json!(true);
+        body
+    };
+    let initial = [("a", "A")];
+    phone.send(packet(&initial), 200);
+    let mut draft: schoolwork_core::Draft = serde_json::from_value(phone.rows()[0]["details"].clone()).unwrap();
+    draft.title = "Lab report".into();
+    let mut extra = schoolwork_core::AssignmentExtra::default();
+    extra.list_id = Some(pair.source_id);
+    phone.store.lock().unwrap().queue_creation(draft, extra, local_now()).unwrap();
+    let delivery = packet(&initial);
+    let sent = phone.send(delivery.clone(), 200);
+    assert_eq!(sent["creates"].as_array().unwrap().len(), 1);
+    let create = &sent["creates"][0];
+    let op = create["opId"].as_str().unwrap();
+    assert_eq!(phone.send(delivery, 200)["creates"], json!([]));
+    let mut verified = packet(&[("a", "A"), ("b", "Lab report")]);
+    verified["create_results"] = json!({(op): "b"});
+    let linked = phone.send(verified.clone(), 200);
+    assert_eq!(linked["created"], json!([op]));
+    assert_eq!(linked["create_reviews"], 0);
+    assert_eq!(phone.send(verified.clone(), 200), linked);
+    verified["create_results"] = json!({});
+    assert_eq!(phone.send(verified, 409)["error"], "delivery_conflict");
+    let rows = phone.rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r["id"] == create["originId"]));
 }

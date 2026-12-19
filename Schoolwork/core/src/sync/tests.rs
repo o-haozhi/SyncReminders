@@ -19,6 +19,7 @@ fn item(title: &str, seconds: i64) -> SyncItem {
 
 fn batch(source_id: Uuid, list_name: &str, sequence: u64, items: Vec<SyncItem>) -> SyncBatch {
     SyncBatch {
+        create_capable: false, create_results: Default::default(),
         writeback: false,
         outcomes: None,
         source_id, list_name: list_name.into(),
@@ -1740,4 +1741,191 @@ fn revoked_reviews_survive_until_a_fresh_authenticated_snapshot() {
     store.save(Some(conflict.0), draft, now()).unwrap();
     store.resolve_sync_conflict(conflict.0, conflict.1, ConflictChoice::KeepPc, now()).unwrap();
     store.resolve_missing_reminder(review.0, review.1, MissingChoice::KeepCopy).unwrap();
+}
+
+mod creation_tests {
+    use super::*;
+    use crate::AssignmentExtra;
+
+    fn delivery(source: Uuid, sequence: u64) -> SyncBatch {
+        let mut b = writeback_snapshot(source, sequence, vec![item("Anchor", 1)]);
+        b.create_capable = true;
+        b
+    }
+
+    fn enqueue(store: &mut Store, source: Uuid) -> Uuid {
+        let details = item("Draft", 2).draft("Physics", ReminderChoice::Both);
+        let extra = AssignmentExtra { list_id: Some(source), ..Default::default() };
+        store.queue_creation(details, extra, now()).unwrap();
+        store.data.assignments.last().unwrap().id
+    }
+
+    fn proof(source: Uuid, sequence: u64, op: Uuid) -> SyncBatch {
+        let mut b = delivery(source, sequence);
+        let mut phone = item("Phone revision", 2);
+        phone.external_id = Some("apple-id".into());
+        phone.completed = true;
+        phone.due_date = None;
+        b.items.push(phone);
+        b.create_results.insert(op, "apple-id".into());
+        b
+    }
+
+    #[test]
+    fn desktop_approval_waits_for_a_live_phone_request_before_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("store")).unwrap();
+        let source = Uuid::new_v4();
+        let mut initial = delivery(source, 1);
+        initial.items[0].external_id = Some("old".into());
+        store.apply_sync(initial, now()).unwrap();
+        let draft = enqueue(&mut store, source);
+        let mut changed = delivery(source, 2);
+        changed.items[0].external_id = Some("replacement".into());
+        assert_eq!(store.apply_sync(changed.clone(), now()).unwrap_err(), "link_review_required");
+        let review = store.preview_sync_links(&changed).unwrap();
+        let approved = store.approve_sync_links(&changed, review.revision, now()).unwrap();
+        assert!(approved.creates.is_empty());
+        let mut next = delivery(source, 3);
+        next.items = changed.items;
+        let commands = store.apply_sync(next, now()).unwrap().creates;
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].origin_id, draft);
+    }
+
+    #[test]
+    fn explicit_creation_proof_takes_precedence_over_a_reused_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("store")).unwrap();
+        let source = Uuid::new_v4();
+        let mut first = delivery(source, 1);
+        let mut removed = item("Older unrelated task", 2);
+        removed.external_id = Some("retired".into());
+        first.items.push(removed);
+        store.apply_sync(first.clone(), now()).unwrap();
+        let id = enqueue(&mut store, source);
+        let mut next = delivery(source, 2);
+        next.items = first.items;
+        let command = store.apply_sync(next, now()).unwrap().creates.remove(0);
+        let receipt = store.apply_sync(proof(source, 3, command.op_id), now()).unwrap();
+        assert_eq!(receipt.created, vec![command.op_id]);
+        assert_eq!(receipt.deleted, 1);
+        let view = store.snapshot(now());
+        let row = view.assignments.iter().find(|row| row.id == id).unwrap();
+        assert!(row.created_on_pc && row.creation.is_none());
+        assert_eq!(row.details.course, "Physics");
+    }
+
+    #[test]
+    fn manual_link_cannot_discard_another_reminders_pc_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("store")).unwrap();
+        let source = Uuid::new_v4();
+        store.apply_sync(delivery(source, 1), now()).unwrap();
+        let draft = enqueue(&mut store, source);
+        let command = store.apply_sync(delivery(source, 2), now()).unwrap().creates.remove(0);
+        let mut unknown = proof(source, 3, command.op_id);
+        unknown.create_results.clear();
+        store.apply_sync(unknown, now()).unwrap();
+        let target = store.data.assignments.last().unwrap();
+        let id = target.id;
+        let mut details = target.details.clone();
+        details.course = "Geography".into();
+        store.save(Some(id), details, now()).unwrap();
+        let before = fs::read(&store.path).unwrap();
+        assert!(store.resolve_creation(draft, command.op_id, "link", Some(id), now()).is_err());
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+    }
+
+    #[test]
+    fn draft_restart_lost_reply_and_ack_replay_preserve_identity_and_clear_stale_alerts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let mut store = Store::open(path.clone()).unwrap();
+        let source = Uuid::new_v4();
+        store.apply_sync(delivery(source, 1), now()).unwrap();
+        let id = enqueue(&mut store, source);
+        let cancelled = enqueue(&mut store, source);
+        store.delete(cancelled).unwrap();
+        let mut store = Store::open(path.clone()).unwrap();
+        let view = store.snapshot(now());
+        let r = view.assignments.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(r.extra.list_id, Some(source));
+        let mut edit = r.details.clone();
+        edit.due_time = Some(clock(0, 0, 0));
+        store.save_with_extra(Some(id), edit, r.extra.clone(), now()).unwrap();
+        let receipt = store.apply_sync(delivery(source, 2), now()).unwrap();
+        assert_eq!(receipt.creates.len(), 1);
+        let sent = &receipt.creates[0];
+        assert_eq!(sent.due_time, Some(clock(0, 0, 0)));
+        let mut store = Store::open(path.clone()).unwrap();
+        assert!(store.apply_sync(delivery(source, 2), now()).unwrap().creates.is_empty());
+        assert!(store.delete(id).is_err());
+        store.check_on_launch(now());
+        assert!(store.startup_pending.contains(&id));
+        let result = store.apply_sync(proof(source, 3, sent.op_id), now()).unwrap();
+        assert_eq!(result.created, vec![sent.op_id]);
+        assert!(!store.startup_pending.contains(&id));
+        let mut store = Store::open(path).unwrap();
+        let replay = store.apply_sync(proof(source, 4, sent.op_id), now()).unwrap();
+        assert_eq!(replay.created, result.created);
+        assert_eq!((replay.updated, replay.added), (0, 0));
+        assert_eq!(store.data.assignments.len(), 2);
+        let r = store.data.assignments.iter().find(|r| r.id == id).unwrap();
+        assert!(r.submitted);
+        assert_eq!(r.details.title, "Phone revision");
+        assert_eq!(r.details.course, "Physics");
+        assert!(r.details.due_date.is_none());
+    }
+
+    #[test]
+    fn later_pc_edits_conflict_with_independent_phone_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("store")).unwrap();
+        let source = Uuid::new_v4();
+        store.apply_sync(delivery(source, 1), now()).unwrap();
+        let id = enqueue(&mut store, source);
+        let op = store.apply_sync(delivery(source, 2), now()).unwrap().creates[0].op_id;
+        let mut edit = store.data.assignments.last().unwrap().details.clone();
+        edit.title = "PC revision".into();
+        store.save(Some(id), edit, now()).unwrap();
+        let mut b = proof(source, 3, op);
+        b.outcomes = Some(Default::default());
+        let receipt = store.apply_sync(b, now()).unwrap();
+        assert_eq!(receipt.conflicts, 1);
+        let row = store.data.assignments.last().unwrap();
+        assert_eq!(row.details.title, "PC revision");
+        assert_eq!(row.apple.as_ref().unwrap().agreed.as_ref().unwrap().title, "Draft");
+        Store::open(store.path.clone()).unwrap();
+    }
+
+    #[test]
+    fn missing_proof_requires_review_and_replacement_never_reissues() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("store")).unwrap();
+        let source = Uuid::new_v4();
+        store.apply_sync(delivery(source, 1), now()).unwrap();
+        let id = enqueue(&mut store, source);
+        let second = enqueue(&mut store, source);
+        let sent = store.apply_sync(delivery(source, 2), now()).unwrap().creates;
+        let mut b = proof(source, 3, sent[0].op_id);
+        b.create_results.clear();
+        let result = store.apply_sync(b, now()).unwrap();
+        assert_eq!(result.create_reviews, 2);
+        assert!(result.creates.is_empty());
+        let target = store.data.assignments.last().unwrap().id;
+        store.resolve_creation(id, sent[0].op_id, "link", Some(target), now()).unwrap();
+        assert!(store.resolve_creation(second, sent[1].op_id, "link", Some(id), now()).is_err());
+        store.resolve_creation(second, sent[1].op_id, "retry", None, now()).unwrap();
+        assert_eq!(store.sync_status()[0].create_count, 1);
+        store.reset_pairing_consent(source).unwrap();
+        assert!(store.apply_sync(delivery(source, 4), now()).unwrap().creates.is_empty());
+        let view = store.snapshot(now());
+        let r = view.assignments.iter().find(|r| r.id == second).unwrap();
+        let c = r.creation.as_ref().unwrap();
+        assert!(c.paused);
+        assert_ne!(c.op_id, sent[1].op_id);
+        store.resolve_creation(second, c.op_id, "local", None, now()).unwrap();
+        assert!(store.data.assignments.iter().find(|r| r.id == second).unwrap().extra.list_id.is_none());
+    }
 }

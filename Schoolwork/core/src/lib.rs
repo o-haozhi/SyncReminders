@@ -14,7 +14,7 @@ use recurrence::RepeatState;
 mod reminders_import;
 pub use reminders_import::{ImportChoice, ImportPreview};
 mod sync;
-pub use sync::{ConflictChoice, MissingChoice, OperationOutcome, AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
+pub use sync::{ReminderCreate, CreationView, ConflictChoice, MissingChoice, OperationOutcome, AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
 mod organizer;
 pub use organizer::{
     AssignmentExtra, EarlyAlert, EarlyUnit, EditScope, OrganizationGroup, OrganizationList, OrganizationSection,
@@ -279,6 +279,9 @@ pub fn local_now() -> NaiveDateTime {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssignmentView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creation: Option<CreationView>,
+    created_on_pc: bool,
     id: Uuid,
     details: Draft,
     status: Status,
@@ -308,6 +311,8 @@ pub struct Notice {
 
 #[derive(Serialize)]
 pub struct Snapshot {
+    #[serde(rename = "createListIds")]
+    pub create_list_ids: Vec<Uuid>,
     today: NaiveDate,
     assignments: Vec<AssignmentView>,
     pub notices: Vec<Notice>,
@@ -317,6 +322,8 @@ pub struct Snapshot {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Data {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    creations: Vec<sync::creation::Creation>,
     version: u8,
     assignments: Vec<Assignment>,
     #[serde(default)]
@@ -340,7 +347,7 @@ impl Store {
         let data: Data = match File::open(&path) {
             Ok(file) => serde_json::from_reader(io::BufReader::new(file)).map_err(|error| error.to_string())?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Data {
-                version: STORE_VERSION, assignments: Vec::new(), sync_sources: Vec::new(),
+                creations: Vec::new(), version: STORE_VERSION, assignments: Vec::new(), sync_sources: Vec::new(),
                 organizer: OrganizerView::default(),
             },
             Err(error) => return Err(error.to_string()),
@@ -430,15 +437,18 @@ impl Store {
                 status: item.status(now),
             })
         }).collect();
+        let creations = self.creation_index();
         let assignments = ordered.into_iter().map(|item| {
             let apple = item.apple_view(if self.pairing_error.is_none() { &self.data.sync_sources } else { &[] });
+            let (creation, created_on_pc, extra) = self.creation_view(item, creations.get(&item.id).copied());
             AssignmentView {
+                creation, created_on_pc,
                 id: item.id, details: item.details.clone(), status: item.status(now),
                 apple,
-                extra: item.visible_extra(),
+                extra,
             }
         }).collect();
-        Snapshot { today: now.date(), assignments, notices, organizer: self.data.organizer.clone() }
+        Snapshot { create_list_ids: self.create_list_ids(), today: now.date(), assignments, notices, organizer: self.data.organizer.clone() }
     }
 
     pub fn has_due(&self, now: NaiveDateTime) -> bool {
@@ -465,6 +475,7 @@ impl Store {
         details.validate()?;
         let mut next = self.data.clone();
         if let Some(id) = id {
+            if let Some(extra) = &mut extra { next.normalize_creation_extra(id, extra)?; }
             let item = next.assignments.iter_mut().find(|item| item.id == id)
                 .ok_or("That assignment could not be found.")?;
             if item.apple.is_some() { self.require_pairings()?; }
@@ -665,6 +676,7 @@ impl Store {
             return Err("Review the missing iPhone reminder before discarding its PC edits.".into());
         }
         next.protect_successor(id);
+        next.cancel_creation(id)?;
         next.assignments.remove(index);
         next.cancel_arrivals_from(id);
         self.commit(next)?;
@@ -703,6 +715,7 @@ impl Store {
     }
 
     fn commit(&mut self, next: Data) -> Result<(), String> {
+        next.validate_creations()?;
         self.write(&next).map_err(|error| format!("Could not save assignments. {error}"))?;
         self.link_reviews.retain(|_, review| review.unchanged(&self.data, &next));
         self.data = next;

@@ -31,6 +31,7 @@ fn add_group(store: &mut Store, name: &str) -> Uuid {
 
 fn batch(source_id: Uuid, sequence: u64) -> SyncBatch {
     SyncBatch {
+        create_capable: false, create_results: Default::default(),
         writeback: false,
         outcomes: None,
         source_id, list_name: "iPhone list".into(),

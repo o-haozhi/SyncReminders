@@ -9,7 +9,7 @@ mod tests;
 use schoolwork_core::{SyncBatch, SyncReceipt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::net::SocketAddrV4;
@@ -111,6 +111,10 @@ struct SyncRequest {
     #[serde(default)]
     writeback: bool,
     #[serde(default)]
+    create_capable: bool,
+    #[serde(default, deserialize_with = "create_results")]
+    create_results: BTreeMap<Uuid, String>,
+    #[serde(default)]
     outcomes: Option<std::collections::BTreeMap<Uuid, schoolwork_core::OperationOutcome>>,
     list_name: String,
     pairing_token: String,
@@ -121,6 +125,27 @@ struct SyncRequest {
     delivery_id: Uuid,
     count: usize,
     export: String,
+}
+
+// Plain map deserialization silently overwrites repeated operation IDs.
+fn create_results<'de, D: serde::Deserializer<'de>>(input: D) -> Result<BTreeMap<Uuid, String>, D::Error> {
+    struct Results;
+    impl<'de> serde::de::Visitor<'de> for Results {
+        type Value = BTreeMap<Uuid, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("unique create operations and Apple IDs")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut results = BTreeMap::new();
+            while let Some((op, id)) = map.next_entry::<Uuid, String>()? {
+                if results.len() >= 5000 || op.is_nil() || results.insert(op, id).is_some() {
+                    return Err(serde::de::Error::custom("invalid create operations"));
+                }
+            }
+            Ok(results)
+        }
+    }
+    input.deserialize_map(Results)
 }
 
 #[derive(Debug)]
@@ -341,7 +366,7 @@ impl Service {
         source.tickets.push(Ticket { id, sequence: source.sequence, issued_at });
         next.write(&self.path()).map_err(|_| Reject(503, "ticket_service_unavailable"))?;
         *registry = next;
-        Ok(serde_json::json!({ "ok": true, "delivery_id": id }))
+        Ok(serde_json::json!({ "ok": true, "delivery_id": id, "create_capable": true }))
     }
 
     fn sync(
@@ -352,7 +377,7 @@ impl Service {
     ) -> Result<serde_json::Value, Reject> {
         let request: SyncRequest = serde_json::from_slice(body).map_err(|_| Reject(422, "invalid_snapshot"))?;
         if request.export.len() > https::MAX_SNAPSHOT_BODY
-            || (request.outcomes.is_none() && body.len() > https::MAX_SNAPSHOT_BODY)
+            || (request.outcomes.is_none() && request.create_results.is_empty() && body.len() > https::MAX_SNAPSHOT_BODY)
         {
             return Err(Reject(413, "snapshot_too_large"));
         }
@@ -388,9 +413,32 @@ impl Service {
             fingerprint_hasher.update([0]);
             fingerprint_hasher.update(serde_json::to_vec(results).map_err(|_| Reject(422, "invalid_writeback_results"))?);
         }
+        if request.create_capable {
+            if !request.writeback || !request.two_way
+                || request.calendar_id.as_deref().is_none_or(|id| id.trim().is_empty())
+            {
+                return Err(Reject(422, "invalid_create_capability"));
+            }
+            // Preserve legacy delivery digests and canonicalize the UUID-keyed map.
+            fingerprint_hasher.update(b"\0create-v1\0");
+            fingerprint_hasher.update(serde_json::to_vec(&request.create_results)
+                .map_err(|_| Reject(422, "invalid_create_result"))?);
+        }
+        if !request.create_results.is_empty() {
+            let mut available: HashSet<_> = items.iter().filter_map(|item| item.external_id.as_deref()).collect();
+            if !request.create_capable || request.create_results.len() > items.len()
+                || request.create_results.values().any(|id| id.trim().is_empty()
+                    || id.chars().count() > 256 || id.chars().any(char::is_control)
+                    || !available.remove(id.as_str()))
+            {
+                return Err(Reject(422, "invalid_create_result"));
+            }
+        }
         let fingerprint: String = fingerprint_hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         let result = handle(SyncBatch {
             writeback: request.writeback,
+            create_capable: request.create_capable,
+            create_results: request.create_results,
             outcomes: request.outcomes,
             source_id: source.id,
             list_name: source.name.clone(),
@@ -407,10 +455,11 @@ impl Service {
             "delivery_conflict" => Reject(409, "delivery_conflict"),
             "stale_delivery" => Reject(409, "stale_delivery"),
             "ambiguous_identity" => Reject(409, "ambiguous_identity"),
+            "invalid_create_result" => Reject(422, "invalid_create_result"),
             "invalid_snapshot" => Reject(422, "invalid_snapshot"),
             _ => Reject(503, "assignment_store_unavailable"),
         })?;
-        Ok(serde_json::json!({
+        let mut response = serde_json::json!({
             "ok": result.ok,
             "delivery_id": result.delivery_id,
             "receipt": result.receipt,
@@ -421,6 +470,12 @@ impl Service {
             "edits": result.edits,
             "confirmed": result.confirmed,
             "conflicts": result.conflicts,
-        }))
+        });
+        if request.create_capable {
+            response["creates"] = serde_json::json!(result.creates);
+            response["created"] = serde_json::json!(result.created);
+            response["create_reviews"] = serde_json::json!(result.create_reviews);
+        }
+        Ok(response)
     }
 }
