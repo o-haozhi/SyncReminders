@@ -184,7 +184,7 @@ fn main() {
             let v3_path = folder.join("assignments-v3.json");
             let sync = sync_integration::SyncState::open(folder, v3_path.clone(), v2_path);
             let store = Store::open_or_migrate(v3_path, None).and_then(|mut store| {
-                store.restrict_pairings(&sync.active_sources())?;
+                store.initialize_pairings(sync.active_sources())?;
                 store.check_on_launch(local_now());
                 Ok(store)
             })

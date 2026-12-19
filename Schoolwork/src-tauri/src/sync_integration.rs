@@ -127,9 +127,8 @@ impl SyncState {
         }
     }
 
-    pub(crate) fn active_sources(&self) -> std::collections::HashSet<Uuid> {
-        self.service().and_then(Service::list).unwrap_or_default()
-            .into_iter().map(|source| source.source_id).collect()
+    pub(crate) fn active_sources(&self) -> Result<std::collections::HashSet<Uuid>, String> {
+        Ok(self.service()?.list()?.into_iter().map(|source| source.source_id).collect())
     }
 
     fn control(&self) -> Result<MutexGuard<'_, Control>, String> {
@@ -241,6 +240,11 @@ fn after_change(app: &AppHandle) {
 pub(crate) fn refresh_listener(app: &AppHandle) {
     let state = app.state::<SyncState>();
     let Ok(mut control) = state.control() else { return };
+    if let Err(error) = state.service().and_then(Service::list) {
+        control.listener = None;
+        control.message = error;
+        return;
+    }
     if !control.configuration.enabled {
         control.listener = None;
         control.message = control.configuration_error.clone().unwrap_or_else(|| "iPhone Sync is paused.".into());
@@ -319,6 +323,7 @@ pub(crate) fn sync_settings(app: AppHandle) -> Result<Settings, String> {
 #[tauri::command]
 pub(crate) fn configure_sync(app: AppHandle, enabled: bool, hostname: String, address: String, port: u16) -> Result<Settings, String> {
     let state = app.state::<SyncState>();
+    state.service()?.list()?;
     {
         let mut control = state.control()?;
         let mut configuration = control.configuration.clone();
@@ -424,6 +429,8 @@ pub(crate) fn accept_sync_links(app: AppHandle, id: Uuid, delivery_id: String, r
 pub(crate) fn migrate_v2(app: AppHandle) -> Result<schoolwork_core::Snapshot, String> {
     let sync = app.state::<SyncState>();
     let assignments = app.state::<Assignments>();
+    // Uploads acquire the registry before the assignment store.
+    let active = sync.active_sources();
     let mut current = assignments.get()?;
     if !sync.v2_path.is_file() {
         return Err("No Schoolwork 2.4.2 assignment file was found.".into());
@@ -433,10 +440,31 @@ pub(crate) fn migrate_v2(app: AppHandle) -> Result<schoolwork_core::Snapshot, St
     }
     let mut migrated = Store::open_or_migrate(sync.v3_path.clone(), Some(&sync.v2_path))?;
     let now = local_now();
+    migrated.initialize_pairings(active)?;
     migrated.check_on_launch(now);
     let snapshot = migrated.snapshot(now);
     *current = Ok(migrated);
     drop(current);
     after_change(&app);
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_registry_is_not_an_empty_active_set() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let open = || SyncState::open(root.to_owned(), root.join("store.json"), root.join("legacy.json"));
+        let registry = root.join("iphone-pairing").join("sources.json");
+        assert!(open().active_sources().unwrap().is_empty());
+        let empty = fs::read(&registry).unwrap();
+        fs::write(&registry, b"invalid").unwrap();
+        assert!(open().active_sources().is_err());
+        assert_eq!(fs::read(&registry).unwrap(), b"invalid");
+        fs::write(&registry, empty).unwrap();
+        assert!(open().active_sources().unwrap().is_empty());
+    }
 }

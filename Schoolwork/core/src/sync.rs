@@ -88,6 +88,8 @@ pub struct AppleDetails {
     // Projected from the list for the Windows snapshot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revoked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
     #[serde(default)]
     pub pending_fields: Vec<String>,
 }
@@ -318,6 +320,7 @@ impl SyncItem {
             recurring: self.recurring,
             editable: false,
             revoked: false,
+            suspended: false,
             pending_fields: Vec::new(),
             conflicts: FieldConflicts::default(),
             missing_review: None,
@@ -385,9 +388,29 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
 }
 
 impl Store {
+    /// Called on startup and migration. An unavailable registry says nothing
+    /// about revocations. Keep this failure outside Data, even across PC saves.
+    pub fn initialize_pairings(&mut self, active: Result<HashSet<Uuid>, String>) -> Result<(), String> {
+        match active {
+            Ok(ids) => self.restrict_pairings(&ids),
+            Err(error) => {
+                self.pairing_error = Some(format!("{error} Reopen Schoolwork when the registry is available."));
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn require_pairings(&self) -> Result<(), String> {
+        match &self.pairing_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
     // The pairing registry is authoritative, including after an interrupted
     // revocation. Only a new authenticated snapshot may restore editability.
     pub fn restrict_pairings(&mut self, active: &HashSet<Uuid>) -> Result<(), String> {
+        self.require_pairings()?;
         self.active_pairings.clone_from(active);
         self.disable_pairings(|id| !active.contains(&id))
     }
@@ -395,6 +418,7 @@ impl Store {
     /// A new credential must opt in independently. Keep the calendar binding,
     /// pending operations, last receipt and move history for this same list.
     pub fn reset_pairing_consent(&mut self, id: Uuid) -> Result<(), String> {
+        self.require_pairings()?;
         if !self.data.sync_sources.iter().any(|s| s.status.source_id == id && s.two_way) {
             return Ok(());
         }
@@ -408,6 +432,7 @@ impl Store {
     }
 
     pub fn revoke_pairing(&mut self, revoked: Uuid) -> Result<(), String> {
+        self.require_pairings()?;
         self.active_pairings.remove(&revoked);
         self.disable_pairings(|id| id == revoked)
     }
@@ -434,7 +459,7 @@ impl Store {
 
     pub fn sync_status(&self) -> Vec<SyncStatus> {
         let mut statuses: Vec<_> = self.data.sync_sources.iter().map(|source| SyncStatus {
-            two_way: source.two_way && source.calendar_id.is_some(),
+            two_way: self.pairing_error.is_none() && source.two_way && source.calendar_id.is_some(),
             pending_count: 0, conflict_count: 0, missing_count: 0,
             ..source.status.clone()
         }).collect();
@@ -463,6 +488,7 @@ impl Store {
     }
 
     pub fn preview_sync_links(&self, batch: &SyncBatch) -> Result<LinkPreview, String> {
+        self.require_pairings()?;
         batch.validate()?;
         Ok(self.plan_links(batch).preview)
     }
@@ -553,6 +579,7 @@ impl Store {
     fn commit_sync(
         &mut self, batch: &SyncBatch, approved_revision: Option<Uuid>, now: NaiveDateTime,
     ) -> Result<SyncReceipt, String> {
+        self.require_pairings()?;
         batch.validate()?;
         if let Some(source) = self.sync_source(batch.source_id) {
             if let Some(delivery) = source.deliveries.iter()

@@ -82,6 +82,7 @@ fn resolve_operation<T>(pending: &mut Option<PendingField<T>>, choice: ConflictC
 
 impl Store {
     pub fn resolve_missing_reminder(&mut self, id: Uuid, review_id: Uuid, choice: MissingChoice) -> Result<(), String> {
+        self.require_pairings()?;
         const STALE: &str = "This missing reminder changed. Review the current list.";
         let mut next = self.data.clone();
         let index = next.assignments.iter().position(|row| row.id == id).ok_or(STALE)?;
@@ -116,6 +117,7 @@ impl Store {
     pub fn resolve_sync_conflict(
         &mut self, id: Uuid, conflict_id: Uuid, choice: ConflictChoice, now: NaiveDateTime,
     ) -> Result<(), String> {
+        self.require_pairings()?;
         const STALE: &str = "This conflict changed. Review the current reminder.";
         let mut next = self.data.clone();
         let row = next.assignments.iter_mut().find(|row| row.id == id).ok_or(STALE)?;

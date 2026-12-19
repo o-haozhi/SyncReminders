@@ -152,6 +152,7 @@ impl Assignment {
         let mut details = source.details.clone();
         let list = sources.iter().find(|s| s.status.source_id == source.source_id);
         details.revoked = list.is_some_and(|s| s.revoked);
+        details.suspended = list.is_none();
         let is_two_way = list.is_some_and(|s| !s.revoked && s.two_way && s.calendar_id.is_some());
         let editable = is_two_way && source.external_id.is_some() && !details.recurring && details.missing_review.is_none();
         details.editable = editable;
@@ -328,6 +329,7 @@ pub struct Store {
     path: PathBuf,
     data: Data,
     active_pairings: HashSet<Uuid>,
+    pairing_error: Option<String>,
     startup_pending: HashSet<Uuid>,
     revision: Uuid,
 }
@@ -394,7 +396,7 @@ impl Store {
                 return Err("Duplicate assignment ID in saved data.".into());
             }
         }
-        Ok(Self { path, data, active_pairings: HashSet::new(), startup_pending: HashSet::new(), revision: Uuid::new_v4() })
+        Ok(Self { path, data, active_pairings: HashSet::new(), pairing_error: None, startup_pending: HashSet::new(), revision: Uuid::new_v4() })
     }
 
     pub fn check_on_launch(&mut self, now: NaiveDateTime) {
@@ -427,7 +429,7 @@ impl Store {
             })
         }).collect();
         let assignments = ordered.into_iter().map(|item| {
-            let apple = item.apple_view(&self.data.sync_sources);
+            let apple = item.apple_view(if self.pairing_error.is_none() { &self.data.sync_sources } else { &[] });
             AssignmentView {
                 id: item.id, details: item.details.clone(), status: item.status(now),
                 apple,
@@ -463,6 +465,7 @@ impl Store {
         if let Some(id) = id {
             let item = next.assignments.iter_mut().find(|item| item.id == id)
                 .ok_or("That assignment could not be found.")?;
+            if item.apple.is_some() { self.require_pairings()?; }
             item.ensure_not_revoked(&next.sync_sources)?;
             let previous = item.clone();
             if let Some(context) = &context {
@@ -593,6 +596,7 @@ impl Store {
             if source.details.conflicts.completed.is_some() {
                 return Err("Resolve the completion conflict on the reminder first.".into());
             }
+            self.require_pairings()?;
             let is_two_way = next.sync_sources.iter().any(|s| s.status.source_id == source.source_id && s.two_way && s.calendar_id.is_some());
             let has_ext_id = source.external_id.is_some();
             let is_recurring = source.details.recurring;
@@ -653,6 +657,7 @@ impl Store {
         let mut next = self.data.clone();
         let index = next.assignments.iter().position(|item| item.id == id)
             .ok_or("That assignment could not be found.")?;
+        if next.assignments[index].apple.is_some() { self.require_pairings()?; }
         next.assignments[index].ensure_not_revoked(&next.sync_sources)?;
         if next.assignments[index].apple.as_ref().is_some_and(|a| a.details.missing_review.is_some()) {
             return Err("Review the missing iPhone reminder before discarding its PC edits.".into());

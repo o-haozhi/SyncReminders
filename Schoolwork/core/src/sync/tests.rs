@@ -792,6 +792,9 @@ fn field_choices_survive_restart_and_send_only_reviewed_or_independent_changes()
         .find(|a| a.id == id).unwrap().apple.unwrap().conflicts;
     let visible = get_conflicts(&store);
     let old_choice = visible.title.unwrap().id;
+    let mut suspended = Store::open(path.clone()).unwrap();
+    suspended.initialize_pairings(Err("Unreadable registry".into())).unwrap();
+    assert!(suspended.resolve_sync_conflict(id, old_choice, ConflictChoice::UsePhone, now()).is_err());
     let deadline = visible.deadline.unwrap();
     assert_eq!(deadline.phone, (phone.due_date, phone.due_time));
     drop(store);
@@ -1120,6 +1123,62 @@ mod move_tests {
             };
             assert_eq!((row.details.course.as_str(), row.details.reminders, row.extra.early_alert), expected, "{case}");
         }
+    }
+
+    #[test]
+    fn failed_registry_read_preserves_move_and_consent_through_pc_save() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut store = Store::open(path.clone()).unwrap();
+        store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+        store.apply_sync(delivery(b, 1, None), now()).unwrap();
+        customize(&mut store, a, "Math", ReminderChoice::DueDay, Some(EARLY));
+        let id = event_row(&store, a).id;
+        store.set_submitted(id, true).unwrap();
+        store.apply_sync(delivery(a, 2, None), now()).unwrap();
+        let review = event_row(&store, a).apple.as_ref().unwrap().details.missing_review.unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let mut store = Store::open(path.clone()).unwrap();
+        store.initialize_pairings(Err("Unreadable registry".into())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(store.resolve_missing_reminder(id, review, MissingChoice::Discard).is_err());
+        let target = delivery(b, 2, Some(reminder()));
+        assert!(store.apply_sync(target.clone(), now()).is_err());
+        let row = store.data.assignments.iter().find(|r| r.id != id).unwrap().clone();
+        let mut draft = row.details.clone();
+        draft.title = "Edited".into();
+        assert!(store.set_submitted(row.id, true).is_err());
+        assert!(store.save(Some(row.id), draft.clone(), now()).is_err());
+        assert!(store.delete(row.id).is_err());
+        assert!(store.snapshot(now()).assignments.iter().all(|r| {
+            let apple = r.apple.as_ref().unwrap();
+            apple.suspended && !apple.revoked && !apple.editable
+        }));
+        store.save(None, draft, now()).unwrap();
+
+        let mut store = Store::open(path).unwrap();
+        store.initialize_pairings(Ok(HashSet::from([a, b]))).unwrap();
+        assert!(store.sync_status().iter().all(|s| s.two_way));
+        assert!(store.data.assignments.iter().any(|r| r.apple.is_none() && r.details.title == "Edited"));
+        store.apply_sync(target, now()).unwrap();
+        let row = event_row(&store, b);
+        assert_eq!((row.details.course.as_str(), row.details.reminders, row.extra.early_alert),
+            ("Math", ReminderChoice::DueDay, Some(EARLY)));
+    }
+
+    #[test]
+    fn successful_empty_registry_revokes_on_disk() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let a = Uuid::new_v4();
+        let mut store = Store::open(path.clone()).unwrap();
+        store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+        store.initialize_pairings(Ok(HashSet::new())).unwrap();
+        let store = Store::open(path).unwrap();
+        assert!(store.data.sync_sources[0].revoked);
+        assert!(!store.sync_status()[0].two_way);
     }
 
     #[test]

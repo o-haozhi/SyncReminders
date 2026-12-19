@@ -88,6 +88,7 @@ interface FieldConflict<T> {
 
 export interface AppleDetails {
   revoked: boolean;
+  suspended: boolean;
   missingReview: string | null;
   conflicts: {
     title: FieldConflict<string> | null;
@@ -370,6 +371,7 @@ function appleDetails(raw: unknown): AppleDetails | null {
   const conflicts = object(value.conflicts ?? {}, 'sync conflicts');
   return {
     revoked: boolean(value.revoked ?? false, 'revoked pairing'),
+    suspended: boolean(value.suspended ?? false, 'unavailable pairing registry'),
     missingReview: optionalId(value.missingReview ?? null),
     conflicts: {
       title: fieldConflict(conflicts.title, phone => text(phone, 'iPhone title')),

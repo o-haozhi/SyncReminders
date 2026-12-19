@@ -677,10 +677,14 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
   const checkBtn = node('button', `task-check-btn${isReadOnlyApple ? ' readonly-check' : ''}`, isSubmitted ? '✓' : '');
   checkBtn.type = 'button';
   checkBtn.dataset.taskId = item.id;
-  if (apple?.revoked) {
+  const locked = apple?.revoked || apple?.suspended;
+  const recovery = apple?.suspended
+    ? 'Reopen Schoolwork when the iPhone pairing registry is available.'
+    : 'Pair and sync this list again to make changes or review PC edits.';
+  if (locked) {
     checkBtn.disabled = true;
-    checkBtn.title = 'Pair and sync this list again to make changes';
-    checkBtn.setAttribute('aria-label', `Read-only: ${title} (pairing revoked)`);
+    checkBtn.title = recovery;
+    checkBtn.setAttribute('aria-label', `Read-only: ${title} (${apple?.suspended ? 'sync unavailable' : 'pairing revoked'})`);
   } else if (apple?.conflicts.completed) {
     checkBtn.disabled = true;
     checkBtn.title = 'Choose a completion value on this reminder first';
@@ -771,7 +775,7 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
     metaLine.append(linkEl);
   }
   body.append(metaLine);
-  if (!apple?.revoked) addConflictChoices(body, item);
+  if (!locked) addConflictChoices(body, item);
 
   // Subtasks
   if (details.subtasks.length > 0) {
@@ -784,9 +788,9 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
     body.append(subtaskBox);
   }
 
-  if (apple?.revoked) {
-    metaLine.append(node('span', 'meta-pill revoked', 'Revoked · Read-only'));
-    body.append(node('p', 'task-notes', 'Pair and sync this list again to make changes or review PC edits.'));
+  if (locked) {
+    metaLine.append(node('span', 'meta-pill revoked', apple?.suspended ? 'Sync unavailable · Read-only' : 'Revoked · Read-only'));
+    body.append(node('p', 'task-notes', recovery));
     card.append(checkBtn, body);
     return card;
   }
@@ -1006,7 +1010,7 @@ quickAddForm.addEventListener('submit', async event => {
 });
 
 function openEditor(item?: Assignment): void {
-  if (!data || changing || item?.apple?.revoked || item?.apple?.missingReview) return;
+  if (!data || changing || item?.apple?.revoked || item?.apple?.suspended || item?.apple?.missingReview) return;
   editing = item;
   const linked = Boolean(item?.apple);
   const readOnlyApple = linked && !item?.apple?.editable;
