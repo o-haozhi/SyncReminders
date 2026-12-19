@@ -72,7 +72,7 @@ Schoolwork combines assignment tracking and school deadline prioritization with 
 2. **Authoritative Ownership**:
    - One-way lists follow the iPhone snapshot. For two-way lists, Windows keeps each pending edit until the phone value agrees. If both devices change the same field, the Windows reminder shows both values. Choose **Use iPhone** to accept the phone value or **Keep PC** to send the PC value on the next eligible sync. Other fields and reminders continue syncing. If an edited reminder disappears from the paired list, Windows offers **Keep PC-only copy** and **Discard PC edits**. Keeping it preserves your edits, notes and alert settings as an independent task. A replacement with a different phone ID syncs separately. If the original returns before you choose, Windows reconciles it with the existing task.
    - When you move a reminder between paired lists in Apple Reminders, its PC class and custom alerts follow if both the reminder ID and creation time still match. A new identifier or a matching title alone cannot transfer them. Pending PC edits stay with the original list for missing-item review. Sync both lists after a move. If the destination syncs first, it waits for the original list to confirm the move before applying settings or firing alerts. If the original syncs first, it keeps up to 5,000 sets of preferences until a match, revocation or the next successful snapshot from every eligible destination. A failed upload does not consume that opportunity.
-   - PC-created reminders and unselected lists are never overwritten or deleted by sync.
+   - PC-only reminders and unselected lists stay independent. A Windows draft explicitly sent to a paired list becomes an Apple reminder when the link is confirmed. Normal sync rules apply after that.
 3. **Empty Snapshot Protection**: The receiver rejects empty snapshots with HTTP 409 (empty_list_unverified). Deleting or moving the last reminder leaves the previous Windows copy intact. Check the list on iPhone and retry when it contains an item. A verified nonempty sync can still remove other deleted reminders from Windows.
 
 ---
@@ -132,6 +132,20 @@ Use the latest copy each time. If the phone installs a second app, the original 
 4. Turn on **Two-Way Sync (Beta)** only for lists where you want PC edits. Read-only lists and recurring reminders cannot receive edits. Turning it off stops further writes and leaves outstanding PC work available for review. A save that already reached Reminders stays on your phone.
 5. Tap **Sync Now** and keep the app open. Lists run in the order shown. **Sync This List** runs just one. Check the current result separately from **Last success**. On Windows, **iPhone Sync** shows the mode, pending work and last receipt known to the PC.
 
+### Add a reminder from Windows
+
+1. Back up the Windows profile and update Windows first. Install the matching companion over the existing app. In the companion, enable **Two-Way Sync (Beta)** on a writable list containing at least one reminder. Tap **Sync Now** to let Windows know the list supports creation.
+2. On Windows, select that paired list and use Quick Add or **Add reminder**. The full editor also lets you choose an eligible iPhone list explicitly. Quick Add in a Smart List still defaults to the PC. A queued draft can be edited, marked complete, kept locally or deleted before sending.
+3. Tap **Sync Now** on the iPhone. The companion sends the title, optional date and time, and completion state to Apple Reminders. Class and alert preferences stay on this PC. When Windows receives the verified Apple identifier it keeps the original task and its settings.
+
+**Awaiting confirmation** means the phone may already have saved the reminder. Sync that list again to recover the result. If Windows still cannot establish what happened, open **Review drafts** in the paired list or **Review** in iPhone Sync. Completed drafts are included. Inspect the actual list on the iPhone first.
+
+- If the reminder exists, choose the corresponding entry and **Link selected**. Check its class and alerts before linking. A matching title alone is insufficient.
+- If you are certain the reminder was never created, **Try again** requests a new attempt after confirmation. This can create a duplicate if the original exists.
+- **Keep PC-only copy** stops sending the draft. Any reminder already saved on the iPhone remains there.
+
+A replaced or revoked pairing pauses its existing drafts. Keep them locally and check the original list before deliberately creating another copy. The companion keeps local attempt identifiers to prevent repeated saves. An older build may reject a newer profile. Use the matching backup for rollback.
+
 ### 4. Recover a partial sync
 
 - **Two-way sync is off for this session** — If the phone could not save your choice, keep the app open. Unlock your iPhone and pull down to refresh the list screen, even if the PC is offline. Check that the warning disappears and the switch stays off before closing the app. Otherwise, the old setting may return at launch.
@@ -150,7 +164,7 @@ On iPhone, open the list’s menu and choose **Remove Pairing** to forget only t
 
 ## Windows and companion regression checks
 
-On Windows, build the standalone release as described above and quit Schoolwork from the tray. Run `node scripts/test_windows_sync.mjs` from the repository root with Node.js 22.4 or later and WebView2 installed. The test launches the release with an isolated temporary profile, checks the tray and visible window, and sends synthetic reminders to a loopback HTTPS receiver. It checks pairing, moves in both orders, settings after re-pairing, a title-only save in an open editor, pending edits, lost confirmations, list-specific revocation and replacement, and the two supported window sizes. It never connects to your phone.
+On Windows, build the standalone release as described above and quit Schoolwork from the tray. Run `node scripts/test_windows_sync.mjs` from the repository root with Node.js 22.4 or later and WebView2 installed. The test launches the release with an isolated temporary profile, checks the tray and visible window, and sends synthetic reminders to a loopback HTTPS receiver. It checks pairing, moves in both orders, settings after re-pairing, a title-only save in an open editor, pending edits, creation through Quick Add and the full editor, lost confirmations, manual recovery, list-specific revocation and replacement, and the two supported window sizes. It never connects to your phone.
 
 From the repository root run `python3 scripts/test_companion.py -v` (Windows with Python installed can use `py -3 scripts/test_companion.py -v`). This checks the temporary project copy and simulates an xtool build failure. With `swiftc` on PATH it also runs the Swift pairing, coordinator and writeback logic with simulated storage, calendars and network responses. Without a compiler that check reports a skip.
 

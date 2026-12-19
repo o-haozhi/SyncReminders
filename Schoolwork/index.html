@@ -152,6 +152,14 @@
     </div>
 
     <!-- DIALOGS -->
+    <dialog id="creation-dialog" aria-labelledby="creation-heading">
+      <form method="dialog">
+        <h2 id="creation-heading">Create another reminder?</h2>
+        <p id="creation-warning"></p>
+        <button class="button" value="cancel" autofocus>Cancel</button>
+        <button class="button primary" value="retry" id="creation-confirm">I checked. Try again</button>
+      </form>
+    </dialog>
     <dialog aria-labelledby="editor-heading" id="editor">
       <form id="assignment-form">
         <div class="dialog-heading">
@@ -238,6 +246,7 @@
           <div><label for="task-list">List</label><select id="task-list"></select></div>
           <div id="task-section-field" hidden><label for="task-section">Section</label><select id="task-section"></select></div>
         </div>
+        <p id="creation-note" class="field-note" hidden>Sync on iPhone to send the title, deadline and completion. Class and alerts stay on this PC. Repeat and other details are excluded.</p>
         <details id="task-metadata" class="task-editor-details">
           <summary>Task details</summary>
           <label for="task-notes">Notes</label>

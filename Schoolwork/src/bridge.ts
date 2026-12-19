@@ -32,6 +32,8 @@ export interface Assignment {
   id: string;
   details: Draft;
   status: Status;
+  createdOnPc?: boolean;
+  creation?: undefined | { opId: string; state: 'queued' | 'sent' | 'review'; paused: boolean };
   apple: AppleDetails | null;
   extra: TaskDetails;
 }
@@ -123,6 +125,7 @@ export interface Notice {
 }
 
 interface Snapshot {
+  createListIds: string[];
   today: string;
   assignments: Assignment[];
   notices: Notice[];
@@ -149,6 +152,8 @@ export interface SyncSettings {
     calendarBound: boolean;
     twoWay: boolean;
     pendingCount: number;
+    createCount: number;
+    createReviewCount: number;
     conflictCount: number;
     missingCount: number;
     receipt: {
@@ -265,11 +270,20 @@ function draft(raw: unknown): Draft {
   };
 }
 
+function creation(raw: unknown): Assignment['creation'] {
+  if (raw == null) return undefined;
+  const value = object(raw, 'creation');
+  const state = value.state;
+  if (state !== 'queued' && state !== 'sent' && state !== 'review') invalid('creation state');
+  return { state, opId: text(value.opId, 'operation'), paused: boolean(value.paused, 'paused') };
+}
+
 function assignment(raw: unknown): Assignment {
   const item = object(raw, 'assignment');
   return {
     id: id(item.id), status: status(item.status), details: draft(item.details),
-    apple: appleDetails(item.apple), extra: taskDetails(item.extra),
+    createdOnPc: boolean(item.createdOnPc ?? false, 'creation origin'),
+    creation: creation(item.creation), apple: appleDetails(item.apple), extra: taskDetails(item.extra),
   };
 }
 
@@ -406,6 +420,7 @@ function notice(raw: unknown): Notice {
 function decodeSnapshot(raw: unknown): Snapshot {
   const value = object(raw, 'assignment list');
   return {
+    createListIds: list(value.createListIds ?? [], 'creation destinations').map(id),
     today: date(value.today),
     assignments: list(value.assignments, 'assignments').map(assignment),
     notices: list(value.notices, 'reminders').map(notice),
@@ -474,6 +489,8 @@ function decodeSyncSettings(raw: unknown): SyncSettings {
         listName: text(status.listName, 'list name'),
         calendarBound: boolean(status.calendarBound, 'calendar binding'),
         twoWay: boolean(status.twoWay, 'two-way mode'),
+        createCount: count(status.createCount ?? 0, 'pending creations'),
+        createReviewCount: count(status.createReviewCount ?? 0, 'creation reviews'),
         pendingCount: count(status.pendingCount, 'pending reminders'),
         conflictCount: count(status.conflictCount, 'conflicted reminders'),
         missingCount: count(status.missingCount, 'missing reminders'),
@@ -501,6 +518,10 @@ function decodeSyncSettings(raw: unknown): SyncSettings {
 }
 
 export const api = {
+  queueCreation: async (details: Draft, extra: TaskDetails) =>
+    decodeSnapshot(await invoke('queue_creation', { details, extra })),
+  resolveCreation: async (id: string, opId: string, choice: 'local' | 'link' | 'retry', targetId: string | null) =>
+    decodeSnapshot(await invoke('resolve_creation', { id, opId, choice, targetId })),
   snapshot: async () => decodeSnapshot(await invoke('snapshot')),
   save: async (id: string | null, details: Draft, extra?: TaskDetails, context?: {
     original: Draft; originalEarlyAlert: EarlyAlert | null; scope: EditScope;

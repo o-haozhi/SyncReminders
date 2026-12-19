@@ -4,7 +4,7 @@ import { renderQRCodeSVG } from './qr';
 
 type Mutate = (output: HTMLElement, apply: typeof api.snapshot) => Promise<boolean>;
 
-export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void, reviewList: (id: string) => void): () => void {
+export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void, reviewList: (id: string) => void, creationSummary: (id: string) => { drafts: number; label: string }): () => void {
   const dialog = element('sync-dialog', HTMLDialogElement);
   const status = element('sync-receiver-status', HTMLParagraphElement);
   const error = element('sync-error', HTMLParagraphElement);
@@ -148,6 +148,11 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void, r
       for (const [amount, label] of [[pending, 'pending'], [conflicts, 'with conflicts'], [missing, 'missing']] as const) {
         counts.append(node('span', amount ? 'needs-attention' : '', `${amount} ${label}`));
       }
+      const creation = creationSummary(source.id);
+      if (!creation.drafts && (history?.createCount || history?.createReviewCount)) {
+        counts.append(node('span', 'needs-attention', history.createCount + ' drafts · ' + history.createReviewCount + ' need review'));
+      }
+      if (creation.label) counts.append(node('span', '', creation.label));
       row.append(counts);
       if (revoked) {
         row.append(node('p', 'field-note', 'Pair the same list again to resume syncing. The PC copy is retained.'));
@@ -155,7 +160,7 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void, r
         row.append(node('p', 'field-note', history?.twoWay ? 'Sync on iPhone to confirm PC edits.' : 'PC edits are saved here until two-way sync resumes.'));
       }
       const actions = node('div', 'sync-actions', '');
-      if (!revoked && (conflicts || missing)) {
+      if (creation.drafts || history?.createReviewCount || (!revoked && (conflicts || missing))) {
         const button = node('button', 'button small', 'Review');
         button.id = `review-${source.id}`;
         button.dataset.action = 'review';

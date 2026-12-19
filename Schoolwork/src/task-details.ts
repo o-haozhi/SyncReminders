@@ -93,7 +93,19 @@ export function setupTaskEditor() {
     return name;
   }
 
-  function open(data: Organizer, item: Assignment | undefined, selectedList: string): void {
+  function updateDestination(): void {
+    const paired = Boolean(currentItem?.creation || organizer?.lists.some(l => l.apple && l.id === list.value));
+    metadata.hidden = repeatSection.hidden = linked || paired;
+    for (const group of [metadata, repeatSection]) {
+      for (const field of group.querySelectorAll<HTMLInputElement>('input, textarea, select')) {
+        field.disabled = group.hidden;
+      }
+    }
+    if (paired) sectionField.hidden = true;
+    element('creation-note', HTMLParagraphElement).hidden = linked || !paired;
+  }
+
+  function open(data: Organizer, item: Assignment | undefined, selectedList: string, eligible: string[]): void {
     organizer = data;
     currentItem = item;
     linked = Boolean(item?.apple);
@@ -105,10 +117,17 @@ export function setupTaskEditor() {
     const extra = item?.extra;
     list.replaceChildren(new Option('No list', ''));
     fillListOptions(list, data, false);
+    list.disabled = Boolean(item?.creation);
+    for (const target of data.lists) {
+      if (target.apple && (item ? item.creation && target.id === extra?.listId : eligible.includes(target.id))) {
+        list.add(new Option(target.name + ' (iPhone)', target.id));
+      }
+    }
     const preferred = extra?.listId ?? (item ? '' : selectedList);
     if (Array.from(list.options).some(option => option.value === preferred)) list.value = preferred;
     placement.hidden = linked || list.options.length < 2;
     showSections(extra?.sectionId ?? '');
+    updateDestination();
     notes.value = extra?.notes ?? '';
     tags.value = extra?.tags.join('\n') ?? '';
     rank.value = extra?.priority ?? 'none';
@@ -184,6 +203,12 @@ export function setupTaskEditor() {
       const existing = currentItem?.extra;
       return existing ? { ...existing, earlyAlert: early } : undefined;
     }
+    if (currentItem?.creation || organizer?.lists.some(l => l.apple && l.id === list.value)) {
+      return {
+        listId: currentItem?.extra.listId ?? list.value, sectionId: null, earlyAlert: early,
+        notes: '', tags: [], flagged: false, priority: 'none', links: [], subtasks: [], recurrence: null,
+      };
+    }
     const recurrence = readRecurrence();
     const urls = lines(links.value);
     if (urls.some(url => !isWebLink(url))) {
@@ -211,7 +236,7 @@ export function setupTaskEditor() {
     };
   }
 
-  list.addEventListener('change', () => showSections());
+  list.addEventListener('change', () => { showSections(); updateDestination(); });
   links.addEventListener('input', () => links.setCustomValidity(''));
   element('add-subtask', HTMLButtonElement).addEventListener('click', () => addSubtask().focus());
   earlyAlertToggle.addEventListener('change', updateEarlyAlertDisplay);

@@ -90,6 +90,8 @@ struct SyncResult {
     pending_count: usize,
     conflict_count: usize,
     missing_count: usize,
+    create_count: usize,
+    create_review_count: usize,
     receipt: ReceiptView,
 }
 
@@ -295,6 +297,8 @@ pub(crate) fn sync_settings(app: AppHandle) -> Result<Settings, String> {
         pending_count: status.pending_count,
         conflict_count: status.conflict_count,
         missing_count: status.missing_count,
+        create_count: status.create_count,
+        create_review_count: status.create_review_count,
         receipt: ReceiptView { value: status.receipt, committed_at: status.last_success.to_rfc3339() },
     }).collect();
     let pending = state.pending()?.values().map(|entry| {

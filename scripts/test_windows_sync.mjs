@@ -197,9 +197,10 @@ try {
       'subtask: ""',
       'recurring: ' + (r.repeat ? 'Yes' : 'No'),
     ].join('\n');
-  const send = async (source, rows, twoWay = true, expected = 200, fields = {}) => {
+  const send = async (source, rows, twoWay = true, expected = 200, fields = {}, replay = false) => {
     const tick = await ticket(source);
     assert.equal(tick.status, 200);
+    if (fields.create_capable) assert.equal(tick.data.create_capable, true);
     const body = {
       ...source.auth,
       calendar_id: source.cal,
@@ -212,6 +213,12 @@ try {
     };
     const out = await post('/v1/sync-text', body);
     assert.equal(out.status, expected, JSON.stringify([source.name, out.status, out.data.error]));
+    if (replay) {
+      const cached = await post('/v1/sync-text', body);
+      assert.equal(cached.status, 200);
+      assert.deepEqual(cached.data.creates ?? [], []);
+      assert.deepEqual(cached.data.edits ?? [], []);
+    }
     return out.data;
   };
   const getItem = async (source, title) =>
@@ -546,6 +553,150 @@ try {
   await send(newD, destination, false, 200, unknownExport(newD, destination));
   assert.equal((await getItem(newD, undatedIdentity.title)).details.course, '');
   console.log('PASS absent creation times allow exact-ID updates and prevent speculative transfers.');
+
+  const labList = await pair('Lab assignments');
+  const pausedList = await pair('Field work');
+  const labRows = [reminder('lab-anchor', 'Lab control', 47)];
+  const fieldRows = [reminder('field-anchor', 'Field control', 48)];
+  const capable = { create_capable: true };
+  const byId = async id => (await snapshot()).assignments.find(t => t.id === id);
+  const listRows = async source => (await snapshot()).assignments.filter(t => t.extra.listId === source.id);
+  const waitForDom = async expression => assert.ok(await until(() => evaluate(expression), 6000), expression);
+  const quick = async (source, title) => {
+    const before = new Set((await listRows(source)).map(t => t.id));
+    const listButton = 'row-list-' + source.id;
+    await waitForDom(get(listButton) + ' != null');
+    await click(listButton);
+    await waitForDom(get('quick-add-notice') + '.textContent.includes(' + JSON.stringify(source.name) +
+      ') && ' + get('quick-add-input') + '.getClientRects().length > 0');
+    await evaluate(get('quick-add-input') + '.value = ' + JSON.stringify(title));
+    await click('quick-add-btn');
+    await waitForDom(get('quick-add-input') + ".value === '' && !" + get('quick-add-btn') + '.disabled');
+    const added = (await listRows(source)).filter(t => !before.has(t.id));
+    assert.equal(added.length, 1);
+    assert.equal(added[0].details.title, title);
+    assert.equal(added[0].creation.state, 'queued');
+    return added[0];
+  };
+  await send(pausedList, fieldRows, true, 200, capable);
+  const field = await quick(pausedList, 'Field notes');
+  for (const enabled of [true, false]) {
+    const legacy = await send(pausedList, fieldRows, enabled);
+    assert.deepEqual(legacy.creates ?? [], []);
+    assert.ok(!(await snapshot()).createListIds.includes(pausedList.id));
+    assert.equal((await byId(field.id)).creation.paused, true);
+  }
+  await send(labList, labRows, true, 200, capable);
+  const twins = [await quick(labList, 'Lab report'), await quick(labList, 'Lab report')];
+  const ops = twins.map(t => t.creation.opId);
+  assert.notEqual(ops[0], ops[1]);
+  const dispatch = await send(labList, labRows, true, 200, capable, true);
+  assert.equal(dispatch.creates.length, 2);
+  for (const draft of twins) {
+    const command = dispatch.creates.find(c => c.opId === draft.creation.opId);
+    assert.equal(command.originId, draft.id);
+    assert.equal(command.calendarId, labList.cal);
+    assert.equal(command.title, draft.details.title);
+    assert.equal(command.completed, false);
+    assert.equal((await byId(draft.id)).creation.state, 'sent');
+  }
+  await waitForDom(get('creation-summary') + "?.textContent.includes('2 awaiting confirmation')");
+  assert.equal((await byId(field.id)).creation.state, 'queued');
+  console.log('PASS Quick Add dispatches distinct operations once while legacy and one-way sync pause another list.');
+
+  // Simulate a lost final delivery. The next ticket carries the recorded IDs
+  // in reverse snapshot order, with a phone edit already made to the first.
+  labRows.push(reminder('result-b', 'Lab report', 49), reminder('result-a', 'Edited on phone', 49));
+  const proof = { ...capable, create_results: { [ops[0]]: 'result-a', [ops[1]]: 'result-b' } };
+  for (const fields of [proof, { ...proof, outcomes: {} }, capable]) {
+    const result = await send(labList, labRows, true, 200, fields);
+    assert.deepEqual(result.creates ?? [], []);
+    if (fields.create_results) assert.deepEqual([...result.created].sort(), [...ops].sort());
+    assert.equal((await listRows(labList)).length, 3);
+    for (const [index, draft] of twins.entries()) {
+      const linked = await byId(draft.id);
+      assert.ok(linked.apple.editable && !linked.creation);
+      assert.equal(linked.details.title, labRows[2 - index].title);
+    }
+  }
+  console.log('PASS recorded IDs recover both drafts, preserve a later phone edit and survive repeated proof.');
+
+  const uncertain = await quick(labList, 'Unverified');
+  const retry = await quick(labList, 'Check first');
+  assert.equal((await send(labList, labRows, true, 200, capable)).creates.length, 2);
+  labRows.push(reminder('unverified', 'Unverified', 50));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const missing = await send(labList, labRows, true, 200, capable);
+    assert.deepEqual(missing.creates ?? [], []);
+    assert.equal(missing.create_reviews, 2);
+    assert.equal((await byId(uncertain.id)).creation.state, 'review');
+  }
+  const matches = (await listRows(labList)).filter(t => t.details.title === 'Unverified');
+  assert.equal(matches.length, 2);
+  const candidate = matches.find(t => t.apple);
+  const action = (draft, name) => get('task-card-' + draft.id) + "?.querySelector('.creation-" + name + "')";
+  const select = action(uncertain, 'match');
+  await waitForDom(select + ' != null');
+  await evaluate('(() => { const menu = ' + select + '; menu.value = ' + JSON.stringify(candidate.id) +
+    "; menu.dispatchEvent(new Event('change')); })()");
+  await evaluate(action(uncertain, 'link') + '.click()');
+  assert.ok(await until(async () => (await byId(uncertain.id))?.apple?.editable));
+  assert.equal(await byId(candidate.id), undefined);
+  await waitForDom(action(retry, 'retry') + ' != null');
+  await evaluate(action(retry, 'retry') + '.click()');
+  assert.ok(await evaluate(get('creation-dialog') + '.open'));
+  assert.equal((await byId(retry.id)).creation.state, 'review');
+  await click('creation-confirm');
+  assert.ok(await until(async () => (await byId(retry.id)).creation?.state === 'queued'));
+  const replacementOp = (await byId(retry.id)).creation.opId;
+  assert.notEqual(replacementOp, retry.creation.opId);
+  await assert.rejects(invoke('resolve_creation', {
+    id: retry.id, opId: retry.creation.opId, choice: 'local', targetId: null,
+  }), /changed/i);
+  await waitForDom(action(retry, 'retry') + ' == null && ' + action(retry, 'local') + ' != null');
+  await evaluate(action(retry, 'local') + '.click()');
+  assert.ok(await until(async () => {
+    const copy = await byId(retry.id);
+    return copy && !copy.creation && !copy.apple;
+  }));
+  assert.deepEqual((await send(labList, labRows, true, 200, capable)).creates ?? [], []);
+  assert.equal((await listRows(labList)).length, 4);
+  console.log('PASS missing proof requires review, explicit linking or confirmed retry, and supports keeping a local copy.');
+
+  // The full editor sends only shared fields. Deadline changes and local
+  // settings survive the first acknowledgment and an unchanged repeat.
+  await click('row-list-' + labList.id);
+  await click('add');
+  await waitForDom(get('editor') + '.open');
+  assert.equal(await evaluate(get('task-list') + '.value'), labList.id);
+  for (const [id, value] of Object.entries({
+    title: 'Midnight creation', course: 'Physics', 'due-date': '2030-12-20',
+    'due-time': '00:00', reminders: 'none', 'early-alert-toggle': '15-minutes',
+  })) await evaluate(get(id) + '.value = ' + JSON.stringify(value));
+  await click('save');
+  await waitForDom('!' + get('editor') + '.open');
+  const midnightDraft = await getItem(labList, 'Midnight creation');
+  assert.equal(midnightDraft.creation.state, 'queued');
+  await invoke('set_submitted', { id: midnightDraft.id, submitted: true });
+  const outgoing = await send(labList, labRows, true, 200, capable);
+  assert.deepEqual(outgoing.creates, [{
+    opId: midnightDraft.creation.opId, originId: midnightDraft.id, calendarId: labList.cal,
+    title: 'Midnight creation', dueDate: '2030-12-20', dueTime: '00:00:00', completed: true,
+  }]);
+  labRows.push(reminder('midnight-create', 'Midnight creation', 51, { complete: true, midnight: true }));
+  const final = await send(labList, labRows, true, 200, {
+    ...capable, outcomes: {}, create_results: { [midnightDraft.creation.opId]: 'midnight-create' },
+  });
+  assert.deepEqual(final.created, [midnightDraft.creation.opId]);
+  await send(labList, labRows, true, 200, capable);
+  const bound = await byId(midnightDraft.id);
+  assert.equal(bound.status, 'submitted');
+  assert.equal(bound.details.dueTime, '00:00:00');
+  assert.equal(bound.details.course, 'Physics');
+  assert.equal(bound.details.reminders, 'none');
+  assert.deepEqual(bound.extra.earlyAlert, { amount: 15, unit: 'minutes' });
+  assert.ok(!bound.creation && bound.apple);
+  console.log('PASS paired full editor, explicit midnight, completion, class and local alert retention.');
 } finally {
   socket?.close();
   if (child.exitCode === null) {

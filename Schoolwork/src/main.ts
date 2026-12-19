@@ -315,7 +315,7 @@ function updateQuickAddState(): void {
   if (currentView === 'completed' || currentView.startsWith('review:')) {
     quickAddBox.style.display = 'none';
     add.style.display = 'none';
-  } else if (isPaired) {
+  } else if (isPaired && !data?.createListIds.includes(currentView.slice(5))) {
     quickAddBox.style.display = 'block';
     quickAddForm.style.display = 'none';
     quickAddNotice.style.display = 'block';
@@ -324,7 +324,7 @@ function updateQuickAddState(): void {
     // Find first PC list to offer as switch target
     const firstPcList = data?.organizer.lists.find(l => !l.apple);
     quickAddNotice.replaceChildren();
-    const noticeText = node('span', '', '📱 This list is synced from iPhone (Apple Reminders is authoritative). Add new reminders in Apple Reminders on iPhone.');
+    const noticeText = node('span', '', 'Adding from this PC is unavailable. Check pairing and two-way access, then sync with an updated iPhone companion.');
     quickAddNotice.append(noticeText);
     if (firstPcList) {
       const switchBtn = node('button', 'button small', `Switch to ${firstPcList.name} (PC)`);
@@ -343,7 +343,11 @@ function updateQuickAddState(): void {
       quickAddList.hidden = true;
       const listId = currentView.slice(5);
       const list = data?.organizer.lists.find(l => l.id === listId);
-      if (list && list.sections.length > 0) {
+      if (isPaired && list) {
+        quickAddNotice.style.display = 'block';
+        quickAddNotice.textContent = 'Send to ' + list.name + ' on next iPhone sync';
+      }
+      if (list && !list.apple && list.sections.length > 0) {
         quickAddSection.hidden = false;
         const curSec = quickAddSection.value;
         quickAddSection.replaceChildren(
@@ -452,9 +456,9 @@ function render(): void {
     const listId = currentView.slice(7);
     const list = snapshot.organizer.lists.find(l => l.id === listId);
     pageTitle = list ? `Review - ${list.name}` : 'Sync review';
-    pageSummary = 'Missing reminders and conflicts, including completed reminders';
-    filtered = snapshot.assignments.filter(item => item.extra.listId === listId && item.apple &&
-      (item.apple.missingReview || Object.values(item.apple.conflicts).some(Boolean)));
+    pageSummary = 'Drafts, missing reminders and conflicts, including completed reminders';
+    filtered = snapshot.assignments.filter(item => item.extra.listId === listId && (item.creation || item.apple &&
+      (item.apple.missingReview || Object.values(item.apple.conflicts).some(Boolean))));
   } else if (currentView === 'today') {
     pageTitle = 'Today';
     pageSummary = 'Due today and overdue reminders';
@@ -512,7 +516,12 @@ function render(): void {
 
   if (isPairedList) {
     sourceBadgeWrap.replaceChildren();
-    sourceBadgeWrap.append(node('span', 'source-badge', '📱 Paired from iPhone (Apple Reminders is authoritative)'));
+    const id = currentView.slice(5);
+    const status = creationSummary(id);
+    const badge = node(status.drafts ? 'button' : 'span', 'source-badge', status.label || 'Paired with iPhone');
+    badge.id = 'creation-summary';
+    if (status.drafts) badge.addEventListener('click', () => openSyncReview(id));
+    sourceBadgeWrap.append(badge);
   } else {
     sourceBadgeWrap.replaceChildren();
   }
@@ -556,7 +565,7 @@ function renderSections(tasks: Assignment[], snapshot: NonNullable<typeof data>)
   const sectionsList: RenderSection[] = [];
 
   if (currentView.startsWith('review:')) {
-    sectionsList.push({ id: currentView, name: 'Needs review', tasks });
+    sectionsList.push({ id: currentView, name: 'Sync review', tasks });
   } else if (currentView === 'scheduled') {
     // Group by dueDate sorted chronologically
     const sorted = [...tasks].sort((a, b) => (a.details.dueDate ?? '').localeCompare(b.details.dueDate ?? ''));
@@ -683,6 +692,71 @@ function addConflictChoices(body: HTMLElement, item: Assignment): void {
   }
 }
 
+function creationSummary(id: string) {
+  const rows = data?.assignments.filter(item => item.extra.listId === id) ?? [];
+  const drafts = rows.filter(item => item.creation);
+  const counts = [
+    [drafts.filter(item => item.creation?.state === 'queued').length, 'queued'],
+    [drafts.filter(item => item.creation?.state === 'sent').length, 'awaiting confirmation'],
+    [drafts.filter(item => item.creation?.state === 'review').length, 'need review'],
+    [drafts.filter(item => item.creation?.paused).length, 'paused'],
+    [rows.filter(item => item.apple && !item.apple.missingReview && !item.apple.revoked && !item.apple.suspended).length, 'linked'],
+  ] as const;
+  const label = counts.filter(([n]) => n).map(([n, name]) => n + ' ' + name).join(' · ');
+  return { drafts: drafts.length, label: drafts.length ? 'Review drafts · ' + label : label };
+}
+
+function creationActions(body: HTMLElement, item: Assignment, snapshot: NonNullable<typeof data>): void {
+  const creation = item.creation;
+  if (!creation) return;
+  const { state, paused, opId } = creation;
+  const status = { queued: 'Queued', sent: 'Awaiting confirmation', review: 'Needs review' }[state];
+  body.append(node('p', 'field-note creation-status', status + (paused
+    ? ' · Paused. Check pairing and two-way access, then sync on iPhone.'
+    : state === 'queued' ? ' · Sync on iPhone to send.' : ' · Later edits stay here until linked.')));
+  const actions = node('div', 'sync-actions creation-actions', '');
+  const resolve = (choice: 'local' | 'link' | 'retry', target: string | null = null) =>
+    void mutate(pageError, () => api.resolveCreation(item.id, opId, choice, target));
+  const local = node('button', 'button small creation-local sync-review-action', 'Keep PC-only copy');
+  local.type = 'button';
+  local.addEventListener('click', () => resolve('local'));
+  actions.append(local);
+  if (state !== 'queued') body.append(node('p', 'field-note', 'Keeping a copy leaves any iPhone reminder in place.'));
+  if (state === 'review' && !paused && snapshot.createListIds.includes(item.extra.listId ?? '')) {
+    const match = node('select', 'creation-match', '');
+    match.setAttribute('aria-label', 'Existing iPhone reminder for ' + item.details.title);
+    match.add(new Option('Choose an iPhone reminder', ''));
+    for (const row of snapshot.assignments) {
+      const a = row.apple;
+      if (row.createdOnPc || row.extra.listId !== item.extra.listId || !a?.editable || a.revoked || a.suspended ||
+          a.recurring || a.missingReview || a.pendingFields.length || Object.values(a.conflicts).some(Boolean)) continue;
+      const { title, dueDate, dueTime } = row.details;
+      match.add(new Option([title, dueDate ?? 'No date', dueTime?.slice(0, 5),
+        row.status === 'submitted' ? 'Completed' : 'Open', row.id.slice(0, 8)].filter(Boolean).join(' · '), row.id));
+    }
+    if (match.length > 1) {
+      const link = node('button', 'button small creation-link sync-review-action', 'Link selected');
+      link.type = 'button';
+      link.disabled = true;
+      match.addEventListener('change', () => { link.disabled = !match.value; });
+      link.addEventListener('click', () => { if (match.value) resolve('link', match.value); });
+      actions.append(match, link);
+    }
+    const retry = node('button', 'button small creation-retry sync-review-action', 'Try again');
+    retry.type = 'button';
+    retry.addEventListener('click', () => {
+      const dialog = element('creation-dialog', HTMLDialogElement);
+      element('creation-warning', HTMLParagraphElement).textContent =
+        'Check your iPhone for “' + item.details.title + '” first. A new attempt can create a duplicate.';
+      dialog.returnValue = '';
+      dialog.addEventListener('close', () => { if (dialog.returnValue === 'retry') resolve('retry'); }, { once: true });
+      dialog.showModal();
+    });
+    actions.append(retry);
+  }
+  body.append(actions);
+}
+
 function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): HTMLElement {
   const { details: { title, course, dueDate, dueTime }, apple, extra } = item;
   const isApple = Boolean(apple);
@@ -794,6 +868,10 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
     metaLine.append(linkEl);
   }
   body.append(metaLine);
+  creationActions(body, item, snapshot);
+  if (item.createdOnPc && apple && !locked && !apple.missingReview && !apple.pendingFields.length && !Object.values(apple.conflicts).some(Boolean)) {
+    metaLine.append(node('span', 'meta-pill creation-status', 'Confirmed on iPhone'));
+  }
   if (!locked) addConflictChoices(body, item);
 
   // Subtasks
@@ -850,7 +928,7 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
     message(deleteError, null);
     deleteDialog.showModal();
   });
-  actions.append(deleteBtn);
+  if (!item.creation || item.creation.state === 'queued') actions.append(deleteBtn);
 
   card.append(checkBtn, body, actions);
   return card;
@@ -1026,7 +1104,8 @@ quickAddForm.addEventListener('submit', async event => {
   };
 
   quickAddBtn.disabled = true;
-  const saved = await mutate(pageError, () => api.save(null, draft, extra));
+  const paired = data.organizer.lists.some(l => l.apple && l.id === targetListId);
+  const saved = await mutate(pageError, () => paired ? api.queueCreation(draft, extra) : api.save(null, draft, extra));
   quickAddBtn.disabled = false;
   if (saved) {
     quickAddInput.value = '';
@@ -1048,7 +1127,7 @@ function openEditor(item?: Assignment): void {
   reminders.value = item?.details.reminders ?? 'both';
 
   const defaultList = currentView.startsWith('list:') ? currentView.slice(5) : '';
-  taskEditor.open(data.organizer, item, defaultList);
+  taskEditor.open(data.organizer, item, defaultList, data.createListIds);
 
   title.readOnly = readOnlyApple || Boolean(item?.apple?.conflicts.title);
   dueDate.readOnly = readOnlyApple || Boolean(item?.apple?.conflicts.deadline);
@@ -1162,7 +1241,8 @@ form.addEventListener('submit', async event => {
     originalEarlyAlert: editing.extra.earlyAlert ?? null,
     scope: taskEditor.scope(),
   } : undefined;
-  const saved = await mutate(editorError, () => api.save(editing?.id ?? null, draft, extra, context));
+  const paired = !editing && data?.organizer.lists.some(l => l.apple && l.id === extra?.listId);
+  const saved = await mutate(editorError, () => paired && extra ? api.queueCreation(draft, extra) : api.save(editing?.id ?? null, draft, extra, context));
   save.disabled = false;
   if (saved) {
     editor.close();
@@ -1187,13 +1267,15 @@ void api.autostartStatus().then(showAutostart).catch((error: unknown) => {
 
 setupReminderImport(mutate);
 const updateOrganizer = setupOrganizer(mutate);
-const refreshSync = setupPhoneSync(mutate, () => void refresh(), id => {
+function openSyncReview(id: string): void {
   const view = `review:${id}`;
   collapsedSections.delete(view);
   selectView(view);
   assignmentScroll.focus();
   void refresh();
-});
+}
+
+const refreshSync = setupPhoneSync(mutate, () => void refresh(), openSyncReview, creationSummary);
 
 // Sync committed listener with queuing and surfaced error reporting
 void listen('schoolwork-sync-committed', () => {
