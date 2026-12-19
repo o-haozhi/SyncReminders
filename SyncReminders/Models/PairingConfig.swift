@@ -8,6 +8,8 @@
 import Foundation
 
 public struct PairingConfig: Codable, Hashable, Sendable {
+    enum CalendarRecovery: String, Codable, Sendable { case mismatch, awaitingSync }
+    var calendarRecovery: CalendarRecovery?
     public var host: String
     public var port: Int
     public var listName: String
@@ -23,6 +25,7 @@ public struct PairingConfig: Codable, Hashable, Sendable {
         case port
         case listName
         case calendarId
+        case calendarRecovery
         case isTwoWay
         case pairingToken
         case receiverCertificate
@@ -57,6 +60,7 @@ public struct PairingConfig: Codable, Hashable, Sendable {
         self.host = try container.decode(String.self, forKey: .host)
         self.port = try container.decode(Int.self, forKey: .port)
         self.listName = try container.decode(String.self, forKey: .listName)
+        self.calendarRecovery = try container.decodeIfPresent(CalendarRecovery.self, forKey: .calendarRecovery)
         self.calendarId = try container.decodeIfPresent(String.self, forKey: .calendarId)
         self.isTwoWay = try container.decodeIfPresent(Bool.self, forKey: .isTwoWay) ?? false
         self.pairingToken = try container.decode(String.self, forKey: .pairingToken)
@@ -118,6 +122,9 @@ struct PairingCollection: Codable {
         for pairing in pairings {
             guard pairing.isValid, pairing.sharesReceiver(with: first),
                   names.insert(pairing.listName.lowercased()).inserted else {
+                throw KeychainError.invalidRecord
+            }
+            if pairing.calendarRecovery != nil && (pairing.boundID == nil || pairing.isTwoWay) {
                 throw KeychainError.invalidRecord
             }
             if let id = pairing.boundID, !calendars.insert(id).inserted {

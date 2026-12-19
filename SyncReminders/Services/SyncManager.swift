@@ -183,6 +183,7 @@ public final class SyncManager: ObservableObject {
         guard let url = candidate.baseURL, let certificate = candidate.receiverCertificate else {
             throw SchoolworkClientError.invalidPairingCode
         }
+        candidate.calendarRecovery = proposal.original?.calendarRecovery
         candidate.calendarId = calendarId
         candidate.lastSyncDate = proposal.original?.lastSyncDate
         candidate.lastDeliveryId = proposal.original?.lastDeliveryId
@@ -202,16 +203,24 @@ public final class SyncManager: ObservableObject {
         errorMessage = nil
     }
 
-    func setPairedList(_ list: ReminderListInfo, listName: String) async throws {
+    func verificationChoices(for original: PairingConfig) -> [ReminderListInfo] {
+        guard original.boundID == nil || original.calendarRecovery == .mismatch else { return [] }
+        return availableLists.filter {
+            $0.id != original.boundID && matches($0, name: original.listName, original: nil)
+        }
+    }
+
+    func setPairedList(_ list: ReminderListInfo, for original: PairingConfig) async throws {
+        let listName = original.listName
         try await requireAccess()
         guard !redeeming, !isSyncing else { throw SyncIssue.busy }
-        guard let index = pairings.firstIndex(where: { $0.listName == listName }),
-              pairings[index].boundID == nil,
-              availableLists.contains(where: { $0.id == list.id && matches($0, name: listName, original: nil) })
-        else { throw SyncIssue.missing }
+        try checkCurrent(original)
+        guard let index = pairings.firstIndex(of: original),
+              verificationChoices(for: original).contains(list) else { throw SyncIssue.missing }
         try requireUnused(list.id, for: listName)
         var updated = pairings
         updated[index].calendarId = list.id
+        if original.calendarRecovery == .mismatch { updated[index].calendarRecovery = .awaitingSync }
         updated[index].isTwoWay = false
         try persist(updated)
         attempts[listName] = nil
@@ -224,6 +233,9 @@ public final class SyncManager: ObservableObject {
             try await requireAccess()
             guard !redeeming, !isSyncing else { throw SyncIssue.busy }
             try checkCurrent(original)
+            guard original.calendarRecovery == nil else {
+                throw SyncIssue("Verify the original list and sync it successfully before enabling two-way sync.")
+            }
         }
         guard let index = pairings.firstIndex(where: { $0.listName == listName }) else { throw SyncIssue.changed }
         if enabled {
@@ -280,6 +292,7 @@ public final class SyncManager: ObservableObject {
                     throw SyncIssue.changed
                 }
                 var updated = pairings
+                updated[index].calendarRecovery = nil
                 updated[index].lastSyncDate = summary.timestamp
                 updated[index].lastDeliveryId = summary.deliveryId
                 do {
@@ -290,6 +303,21 @@ public final class SyncManager: ObservableObject {
                         message: "\(attempt.message) Unlock your phone and retry to save the receipt.", summary: summary)
                 }
             } catch {
+                // Only the receiver's 409 authorizes a new choice. Local edit
+                // validation failures never change the binding or consent.
+                if let failure = error as? SchoolworkClientError, case .calendarMismatch = failure,
+                   let index = pairings.firstIndex(of: config) {
+                    var updated = pairings
+                    updated[index].calendarRecovery = .mismatch
+                    updated[index].isTwoWay = false
+                    do { try persist(updated) }
+                    catch {
+                        pairings = updated
+                        pendingOptOuts.insert(name)
+                    }
+                    attempts[name] = ListSyncAttempt(state: .failed, message: failure.localizedDescription)
+                    continue
+                }
                 let status = await eventKit.currentStatus()
                 authStatus = status
                 let message: String
@@ -335,6 +363,9 @@ public final class SyncManager: ObservableObject {
 
     private func sync(_ config: PairingConfig) async throws -> ListSyncAttempt {
         let name = config.listName
+        if config.calendarRecovery == .mismatch {
+            throw SyncIssue(SchoolworkClientError.calendarMismatch.localizedDescription)
+        }
         guard let calendarID = config.boundID else {
             throw SyncIssue("Choose and verify the matching Reminders list before syncing.")
         }
@@ -362,7 +393,7 @@ public final class SyncManager: ObservableObject {
             let eligible = Set(snapshot.items.filter { !$0.hasRecurrenceRules }.map(\.id))
             guard config.isTwoWay, first.edits.allSatisfy({
                 $0.calendarId == calendarID && eligible.contains($0.externalId)
-            }) else { throw SchoolworkClientError.calendarMismatch }
+            }) else { throw SyncIssue("PC edits did not match eligible reminders in this list. Review them on your PC.") }
             attempts[name] = ListSyncAttempt(state: .running, message: "Applying PC edits…")
             var results: [UUID: OperationOutcome] = [:]
             for edit in first.edits {

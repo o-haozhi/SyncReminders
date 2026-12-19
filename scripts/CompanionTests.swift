@@ -52,10 +52,14 @@ final class EKEventStore {
     static func authorizationStatus(for entity: Entity) -> Access { .fullAccess }
     static let item = EKReminder()
     static var saves = 0
+    static var padSavedTitle = false
     func calendarItem(withIdentifier id: String) -> AnyObject? { id == "same-id" ? Self.item : nil }
     func save(_ item: EKReminder, commit: Bool) throws {
         precondition(commit)
         Self.saves += 1
+        if Self.padSavedTitle, let title = item.title {
+            item.title = "\t\(title)\n"
+        }
     }
 }
 
@@ -63,7 +67,7 @@ final class EKEventStore {
 final class EventKitService {
     static let shared = EventKitService()
     var status = EventKitAuthStatus.fullAccess
-    let lists = [ReminderListInfo(id: "a", title: "School"),
+    var lists = [ReminderListInfo(id: "a", title: "School"),
                  ReminderListInfo(id: "b", title: "Home", isWritable: false),
                  ReminderListInfo(id: "other", title: "Home"),
                  ReminderListInfo(id: "private", title: "Private")]
@@ -72,7 +76,7 @@ final class EventKitService {
     func fetchAvailableLists() async -> [ReminderListInfo] { lists }
     func fetchReminders(in name: String, calendarId: String, requireWritable: Bool, fresh: Bool)
         async -> (calendarFound: Bool, isWritable: Bool, items: [ExtractedReminderItem]) {
-        precondition(fresh && (calendarId == "a" || calendarId == "b"))
+        precondition(fresh && (calendarId == "a" || calendarId == "b" || calendarId == "original"))
         let reminder = EKEventStore.item
         let item = ExtractedReminderItem(id: "same-id", title: reminder.title!, listName: name,
             creationDate: nil, dueDateComponents: nil, isCompleted: false, completionDate: nil,
@@ -103,8 +107,9 @@ final class SchoolworkClient {
                   outcomes: [UUID: OperationOutcome] = [:], beforeUpload: () async throws -> Void)
         async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID]) {
         try await beforeUpload()
-        precondition(pairingToken == String(repeating: calendarId, count: 64))
-        precondition(listName == (calendarId == "a" ? "School" : "Home"))
+        let tokenLetter = calendarId == "original" ? "a" : calendarId
+        precondition(pairingToken == String(repeating: tokenLetter, count: 64))
+        precondition(listName == (tokenLetter == "a" ? "School" : "Home"))
         precondition(calendarId == "a" || !twoWay)
         calls.append(listName)
         if let failure { throw failure }
@@ -134,6 +139,38 @@ struct CompanionTests {
             try await action()
             fatalError("Expected rejection")
         } catch {}
+    }
+
+    static func checkTitleWriteback() async throws {
+        let item = EKEventStore.item
+        let original = item.title
+        let count = EKEventStore.saves
+        let id = UUID()
+        defer {
+            item.title = original
+            EKEventStore.padSavedTitle = false
+            ReminderWriteback.forgetConfirmed([id])
+        }
+        let edit = ReminderEdits(calendarId: "a", externalId: "same-id",
+            agreed: .init(title: "Study  math", dueDate: nil, dueTime: nil, completed: false),
+            pending: .init(title: .init(opId: id, value: "Study  physics"), deadline: nil, completed: nil))
+
+        // A real change inside the title must survive even before any attempt marker exists.
+        item.title = " Study math "
+        let conflict = try await ReminderWriteback.apply(edit, checkConsent: {})
+        precondition(conflict[id] == .conflict && EKEventStore.saves == count && item.title == " Study math ")
+
+        item.title = "\u{a0}Study  math \r\n"
+        EKEventStore.padSavedTitle = true
+        let saved = try await ReminderWriteback.apply(edit, checkConsent: {})
+        EKEventStore.padSavedTitle = false
+        precondition(saved[id] == .applied && EKEventStore.saves == count + 1)
+        precondition(item.title == "\tStudy  physics\n")
+
+        // Retry before confirmation. Leave the phone's formatting intact.
+        let retry = try await ReminderWriteback.apply(edit, checkConsent: {})
+        precondition(retry[id] == .alreadyApplied && EKEventStore.saves == count + 1)
+        precondition(item.title == "\tStudy  physics\n")
     }
 
     static func main() async throws {
@@ -259,10 +296,63 @@ struct CompanionTests {
             precondition(EKEventStore.saves == count + 1 && manager.pairings[1] == home)
             precondition(manager.attempts["School"]?.state == (newer ? .attention : .success))
         }
+        client.pending = nil
+        let events = EventKitService.shared
+        let fixture = await events.fetchReminders(in: "School", calendarId: "a", requireWritable: false, fresh: true)
+        let export = try client.formatExportText(listName: "School", items: fixture.items)
+        precondition(export.contains("\n   created: unknown\n"))
+        let originalList = ReminderListInfo(id: "original", title: "School", sourceTitle: "Work")
+        events.lists.append(originalList)
+        let before = manager.pairings[0]
+        await reject { try await manager.setPairedList(originalList, for: before) }
+        client.failure = .calendarMismatch
+        await manager.triggerSync(only: "School")
+        var blocked = before
+        blocked.calendarRecovery = .mismatch
+        blocked.isTwoWay = false
+        let rejected = try store.loadPairings().pairings
+        precondition(rejected == [blocked, home] && manager.verificationChoices(for: blocked) == [originalList])
+        await reject { try await manager.setTwoWayOptIn(true, listName: "School") }
+        let uploadCount = client.calls.count
+        await manager.triggerSync(only: "School")
+        precondition(client.calls.count == uploadCount && manager.pairings == [blocked, home])
+        await reject { try await manager.setPairedList(events.lists[0], for: blocked) }
+        await reject { try await manager.setPairedList(events.lists[3], for: blocked) }
+        let homeList = events.lists[1]
+        events.lists[1] = ReminderListInfo(id: "b", title: "School")
+        await reject { try await manager.setPairedList(events.lists[1], for: blocked) }
+        events.lists[1] = homeList
+        events.lists.removeLast()
+        await reject { try await manager.setPairedList(originalList, for: blocked) }
+        events.lists.append(originalList)
+        store.failSaves = true
+        await reject { try await manager.setPairedList(originalList, for: blocked) }
+        precondition(manager.pairings == [blocked, home])
+        store.failSaves = false
+        client.calls = []
+        await manager.triggerSync(only: "School")
+        precondition(client.calls.isEmpty)
+        try await manager.setPairedList(originalList, for: blocked)
+        var waiting = blocked
+        waiting.calendarId = originalList.id
+        waiting.calendarRecovery = .awaitingSync
+        let selected = try store.loadPairings().pairings
+        precondition(selected == [waiting, home] && client.redemptions == 1)
+        await reject { try await manager.setPairedList(originalList, for: blocked) }
+        await reject { try await manager.setTwoWayOptIn(true, listName: "School") }
+        client.failure = .connectionFailed
+        await manager.triggerSync(only: "School")
+        precondition(manager.pairings == [waiting, home])
+        client.failure = nil
+        await manager.triggerSync(only: "School")
+        precondition(manager.attempts["School"]?.state == .success && manager.pairings[0].calendarRecovery == nil)
+        try await manager.setTwoWayOptIn(true, listName: "School")
+        try await manager.setTwoWayOptIn(false, listName: "School")
         client.duringReply = { try manager.unpair(listName: "School") }
         await manager.triggerSync(only: "School")
         let saved = try PairingCollection.read(store.data)
         precondition(saved.pairings == [home] && manager.attempts["School"] == nil)
-        print("Companion migration, pairing, isolation, consent and retry checks passed.")
+        try await checkTitleWriteback()
+        print("Companion migration, pairing, isolation, consent, retry, creation, recovery and title checks passed.")
     }
 }

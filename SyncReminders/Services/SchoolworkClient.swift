@@ -66,7 +66,7 @@ public enum SchoolworkClientError: LocalizedError, Sendable {
         case .receiverIdentityMismatch:
             return "The receiver certificate does not match your paired Schoolwork PC."
         case .calendarMismatch:
-            return "This list is bound to a different Apple Reminders list on PC. Please re-pair or select the matching list."
+            return "Your PC expects a different Reminders list. Tap Verify List and choose the original account and list."
         case .invalidBaseURL:
             return "Invalid Schoolwork PC address or port."
         case .connectionFailed:
@@ -356,32 +356,35 @@ public final class SchoolworkClient: Sendable {
             lines.append("   completed: \(item.isCompleted ? "Yes" : "No")")
             
             // Format creation date: e.g. "28/11/26, 3:53:33 PM GMT+9"
-            let createdDate = item.creationDate ?? Date()
-            let cal = Calendar(identifier: .gregorian)
-            let cDay = cal.component(.day, from: createdDate)
-            let cMonth = cal.component(.month, from: createdDate)
-            let cYear = cal.component(.year, from: createdDate) % 100
-            let cHour = cal.component(.hour, from: createdDate)
-            let cMin = cal.component(.minute, from: createdDate)
-            let cSec = cal.component(.second, from: createdDate)
-            let cIsPM = cHour >= 12
-            let cDispHour = cHour == 0 ? 12 : (cHour > 12 ? cHour - 12 : cHour)
-            let cPeriod = cIsPM ? "PM" : "AM"
-            
-            let tz = TimeZone.current
-            let secondsOffset = tz.secondsFromGMT(for: createdDate)
-            let sign = secondsOffset >= 0 ? "+" : "-"
-            let absSeconds = abs(secondsOffset)
-            let offsetHours = absSeconds / 3600
-            let offsetMins = (absSeconds % 3600) / 60
-            let tzString: String
-            if offsetMins > 0 {
-                tzString = String(format: "GMT%@%d:%02d", sign, offsetHours, offsetMins)
+            if let createdDate = item.creationDate {
+                let cal = Calendar(identifier: .gregorian)
+                let cDay = cal.component(.day, from: createdDate)
+                let cMonth = cal.component(.month, from: createdDate)
+                let cYear = cal.component(.year, from: createdDate) % 100
+                let cHour = cal.component(.hour, from: createdDate)
+                let cMin = cal.component(.minute, from: createdDate)
+                let cSec = cal.component(.second, from: createdDate)
+                let cIsPM = cHour >= 12
+                let cDispHour = cHour == 0 ? 12 : (cHour > 12 ? cHour - 12 : cHour)
+                let cPeriod = cIsPM ? "PM" : "AM"
+
+                let tz = TimeZone.current
+                let secondsOffset = tz.secondsFromGMT(for: createdDate)
+                let sign = secondsOffset >= 0 ? "+" : "-"
+                let absSeconds = abs(secondsOffset)
+                let offsetHours = absSeconds / 3600
+                let offsetMins = (absSeconds % 3600) / 60
+                let tzString: String
+                if offsetMins > 0 {
+                    tzString = String(format: "GMT%@%d:%02d", sign, offsetHours, offsetMins)
+                } else {
+                    tzString = String(format: "GMT%@%d", sign, offsetHours)
+                }
+
+                lines.append(String(format: "   created: %d/%d/%02d, %d:%02d:%02d %@ %@", cDay, cMonth, cYear, cDispHour, cMin, cSec, cPeriod, tzString))
             } else {
-                tzString = String(format: "GMT%@%d", sign, offsetHours)
+                lines.append("   created: unknown")
             }
-            
-            lines.append(String(format: "   created: %d/%d/%02d, %d:%02d:%02d %@ %@", cDay, cMonth, cYear, cDispHour, cMin, cSec, cPeriod, tzString))
             
             lines.append("   notes: \(try quoted(item.notes))")
 

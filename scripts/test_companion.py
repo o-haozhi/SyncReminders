@@ -67,7 +67,10 @@ def stage_swift(directory):
     start = writeback.index("let support =")
     end = writeback.index("let folder =", start)
     writeback = writeback[:start] + 'let support = URL(fileURLWithPath: ".")\n        ' + writeback[end:]
+    # Exercise the real v2 formatter while the networking layer is simulated.
+    formatter = client[client.index("    public func formatExportText("):]
     sources = {
+        "Export": "import Foundation\n\nextension SchoolworkClient {\n" + formatter.replace("public func", "func", 1),
         "SyncManager": read("Services/SyncManager").replace("import Combine", ""),
         "EventKitModels": read("Models/EventKitModels").replace("import EventKit", ""),
         "Contracts": client[:client.index("private final class ReceiverTrust")].replace("import Security", ""),

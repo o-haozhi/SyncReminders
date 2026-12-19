@@ -1,6 +1,6 @@
 import SwiftUI
 
-// Shared by first-time pairing and verification of an unbound legacy connection.
+// Shared by first-time pairing and verification of the original list.
 struct CalendarChoices: View {
     let lists: [ReminderListInfo]
     @Binding var selection: String?
@@ -43,20 +43,20 @@ extension ReminderListInfo {
 
     var detail: String {
         let mode = isWritable ? "Writable" : "Read-only"
-        return [sourceTitle, mode, String(id.suffix(8))].compactMap { $0 }.joined(separator: " · ")
+        return [sourceTitle, mode, id].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
 struct ListPickerView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var manager: SyncManager
-    let listName: String
+    let original: PairingConfig
     @State private var selection: String?
     @State private var saving = false
     @State private var failure: String?
 
     private var choices: [ReminderListInfo] {
-        manager.availableLists.filter { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) == listName }
+        manager.verificationChoices(for: original)
     }
 
     var body: some View {
@@ -64,14 +64,17 @@ struct ListPickerView: View {
             Form {
                 Section {
                     if choices.isEmpty {
-                        Text("No matching list found. Check Reminders access and the list name, then pull down to refresh.")
+                        Text("No matching list found. Restore the original account and list name in Reminders, then pull down to refresh.")
                     } else {
                         CalendarChoices(lists: choices, selection: $selection)
                     }
                 } header: {
                     Text("Apple Reminders")
                 } footer: {
-                    Text("Choose the original list for “\(listName)” on your PC. Check the account and color before saving.")
+                    Text("Choose the original list for “\(original.listName)” on your PC. Check the account, color and list ID before saving.")
+                    if original.calendarRecovery == .mismatch {
+                        Text("This changes only the list selected on your iPhone. Sync once in one-way mode to confirm the list with your PC.")
+                    }
                 }
 
                 if let failure {
@@ -83,7 +86,7 @@ struct ListPickerView: View {
                     Task {
                         defer { saving = false }
                         do {
-                            try await manager.setPairedList(list, listName: listName)
+                            try await manager.setPairedList(list, for: original)
                             dismiss()
                         } catch {
                             failure = error.localizedDescription

@@ -124,7 +124,11 @@ private struct PairedListSection: View {
     @EnvironmentObject private var manager: SyncManager
     let config: PairingConfig
 
-    @State private var verifying = false
+    private struct Verification: Identifiable {
+        let id = UUID()
+        let original: PairingConfig
+    }
+    @State private var verifying: Verification?
     @State private var replacing = false
     @State private var removing = false
     @State private var changingMode = false
@@ -146,7 +150,11 @@ private struct PairedListSection: View {
                 if let failure {
                     Label(failure, systemImage: "exclamationmark.circle").foregroundColor(.red)
                 }
-                if config.boundID == nil {
+                if config.calendarRecovery == .mismatch {
+                    if attempt == nil || attempt?.state == .skipped {
+                        Text("Use Verify List to choose the original list linked to your PC.").font(.subheadline)
+                    }
+                } else if config.boundID == nil {
                     Text("Verify the original Reminders list before syncing.").font(.subheadline)
                 } else if calendar == nil && manager.authStatus == .fullAccess {
                     Text("List unavailable. Restore it in Reminders, pull down to refresh, then retry.")
@@ -160,8 +168,8 @@ private struct PairedListSection: View {
                 Label("Two-way sync is off for this session. The change hasn’t been saved. Unlock your phone and pull down to retry before closing the app.", systemImage: "exclamationmark.triangle")
                     .foregroundColor(.red)
             }
-            if config.boundID == nil {
-                Button("Verify List") { verifying = true }
+            if config.boundID == nil || config.calendarRecovery == .mismatch {
+                Button("Verify List") { verifying = Verification(original: config) }
                     .disabled(busy || manager.authStatus != .fullAccess)
             } else {
                 Button {
@@ -173,7 +181,7 @@ private struct PairedListSection: View {
                 .disabled(busy || manager.authStatus != .fullAccess)
             }
         }
-        .sheet(isPresented: $verifying) { ListPickerView(listName: config.listName) }
+        .sheet(item: $verifying) { ListPickerView(original: $0.original) }
         .sheet(isPresented: $replacing) { PairingView(replacing: config.listName) }
         .alert("Remove “\(config.listName)” from this iPhone?", isPresented: $removing) {
             Button("Cancel", role: .cancel) {}
@@ -275,10 +283,16 @@ private struct PairedListSection: View {
         .accessibilityHint(modeDescription)
         // Revoking consent must stay available during a sync, even if access was lost.
         .disabled(changingMode || (!config.isTwoWay &&
-            (manager.isSyncing || calendar?.isWritable != true || manager.authStatus != .fullAccess)))
+            (manager.isSyncing || config.calendarRecovery != nil || calendar?.isWritable != true || manager.authStatus != .fullAccess)))
     }
 
     private var modeDescription: String {
+        if config.calendarRecovery == .awaitingSync {
+            return "Sync this list once to confirm it with your PC before enabling two-way sync."
+        }
+        if config.calendarRecovery == .mismatch {
+            return "Two-way sync is off until you verify and sync the original list."
+        }
         if calendar?.isWritable == false {
             return config.isTwoWay ? "Read-only list. Turn off two-way sync to continue." : "Read-only · iPhone to PC"
         }

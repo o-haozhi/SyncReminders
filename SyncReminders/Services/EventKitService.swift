@@ -192,6 +192,15 @@ enum ReminderWriteback {
         }
     }
 
+    // Windows imports titles with Rust str::trim. Compare the same Unicode
+    // whitespace boundaries on both the initial read and the post-save read.
+    private static func receiverTitle(_ item: EKReminder) -> String {
+        let scalars = (item.title ?? "").unicodeScalars
+        guard let first = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
+              let last = scalars.lastIndex(where: { !$0.properties.isWhitespace }) else { return "" }
+        return String(scalars[first...last])
+    }
+
     private static func timedDate(_ components: DateComponents?) -> Date? {
         guard let components, components.hour != nil else { return nil }
         var calendar = Calendar(identifier: .gregorian)
@@ -238,7 +247,7 @@ enum ReminderWriteback {
             await Task.yield()
             try checkConsent()
             results[title.opId] = apply(title, expected: edit.agreed.title, edit: edit,
-                                        read: { $0.title ?? "" }, write: { $0.title = $1 })
+                                        read: { receiverTitle($0) }, write: { $0.title = $1 })
         }
         if let deadline = edit.pending.deadline {
             await Task.yield()
