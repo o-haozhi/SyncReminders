@@ -7,6 +7,7 @@
 
 import Foundation
 import EventKit
+import CryptoKit
 
 public enum EventKitAuthStatus: String, Sendable {
     case notDetermined
@@ -141,12 +142,110 @@ public actor EventKitService {
 
 @MainActor
 enum ReminderWriteback {
-    private static func marker(_ id: UUID) throws -> URL {
+    private static func attemptFolder() throws -> URL {
         let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                   appropriateFor: nil, create: true)
         let folder = support.appendingPathComponent("WritebackAttempts", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return folder.appendingPathComponent(id.uuidString)
+        return folder
+    }
+
+    private static func marker(_ id: UUID) throws -> URL {
+        try attemptFolder().appendingPathComponent(id.uuidString)
+    }
+
+    // The pairing token stays in Keychain. A new credential, certificate or
+    // calendar selects a separate journal, even when list names are reused.
+    private struct Creation: Codable {
+        // The file is already scoped to the trusted list. Retain only identity
+        // evidence, never the reminder title, due date or other user content.
+        let originID: UUID
+        var externalID: String?
+    }
+
+    private struct Journal {
+        let url: URL
+        var entries: [String: Creation]
+
+        @MainActor init(_ config: PairingConfig) throws {
+            let scope = try JSONEncoder().encode([config.pairingToken, config.listName,
+                config.boundID ?? "", config.receiverCertificate?.base64EncodedString() ?? ""])
+            let key = SHA256.hash(data: scope).map { String(format: "%02x", $0) }.joined()
+            url = try ReminderWriteback.attemptFolder()
+                .appendingPathComponent("creates-" + key)
+            do {
+                entries = try JSONDecoder().decode([String: Creation].self, from: Data(contentsOf: url))
+            } catch CocoaError.fileReadNoSuchFile {
+                entries = [:]
+            }
+        }
+
+        func persist() throws {
+            try JSONEncoder().encode(entries).write(to: url, options: .atomic)
+        }
+    }
+
+    static func proofs(_ config: PairingConfig, items: [ExtractedReminderItem]) throws -> [UUID: String] {
+        guard config.isTwoWay else { return [:] }
+        let journal = try Journal(config)
+        let ids = Set(items.map(\.id))
+        var result: [UUID: String] = [:]
+        for (key, entry) in journal.entries {
+            guard let id = entry.externalID, ids.contains(id), let operation = UUID(uuidString: key) else { continue }
+            result[operation] = id
+        }
+        return result
+    }
+
+    static func acknowledge(_ ids: [UUID], for config: PairingConfig) throws {
+        guard !ids.isEmpty else { return }
+        var journal = try Journal(config)
+        // Keep the attempt marker to suppress repeats. The link itself now lives on Windows.
+        for id in ids { journal.entries[id.uuidString]?.externalID = nil }
+        try journal.persist()
+    }
+
+    static func create(_ command: ReminderCreate, for config: PairingConfig,
+                       checkConsent: @MainActor () throws -> Void) throws {
+        guard config.isTwoWay, config.calendarRecovery == nil, command.calendarId == config.boundID else {
+            throw SchoolworkClientError.invalidResponse("Creation destination changed")
+        }
+        var journal = try Journal(config)
+        let key = command.opId.uuidString
+        if let previous = journal.entries[key] {
+            guard previous.originID == command.originId else {
+                throw SchoolworkClientError.invalidResponse("Creation operation changed")
+            }
+            return
+        }
+        try checkConsent()
+        let store = EKEventStore()
+        guard let calendar = store.calendars(for: .reminder).first(where: {
+            $0.calendarIdentifier == command.calendarId && $0.allowsContentModifications
+        }) else { return }
+        let item = EKReminder(eventStore: store)
+        item.calendar = calendar
+        item.title = command.title
+        try setDeadline(command.deadline, on: item)
+        item.isCompleted = command.completed
+        // Keep the attempt even on a save error or unverifiable read-back.
+        journal.entries[key] = Creation(originID: command.originId)
+        try journal.persist()
+        try checkConsent()
+        let status = EKEventStore.authorizationStatus(for: .reminder)
+        if #available(iOS 17, *) {
+            guard status == .fullAccess else { return }
+        } else {
+            guard status == .authorized else { return }
+        }
+        guard calendar.allowsContentModifications, calendar.calendarIdentifier == command.calendarId else { return }
+        do { try store.save(item, commit: true) } catch { return }
+        guard let id = item.calendarItemIdentifier as String? else { return }
+        let verification = EKEventStore()
+        guard !id.isEmpty, let saved = verification.calendarItem(withIdentifier: id) as? EKReminder,
+              saved.calendarItemIdentifier == id, saved.calendar?.calendarIdentifier == command.calendarId else { return }
+        journal.entries[key]?.externalID = id
+        try journal.persist()
     }
 
     // Record the operation before committing. After an interruption, a different phone

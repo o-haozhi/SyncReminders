@@ -89,6 +89,32 @@ public enum SchoolworkClientError: LocalizedError, Sendable {
     }
 }
 
+struct ReminderCreate: Codable, Equatable, Sendable {
+    let opId: UUID
+    let originId: UUID
+    let calendarId: String
+    let title: String
+    let dueDate: String?
+    let dueTime: String?
+    let completed: Bool
+
+    var deadline: SyncDeadline { SyncDeadline(date: dueDate, time: dueTime) }
+
+    static func validate(_ commands: [Self], calendar: String?, fresh: Bool) throws {
+        guard commands.isEmpty || (fresh && Set(commands.map(\.opId)).count == commands.count
+            && Set(commands.map(\.originId)).count == commands.count) else {
+            throw SchoolworkClientError.invalidResponse("Unexpected creation request")
+        }
+        for command in commands {
+            guard command.calendarId == calendar, !command.calendarId.isEmpty,
+                  !command.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw SchoolworkClientError.invalidResponse("Invalid creation request")
+            }
+            _ = try command.deadline.components(timeZone: nil)
+        }
+    }
+}
+
 private final class ReceiverTrust: NSObject, URLSessionTaskDelegate, Sendable {
     private let certificate: Data
     private let host: String
@@ -191,9 +217,11 @@ public final class SchoolworkClient: Sendable {
         calendarId: String? = nil,
         twoWay: Bool = false,
         items: [ExtractedReminderItem],
+        createResults: [UUID: String] = [:],
         outcomes: [UUID: OperationOutcome]? = nil,
         beforeUpload: @MainActor @Sendable () async throws -> Void
-    ) async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID]) {
+    ) async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID],
+                       creates: [ReminderCreate], created: [UUID], reviews: Int) {
         let session = try makeSession(baseURL: baseURL, certificate: certificate)
         defer { session.finishTasksAndInvalidate() }
         
@@ -239,6 +267,16 @@ public final class SchoolworkClient: Sendable {
             syncPayload["calendar_id"] = calId
         }
         if twoWay { syncPayload["writeback"] = true }
+        struct Ticket: Decodable { let create_capable: Bool? }
+        let ticket = try JSONDecoder().decode(Ticket.self, from: ticketData)
+        let capable = twoWay && calendarId?.isEmpty == false && ticket.create_capable == true
+        if capable {
+            syncPayload["create_capable"] = true
+            if !createResults.isEmpty {
+                syncPayload["create_results"] = Dictionary(uniqueKeysWithValues:
+                    createResults.map { ($0.key.uuidString.lowercased(), $0.value) })
+            }
+        }
         if let outcomes {
             syncPayload["outcomes"] = Dictionary(uniqueKeysWithValues: outcomes.map { ($0.key.uuidString, $0.value.rawValue) })
         }
@@ -259,12 +297,23 @@ public final class SchoolworkClient: Sendable {
             let deleted: Int
             let edits: [ReminderEdits]?
             let confirmed: [UUID]?
+            let creates: [ReminderCreate]?
+            let created: [UUID]?
+            let create_reviews: Int?
             let conflicts: Int?
         }
         guard let reply = try? JSONDecoder().decode(Reply.self, from: syncData),
               reply.ok, reply.delivery_id == deliveryId,
               [reply.added, reply.updated, reply.unchanged, reply.deleted, reply.conflicts ?? 0].allSatisfy({ $0 >= 0 }) else {
             throw SchoolworkClientError.invalidResponse("Could not verify this delivery. Retry this list.")
+        }
+        let creates = reply.creates ?? []
+        let created = reply.created ?? []
+        let reviews = reply.create_reviews ?? 0
+        try ReminderCreate.validate(creates, calendar: calendarId, fresh: capable && outcomes == nil)
+        guard reviews >= 0, Set(created).count == created.count,
+              created.allSatisfy({ capable && createResults[$0] != nil }) else {
+            throw SchoolworkClientError.invalidResponse("Unexpected creation receipt")
         }
         let confirmed = reply.confirmed ?? []
         let edits = reply.edits ?? []
@@ -285,7 +334,7 @@ public final class SchoolworkClient: Sendable {
             conflicts: reply.conflicts,
             message: "\(reply.added) added, \(reply.updated) updated, \(reply.unchanged) unchanged, \(reply.deleted) deleted."
         )
-        return (summary, edits, confirmed)
+        return (summary, edits, confirmed, creates, created, reviews)
     }
 
     private func handleCommonHTTPStatus(_ code: Int, data: Data) throws {

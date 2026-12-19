@@ -23,7 +23,7 @@ final class KeychainService {
 }
 
 // Minimal EventKit surface for the production ReminderWriteback. The tests
-// exercise title changes only. No alarm or deadline behavior is simulated.
+// exercise title changes and draft creations without contacting the phone.
 struct EKAlarm {
     enum Proximity { case none }
     let absoluteDate: Date?
@@ -36,6 +36,8 @@ struct TestCalendar {
     let allowsContentModifications = true
 }
 final class EKReminder {
+    init(eventStore: EKEventStore? = nil) {}
+    let calendarItemIdentifier = UUID().uuidString
     var calendar: TestCalendar! = TestCalendar()
     var title: String? = "Original"
     var startDateComponents: DateComponents?
@@ -53,10 +55,16 @@ final class EKEventStore {
     static let item = EKReminder()
     static var saves = 0
     static var padSavedTitle = false
-    func calendarItem(withIdentifier id: String) -> AnyObject? { id == "same-id" ? Self.item : nil }
+    static var created: [String: EKReminder] = [:]
+    static var loseReadback = false
+    func calendars(for entity: Entity) -> [TestCalendar] { [TestCalendar()] }
+    func calendarItem(withIdentifier id: String) -> AnyObject? {
+        id == "same-id" ? Self.item : (Self.loseReadback ? nil : Self.created[id])
+    }
     func save(_ item: EKReminder, commit: Bool) throws {
         precondition(commit)
         Self.saves += 1
+        if item !== Self.item { Self.created[item.calendarItemIdentifier] = item }
         if Self.padSavedTitle, let title = item.title {
             item.title = "\t\(title)\n"
         }
@@ -82,7 +90,13 @@ final class EventKitService {
             creationDate: nil, dueDateComponents: nil, isCompleted: false, completionDate: nil,
             priority: 0, isFlagged: false, notes: "", tags: [], subtaskTitles: [],
             hasRecurrenceRules: reminder.hasRecurrenceRules, recurrenceRuleDescription: nil)
-        return (true, calendarId == "a", [item])
+        let created = EKEventStore.created.values.map { record in
+            ExtractedReminderItem(id: record.calendarItemIdentifier, title: record.title!, listName: name,
+                creationDate: nil, dueDateComponents: record.dueDateComponents,
+                isCompleted: record.isCompleted, completionDate: nil, priority: 0, isFlagged: false,
+                notes: "", tags: [], subtaskTitles: [], hasRecurrenceRules: false, recurrenceRuleDescription: nil)
+        }
+        return (true, calendarId == "a", calendarId == "a" ? [item] + created : [item])
     }
 }
 
@@ -92,6 +106,8 @@ final class SchoolworkClient {
     var calls: [String] = []
     var failure: SchoolworkClientError?
     var pending: ReminderEdits?
+    var nextCreate: ReminderCreate?
+    var receivedProofs: [[UUID: String]] = []
     var interrupt = false
     var answer: OperationOutcome?
     var duringReply: (@MainActor () async throws -> Void)?
@@ -104,8 +120,8 @@ final class SchoolworkClient {
 
     func sendSync(baseURL: URL, pairingToken: String, certificate: Data, listName: String,
                   calendarId: String, twoWay: Bool, items: [ExtractedReminderItem],
-                  outcomes: [UUID: OperationOutcome] = [:], beforeUpload: () async throws -> Void)
-        async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID]) {
+                  createResults: [UUID: String] = [:], outcomes: [UUID: OperationOutcome] = [:], beforeUpload: () async throws -> Void)
+        async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID], creates: [ReminderCreate], created: [UUID], reviews: Int) {
         try await beforeUpload()
         let tokenLetter = calendarId == "original" ? "a" : calendarId
         precondition(pairingToken == String(repeating: tokenLetter, count: 64))
@@ -119,8 +135,18 @@ final class SchoolworkClient {
         }
         let summary = SyncResultSummary(ok: true, deliveryId: UUID().uuidString, calendarId: calendarId,
                                         added: 0, updated: 0, unchanged: items.count, deleted: 0)
-        guard let pending else { return (summary, [], []) }
-        if outcomes.isEmpty { return (summary, [pending], []) }
+        if let command = nextCreate {
+            nextCreate = nil
+            return (summary, [], [], [command], [], 0)
+        }
+        if !createResults.isEmpty {
+            precondition(createResults.values.allSatisfy { id in items.contains { $0.id == id } })
+            receivedProofs.append(createResults)
+            if interrupt { throw SchoolworkClientError.connectionFailed }
+            return (summary, [], [], [], Array(createResults.keys), 0)
+        }
+        guard let pending else { return (summary, [], [], [], [], 0) }
+        if outcomes.isEmpty { return (summary, [pending], [], [], [], 0) }
         let id = pending.pending.title!.opId
         precondition(outcomes.count == 1 && outcomes[id] != nil)
         answer = outcomes[id]
@@ -128,7 +154,7 @@ final class SchoolworkClient {
             precondition(items.first?.title == "PC")
             throw SchoolworkClientError.connectionFailed
         }
-        return (summary, [], answer == .conflict ? [] : [id])
+        return (summary, [], answer == .conflict ? [] : [id], [], [], 0)
     }
 }
 
@@ -171,6 +197,57 @@ struct CompanionTests {
         let retry = try await ReminderWriteback.apply(edit, checkConsent: {})
         precondition(retry[id] == .alreadyApplied && EKEventStore.saves == count + 1)
         precondition(item.title == "\tStudy  physics\n")
+    }
+
+    static func checkCreates(_ config: PairingConfig) async throws {
+        func draft() -> ReminderCreate {
+            ReminderCreate(opId: UUID(), originId: UUID(), calendarId: "a", title: "Lab",
+                           dueDate: "2028-01-01", dueTime: nil, completed: true)
+        }
+        let command = draft()
+        let count = EKEventStore.saves
+        try ReminderCreate.validate([command], calendar: "a", fresh: true)
+        await reject { try ReminderCreate.validate([command], calendar: "b", fresh: true) }
+        await reject { try ReminderCreate.validate([command], calendar: "a", fresh: false) }
+        await reject { try ReminderCreate.validate([command, command], calendar: "a", fresh: true) }
+        let interrupted = draft()
+        var checks = 0
+        await reject {
+            try ReminderWriteback.create(interrupted, for: config) {
+                checks += 1
+                if checks == 2 { throw CancellationError() }
+            }
+        }
+        precondition(checks == 2)
+        try ReminderWriteback.create(interrupted, for: config) {}
+        precondition(EKEventStore.saves == count)
+        EKEventStore.loseReadback = true
+        let unknown = draft()
+        try ReminderWriteback.create(unknown, for: config) {}
+        EKEventStore.loseReadback = false
+        try ReminderWriteback.create(unknown, for: config) {}
+        precondition(EKEventStore.saves == count + 1)
+        try ReminderWriteback.create(command, for: config) {}
+        // Lost reply. Read durable proof against a later, edited snapshot.
+        try ReminderWriteback.create(command, for: config) {}
+        let items = EKEventStore.created.keys.map {
+            ExtractedReminderItem(id: $0, title: "Phone edit", listName: "School",
+                creationDate: nil, dueDateComponents: nil, isCompleted: false, completionDate: nil,
+                priority: 0, isFlagged: false, notes: "", tags: [], subtaskTitles: [],
+                hasRecurrenceRules: false, recurrenceRuleDescription: nil)
+        }
+        let proofs = try ReminderWriteback.proofs(config, items: items)
+        precondition(proofs.count == 1 && proofs[command.opId] != nil && EKEventStore.saves == count + 2)
+        var replacement = config
+        replacement.pairingToken = String(repeating: "c", count: 64)
+        let unrelated = try ReminderWriteback.proofs(replacement, items: items)
+        precondition(unrelated.isEmpty)
+        let missing = try ReminderWriteback.proofs(config, items: [])
+        precondition(missing.isEmpty)
+        try ReminderWriteback.acknowledge([command.opId], for: config)
+        try ReminderWriteback.create(command, for: config) {}
+        let after = try ReminderWriteback.proofs(config, items: items)
+        precondition(after.isEmpty && EKEventStore.saves == count + 2)
     }
 
     static func main() async throws {
@@ -297,6 +374,25 @@ struct CompanionTests {
             precondition(manager.attempts["School"]?.state == (newer ? .attention : .success))
         }
         client.pending = nil
+
+        // The coordinator must recover a lost upload with the original operation
+        // and mapping. No new command is delivered on the second sync.
+        let creation = ReminderCreate(opId: UUID(), originId: UUID(), calendarId: "a",
+                                      title: "Lab", dueDate: nil, dueTime: nil, completed: false)
+        client.nextCreate = creation
+        client.interrupt = true
+        let beforeCreation = EKEventStore.saves
+        await manager.triggerSync(only: "School")
+        precondition(manager.attempts["School"]?.state == .failed)
+        precondition(client.receivedProofs.count == 1 && EKEventStore.saves == beforeCreation + 1)
+        let savedID = client.receivedProofs[0][creation.opId]!
+        EKEventStore.created[savedID]?.title = "Later phone edit"
+        client.interrupt = false
+        await manager.triggerSync(only: "School")
+        precondition(manager.attempts["School"]?.state == .success)
+        await manager.triggerSync(only: "School")
+        precondition(client.receivedProofs == Array(repeating: [creation.opId: savedID], count: 2))
+        precondition(EKEventStore.saves == beforeCreation + 1 && EKEventStore.created[savedID]?.title == "Later phone edit")
         let events = EventKitService.shared
         let fixture = await events.fetchReminders(in: "School", calendarId: "a", requireWritable: false, fresh: true)
         let export = try client.formatExportText(listName: "School", items: fixture.items)
@@ -353,6 +449,7 @@ struct CompanionTests {
         let saved = try PairingCollection.read(store.data)
         precondition(saved.pairings == [home] && manager.attempts["School"] == nil)
         try await checkTitleWriteback()
+        try await checkCreates(school)
         print("Companion migration, pairing, isolation, consent, retry, creation, recovery and title checks passed.")
     }
 }

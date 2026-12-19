@@ -67,6 +67,8 @@ def stage_swift(directory):
     start = writeback.index("let support =")
     end = writeback.index("let folder =", start)
     writeback = writeback[:start] + 'let support = URL(fileURLWithPath: ".")\n        ' + writeback[end:]
+    # Linux Swift lacks CryptoKit. Use a deterministic filename for fixture credentials.
+    writeback = writeback.replace('SHA256.hash(data: scope).map { String(format: "%02x", $0) }.joined()',  'scope.base64EncodedString().replacingOccurrences(of: "/", with: "_")')
     # Exercise the real v2 formatter while the networking layer is simulated.
     formatter = client[client.index("    public func formatExportText("):]
     sources = {
@@ -74,7 +76,7 @@ def stage_swift(directory):
         "SyncManager": read("Services/SyncManager").replace("import Combine", ""),
         "EventKitModels": read("Models/EventKitModels").replace("import EventKit", ""),
         "Contracts": client[:client.index("private final class ReceiverTrust")].replace("import Security", ""),
-        "Writeback": event[:event.index("public actor EventKitService")].replace("import EventKit", "") + writeback,
+        "Writeback": event[:event.index("public actor EventKitService")].replace("import EventKit", "").replace("import CryptoKit", "") + writeback,
     }
     files = [APP / "Models/PairingConfig.swift", SCRIPTS / "CompanionTests.swift"]
     for name, source in sources.items():

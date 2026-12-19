@@ -383,19 +383,27 @@ public final class SyncManager: ObservableObject {
         let first = try await client.sendSync(
             baseURL: url, pairingToken: config.pairingToken, certificate: certificate,
             listName: name, calendarId: calendarID, twoWay: config.isTwoWay, items: snapshot.items,
+            createResults: try ReminderWriteback.proofs(config, items: snapshot.items),
             beforeUpload: { try await self.verifyCalendar(config) })
         try await verifyCalendar(config)
 
+        try ReminderWriteback.acknowledge(first.created, for: config)
+        var reviews = first.reviews
         var summary = first.summary
         var waiting = 0
         var localConflicts = 0
-        if !first.edits.isEmpty {
+        if !first.edits.isEmpty || !first.creates.isEmpty {
             let eligible = Set(snapshot.items.filter { !$0.hasRecurrenceRules }.map(\.id))
             guard config.isTwoWay, first.edits.allSatisfy({
                 $0.calendarId == calendarID && eligible.contains($0.externalId)
             }) else { throw SyncIssue("PC edits did not match eligible reminders in this list. Review them on your PC.") }
             attempts[name] = ListSyncAttempt(state: .running, message: "Applying PC edits…")
             var results: [UUID: OperationOutcome] = [:]
+            for command in first.creates {
+                await Task.yield()
+                try checkCurrent(config)
+                try ReminderWriteback.create(command, for: config) { try self.checkCurrent(config) }
+            }
             for edit in first.edits {
                 let outcomes = try await ReminderWriteback.apply(edit) {
                     try self.checkCurrent(config)
@@ -412,9 +420,13 @@ public final class SyncManager: ObservableObject {
             guard saved.isWritable else { throw SyncIssue.readOnly }
             let acknowledgment = try await client.sendSync(
                 baseURL: url, pairingToken: config.pairingToken, certificate: certificate,
-                listName: name, calendarId: calendarID, twoWay: true, items: saved.items, outcomes: results,
+                listName: name, calendarId: calendarID, twoWay: true, items: saved.items,
+                createResults: try ReminderWriteback.proofs(config, items: saved.items), outcomes: results,
                 beforeUpload: { try await self.verifyCalendar(config) })
             try await verifyCalendar(config)
+            try ReminderWriteback.acknowledge(acknowledgment.created, for: config)
+            let accepted = Set(acknowledgment.created)
+            reviews = max(acknowledgment.reviews, first.creates.filter { !accepted.contains($0.opId) }.count)
             ReminderWriteback.forgetConfirmed(acknowledgment.confirmed)
             waiting = results.count - acknowledgment.confirmed.count
             // Display changes from the first import and the final delivery receipt.
@@ -427,7 +439,8 @@ public final class SyncManager: ObservableObject {
         let conflicts = max(summary.conflicts ?? 0, localConflicts)
         if waiting > 0 { summary.message += " Unconfirmed edits: \(waiting). Check Reminders and retry." }
         if conflicts > 0 { summary.message += " Review \(conflicts) conflicting or missing reminders on your PC." }
-        return ListSyncAttempt(state: waiting > 0 || conflicts > 0 ? .attention : .success,
+        if reviews > 0 { summary.message += " Review \(reviews) unconfirmed creations on your PC." }
+        return ListSyncAttempt(state: reviews > 0 || waiting > 0 || conflicts > 0 ? .attention : .success,
                                message: summary.message, summary: summary)
     }
 }
