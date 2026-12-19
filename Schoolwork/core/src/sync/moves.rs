@@ -36,7 +36,8 @@ impl Data {
     }
 }
 
-pub(super) fn cancel_revoked(data: &mut Data, revoked: impl Fn(Uuid) -> bool) -> bool {
+pub(super) fn cancel_revoked(data: &mut Data, revoked: impl Fn(Uuid) -> bool,
+    mut invalidate: impl FnMut(Uuid)) -> bool {
     let mut changed = false;
     let rows: HashSet<_> = data.assignments.iter()
         .filter(|row| row.apple.as_ref().is_some_and(|a| revoked(a.source_id)))
@@ -44,6 +45,7 @@ pub(super) fn cancel_revoked(data: &mut Data, revoked: impl Fn(Uuid) -> bool) ->
     for row in &mut data.assignments {
         if let Some(apple) = &mut row.apple {
             if apple.arrival.as_ref().is_some_and(|a| rows.contains(&row.id) || rows.contains(&a.origin)) {
+                invalidate(apple.source_id);
                 changed = true;
                 apple.arrival = None;
             }

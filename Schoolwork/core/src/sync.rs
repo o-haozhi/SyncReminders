@@ -7,7 +7,7 @@ use uuid::Uuid;
 const RECEIPTS_PER_LIST: usize = 32;
 const MAX_ITEMS: usize = 5_000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncBatch {
     pub writeback: bool,
     pub outcomes: Option<BTreeMap<Uuid, OperationOutcome>>,
@@ -21,7 +21,7 @@ pub struct SyncBatch {
     pub items: Vec<SyncItem>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncItem {
     pub external_id: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -216,6 +216,26 @@ struct LinkPlan {
     preview: LinkPreview,
     matches: HashMap<Uuid, usize>,
     consumed: HashSet<usize>,
+}
+
+// One in-memory approval per source. A review covers the whole incoming
+// snapshot, including exact matches that aren't displayed as proposed links.
+pub(super) struct LinkReview {
+    revision: Uuid,
+    batch: SyncBatch,
+    matches: HashMap<Uuid, usize>,
+}
+
+impl LinkReview {
+    pub(super) fn unchanged(&self, old: &Data, next: &Data) -> bool {
+        // Compare actual rows, since another list's move reconciliation can
+        // update this list without advancing its delivery sequence.
+        let relevant = |row: &&Assignment| {
+            row.apple.as_ref().is_some_and(|a| a.source_id == self.batch.source_id)
+                || self.matches.contains_key(&row.id)
+        };
+        old.assignments.iter().filter(relevant).eq(next.assignments.iter().filter(relevant))
+    }
 }
 
 // A creation second is only a fallback for exports without EventKit IDs.
@@ -419,6 +439,7 @@ impl Store {
     /// pending operations, last receipt and move history for this same list.
     pub fn reset_pairing_consent(&mut self, id: Uuid) -> Result<(), String> {
         self.require_pairings()?;
+        self.link_reviews.remove(&id);
         if !self.data.sync_sources.iter().any(|s| s.status.source_id == id && s.two_way) {
             return Ok(());
         }
@@ -438,6 +459,7 @@ impl Store {
     }
 
     fn disable_pairings(&mut self, revoked: impl Fn(Uuid) -> bool) -> Result<(), String> {
+        self.link_reviews.retain(|id, _| !revoked(*id));
         let mut changed = false;
         for source in &mut self.data.sync_sources {
             if !source.revoked && revoked(source.status.source_id) {
@@ -447,7 +469,9 @@ impl Store {
                 changed = true;
             }
         }
-        changed |= moves::cancel_revoked(&mut self.data, revoked);
+        changed |= moves::cancel_revoked(&mut self.data, revoked, |id| {
+            self.link_reviews.remove(&id);
+        });
         if changed {
             self.revision = Uuid::new_v4();
             // Fail closed in memory even if the registry change was the last
@@ -487,10 +511,14 @@ impl Store {
         self.data.sync_sources.iter().find(|source| source.status.source_id == source_id)
     }
 
-    pub fn preview_sync_links(&self, batch: &SyncBatch) -> Result<LinkPreview, String> {
+    pub fn preview_sync_links(&mut self, batch: &SyncBatch) -> Result<LinkPreview, String> {
         self.require_pairings()?;
         batch.validate()?;
-        Ok(self.plan_links(batch).preview)
+        let LinkPlan { preview, matches, .. } = self.plan_links(batch);
+        self.link_reviews.insert(batch.source_id, LinkReview {
+            revision: preview.revision, batch: batch.clone(), matches,
+        });
+        Ok(preview)
     }
 
     fn plan_links(&self, batch: &SyncBatch) -> LinkPlan {
@@ -500,7 +528,7 @@ impl Store {
             delivery_id: batch.delivery_id.clone(),
             links: Vec::new(),
             ambiguous: Vec::new(),
-            revision: self.revision,
+            revision: Uuid::new_v4(),
         };
         let mut matches = HashMap::new();
         let mut consumed = HashSet::new();
@@ -601,10 +629,17 @@ impl Store {
             }
         }
         let LinkPlan { preview, matches: stored_matches, consumed } = self.plan_links(batch);
-        if approved_revision.is_some_and(|revision| revision != preview.revision) {
-            return Err("link_preview_stale".into());
+        if let Some(revision) = approved_revision {
+            if self.link_reviews.get(&batch.source_id).is_none_or(|review|
+                review.revision != revision || &review.batch != batch || review.matches != stored_matches)
+            {
+                return Err("link_preview_stale".into());
+            }
         }
         if !preview.ambiguous.is_empty() || (!preview.links.is_empty() && approved_revision.is_none()) {
+            if self.link_reviews.get(&batch.source_id).is_some_and(|r| r.batch.sequence <= batch.sequence) {
+                self.link_reviews.remove(&batch.source_id);
+            }
             return Err("link_review_required".into());
         }
         let mut next = self.data.clone();
@@ -869,6 +904,7 @@ impl Store {
             }
         }
         self.commit(next)?;
+        self.link_reviews.remove(&batch.source_id);
         for id in invalidate_startup {
             self.startup_pending.remove(&id);
         }

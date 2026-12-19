@@ -7,7 +7,7 @@ use uuid::Uuid;
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_ROWS: usize = 500;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReminderSource {
     pub(super) list: String,

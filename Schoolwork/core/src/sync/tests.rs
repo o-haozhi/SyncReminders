@@ -117,6 +117,13 @@ fn migrates_copy_and_requires_review_of_legacy_links() {
     assert_eq!(store.apply_sync(delivery.clone(), now()).unwrap_err(), "link_review_required");
     let preview = store.preview_sync_links(&delivery).unwrap();
     assert_eq!(preview.links[0].id, legacy_id);
+    let mut edited = store.data.assignments[0].details.clone();
+    edited.course = "Edited".into();
+    store.save(Some(legacy_id), edited.clone(), now()).unwrap();
+    assert_eq!(store.approve_sync_links(&delivery, preview.revision, now()).unwrap_err(), "link_preview_stale");
+    edited.course = "Local course".into();
+    store.save(Some(legacy_id), edited, now()).unwrap();
+    let preview = store.preview_sync_links(&delivery).unwrap();
     assert_eq!(store.approve_sync_links(&delivery, Uuid::new_v4(), now()).unwrap_err(), "link_preview_stale");
     let committed = store.approve_sync_links(&delivery, preview.revision, now()).unwrap();
     assert_eq!(committed.updated, 1);
@@ -209,6 +216,12 @@ fn changed_eventkit_id_with_matching_timestamp_requires_link_review() {
     let preview = store.preview_sync_links(&second_batch).unwrap();
     assert_eq!(preview.links.len(), 1);
     assert_eq!(preview.links[0].id, store.data.assignments[0].id);
+
+    // Sync All can commit another list (including an unchanged refresh) before approval.
+    let other = Uuid::new_v4();
+    for sequence in 1..=2 {
+        store.apply_sync(batch(other, "Physics", sequence, vec![item("Quiz", 0)]), now()).unwrap();
+    }
 
     // Approving the link review cleanly updates the external_id
     let receipt = store.approve_sync_links(&second_batch, preview.revision, now()).unwrap();
@@ -1013,6 +1026,44 @@ mod move_tests {
 
     fn reminder() -> SyncItem {
         SyncItem { external_id: Some("event".into()), ..item("Private title", 0) }
+    }
+
+    #[test]
+    fn link_review_rechecks_delivery_rows_and_pairing() {
+        for case in ["pc", "same source", "replacement", "rejected", "revoke", "reset", "batch", "deleted", "move", "revoked move"] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut store = Store::open(folder.path().join("store.json")).unwrap();
+            let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+            if matches!(case, "move" | "revoked move") {
+                store.apply_sync(delivery(b, 1, Some(reminder())), now()).unwrap();
+                customize(&mut store, b, "Moved", ReminderChoice::None, None);
+            }
+            store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+            let replacement = SyncItem { external_id: Some("replacement".into()), ..reminder() };
+            let mut packet = delivery(a, 3, Some(replacement));
+            let preview = store.preview_sync_links(&packet).unwrap();
+            assert_eq!(preview.links.len(), 1);
+            match case {
+                "pc" => customize(&mut store, a, "Edited", ReminderChoice::None, None),
+                "same source" => { store.apply_sync(delivery(a, 2, Some(reminder())), now()).unwrap(); }
+                "replacement" => { store.preview_sync_links(&packet).unwrap(); }
+                "rejected" => assert_eq!(store.apply_sync(packet.clone(), now()).unwrap_err(), "link_review_required"),
+                "revoked move" => store.revoke_pairing(b).unwrap(),
+                "revoke" => store.revoke_pairing(a).unwrap(),
+                "reset" => store.reset_pairing_consent(a).unwrap(),
+                "batch" => packet.items[0].external_id = Some("different".into()),
+                "deleted" => store.delete(preview.links[0].id).unwrap(),
+                "move" => {
+                    store.apply_sync(delivery(b, 2, None), now()).unwrap();
+                    assert_eq!(event_row(&store, a).details.course, "Moved");
+                }
+                _ => unreachable!(),
+            }
+            let revision = store.revision;
+            assert_eq!(store.approve_sync_links(&packet, preview.revision, now()).unwrap_err(),
+                "link_preview_stale", "{case}");
+            assert_eq!(store.revision, revision);
+        }
     }
 
     fn delivery(source: Uuid, sequence: u64, event: Option<SyncItem>) -> SyncBatch {

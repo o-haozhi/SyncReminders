@@ -109,7 +109,7 @@ impl Draft {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Assignment {
     id: Uuid,
@@ -331,6 +331,7 @@ pub struct Store {
     active_pairings: HashSet<Uuid>,
     pairing_error: Option<String>,
     startup_pending: HashSet<Uuid>,
+    link_reviews: std::collections::HashMap<Uuid, sync::LinkReview>,
     revision: Uuid,
 }
 
@@ -396,7 +397,8 @@ impl Store {
                 return Err("Duplicate assignment ID in saved data.".into());
             }
         }
-        Ok(Self { path, data, active_pairings: HashSet::new(), pairing_error: None, startup_pending: HashSet::new(), revision: Uuid::new_v4() })
+        Ok(Self { path, data, active_pairings: HashSet::new(), pairing_error: None, startup_pending: HashSet::new(),
+            link_reviews: Default::default(), revision: Uuid::new_v4() })
     }
 
     pub fn check_on_launch(&mut self, now: NaiveDateTime) {
@@ -702,6 +704,7 @@ impl Store {
 
     fn commit(&mut self, next: Data) -> Result<(), String> {
         self.write(&next).map_err(|error| format!("Could not save assignments. {error}"))?;
+        self.link_reviews.retain(|_, review| review.unchanged(&self.data, &next));
         self.data = next;
         self.revision = Uuid::new_v4();
         Ok(())

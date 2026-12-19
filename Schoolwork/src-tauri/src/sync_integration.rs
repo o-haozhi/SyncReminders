@@ -211,9 +211,9 @@ fn apply_from_phone(app: &AppHandle, batch: SyncBatch, active: &std::collections
         store.restrict_pairings(active)?;
         match store.apply_sync(batch.clone(), local_now()) {
             Err(error) if error == "link_review_required" => {
-                let preview = store.preview_sync_links(&batch)?;
                 let mut pending = sync.pending()?;
                 if pending.get(&batch.source_id).is_none_or(|current| current.batch.sequence <= batch.sequence) {
+                    let preview = store.preview_sync_links(&batch)?;
                     pending.insert(batch.source_id, Pending { batch: batch.clone(), preview });
                 }
                 Err(error)
