@@ -24,7 +24,7 @@ pub struct SyncBatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncItem {
     pub external_id: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Option<DateTime<Utc>>,
     pub title: String,
     pub due_date: Option<NaiveDate>,
     pub due_time: Option<NaiveTime>,
@@ -102,7 +102,7 @@ pub(super) struct AppleSource {
     pub(super) source_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) external_id: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: Option<DateTime<Utc>>,
     pub(super) details: AppleDetails,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) agreed: Option<AgreedState>,
@@ -154,6 +154,8 @@ pub struct SyncReceipt {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SyncStatus {
+    #[serde(skip)]
+    pub calendar_bound: bool,
     #[serde(default)]
     pub two_way: bool,
     #[serde(default)]
@@ -285,7 +287,10 @@ impl SyncBatch {
                     return Err("ambiguous_identity".into());
                 }
             }
-            if !record_timestamp(&mut timestamps, item.created_at, item.external_id.is_some()) {
+            if item.created_at.is_none() && item.external_id.is_none() {
+                return Err("invalid_snapshot".into());
+            }
+            if item.created_at.is_some_and(|time| !record_timestamp(&mut timestamps, time, item.external_id.is_some())) {
                 return Err("ambiguous_identity".into());
             }
         }
@@ -388,6 +393,7 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
             });
             if item.reminder_source.is_some() || !sources.contains(&source.source_id)
                 || !source.details.valid()
+                || (source.created_at.is_none() && (source.external_id.is_none() || source.arrival.is_some()))
                 || !valid_ext
                 || !valid_agreed
                 || !valid_pending
@@ -396,8 +402,8 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
                     Some(review) => review.is_nil() || source.external_id.is_none()
                         || source.pending.as_ref().is_none_or(|p| p == &PendingEdits::default())
                         || !source.details.conflicts.is_empty(),
-                    None => !record_timestamp(&mut identities, (source.source_id, source.created_at),
-                        source.external_id.is_some()),
+                    None => source.created_at.is_some_and(|time| !record_timestamp(&mut identities,
+                        (source.source_id, time), source.external_id.is_some())),
                 }
             {
                 return Err("Invalid synced reminder in the saved assignment store.".into());
@@ -433,6 +439,15 @@ impl Store {
         self.require_pairings()?;
         self.active_pairings.clone_from(active);
         self.disable_pairings(|id| !active.contains(&id))
+    }
+
+    /// Called while the registry holds its replacement lock. Shortcut uploads
+    /// cannot identify the calendar, even for one-way or revoked sources.
+    pub fn prepare_shortcut_replacement(&mut self, id: Uuid) -> Result<(), String> {
+        if self.sync_source(id).is_some_and(|source| source.calendar_id.is_some()) {
+            return Err("This list is linked to an Apple calendar. Generate a pairing QR and choose the same list in SyncReminders.".into());
+        }
+        self.reset_pairing_consent(id)
     }
 
     /// A new credential must opt in independently. Keep the calendar binding,
@@ -483,6 +498,7 @@ impl Store {
 
     pub fn sync_status(&self) -> Vec<SyncStatus> {
         let mut statuses: Vec<_> = self.data.sync_sources.iter().map(|source| SyncStatus {
+            calendar_bound: source.calendar_id.is_some(),
             two_way: self.pairing_error.is_none() && source.two_way && source.calendar_id.is_some(),
             pending_count: 0, conflict_count: 0, missing_count: 0,
             ..source.status.clone()
@@ -546,10 +562,12 @@ impl Store {
                 if let Some(&index) = source.external_id.as_deref().and_then(|id| incoming_ids.get(id)) {
                     matches.insert(row.id, index);
                     consumed.insert(index);
-                } else if source.pending.is_some() {
-                    pending_times.insert(source.created_at);
-                } else {
-                    unmatched.entry(source.created_at).or_default().push(row);
+                } else if let Some(time) = source.created_at {
+                    if source.pending.is_some() {
+                        pending_times.insert(time);
+                    } else {
+                        unmatched.entry(time).or_default().push(row);
+                    }
                 }
             } else if first_sync {
                 if let Some(legacy) = row.reminder_source.as_ref().filter(|s| s.list == list) {
@@ -561,14 +579,15 @@ impl Store {
         let mut candidates = HashMap::<DateTime<Utc>, Vec<usize>>::new();
         for (index, item) in batch.items.iter().enumerate() {
             if consumed.contains(&index) { continue; }
-            if item.external_id.is_none() && pending_times.contains(&item.created_at) {
+            let Some(time) = item.created_at else { continue };
+            if item.external_id.is_none() && pending_times.contains(&time) {
                 // The anonymous item cannot safely confirm or duplicate a pending row.
-                if unmatched.contains_key(&item.created_at) {
-                    preview.ambiguous.push(item.created_at.to_rfc3339());
+                if unmatched.contains_key(&time) {
+                    preview.ambiguous.push(time.to_rfc3339());
                 }
                 consumed.insert(index);
             } else {
-                candidates.entry(item.created_at).or_default().push(index);
+                candidates.entry(time).or_default().push(index);
             }
         }
         for (time, rows) in unmatched {
@@ -853,7 +872,7 @@ impl Store {
                 (!a.details.conflicts.is_empty() || a.details.missing_review.is_some()))
             .count();
         let status = SyncStatus {
-            two_way: false, pending_count: 0, conflict_count: 0, missing_count: 0,
+            calendar_bound: false, two_way: false, pending_count: 0, conflict_count: 0, missing_count: 0,
             source_id: batch.source_id, list_name: batch.list_name.clone(),
             last_success: Utc::now(), receipt: receipt.clone(),
         };

@@ -4,7 +4,7 @@ import { renderQRCodeSVG } from './qr';
 
 type Mutate = (output: HTMLElement, apply: typeof api.snapshot) => Promise<boolean>;
 
-export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): () => void {
+export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void, reviewList: (id: string) => void): () => void {
   const dialog = element('sync-dialog', HTMLDialogElement);
   const status = element('sync-receiver-status', HTMLParagraphElement);
   const error = element('sync-error', HTMLParagraphElement);
@@ -24,6 +24,7 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
   const pairList = element('pair-list', HTMLInputElement);
   const pair = element('pair-source', HTMLButtonElement);
   const shortcut = element('pair-shortcut', HTMLButtonElement);
+  const shortcutNote = element('pair-shortcut-note', HTMLParagraphElement);
   const companion = element('pair-companion', HTMLDivElement);
   const pairingData = element('pair-payload', HTMLInputElement);
   const credentials = element('pair-credentials', HTMLDivElement);
@@ -67,13 +68,19 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
     syncUrl.value = '';
   }
 
+  function calendarBound(current: SyncSettings | null, name: string): boolean {
+    return current?.last.some(item => item.listName === name && item.calendarBound) ?? false;
+  }
+
   function updateControls(): void {
     enable.disabled = busy || !settings;
     pause.disabled = busy || !settings;
     addList.disabled = busy || !settings;
     pairList.readOnly = busy;
     pair.disabled = busy || !settings?.listening;
-    shortcut.disabled = pair.disabled;
+    const bound = calendarBound(settings, pairList.value.trim());
+    shortcut.disabled = pair.disabled || bound;
+    shortcutNote.hidden = !bound;
     migrate.disabled = busy;
     sourceList.querySelectorAll('button').forEach(button => {
       button.disabled = busy || !settings || (button.dataset.action === 'pair' && !settings.listening);
@@ -89,6 +96,7 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
     }
     clearCredentials();
     pairList.value = name;
+    updateControls();
     pairList.focus();
     pairForm.scrollIntoView({ block: 'center' });
   }
@@ -143,12 +151,23 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
       row.append(counts);
       if (revoked) {
         row.append(node('p', 'field-note', 'Pair the same list again to resume syncing. The PC copy is retained.'));
-      } else if (conflicts || missing) {
-        row.append(node('p', 'field-note', 'Open this list in Schoolwork to review the affected reminders.'));
-      } else if (pending) {
+      } else if (pending && !conflicts && !missing) {
         row.append(node('p', 'field-note', history?.twoWay ? 'Sync on iPhone to confirm PC edits.' : 'PC edits are saved here until two-way sync resumes.'));
       }
       const actions = node('div', 'sync-actions', '');
+      if (!revoked && (conflicts || missing)) {
+        const button = node('button', 'button small', 'Review');
+        button.id = `review-${source.id}`;
+        button.dataset.action = 'review';
+        button.type = 'button';
+        button.setAttribute('aria-label', `Review reminders for ${source.name}`);
+        button.addEventListener('click', () => {
+          clearCredentials();
+          dialog.close();
+          reviewList(source.id);
+        });
+        actions.append(button);
+      }
       const replace = node('button', 'button small', revoked ? 'Pair again' : 'Replace pairing');
       replace.id = `pair-${source.id}`;
       replace.dataset.action = 'pair';
@@ -191,7 +210,7 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
       return row;
     }));
     updateControls();
-    if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
+    if (focusId) (document.getElementById(focusId) ?? addList).focus({ preventScroll: true });
   }
 
   async function load(populate: boolean): Promise<void> {
@@ -264,7 +283,10 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
     clearCredentials();
     pairList.focus();
   });
-  pairList.addEventListener('input', clearCredentials);
+  pairList.addEventListener('input', () => {
+    clearCredentials();
+    updateControls();
+  });
   config.addEventListener('submit', event => {
     event.preventDefault();
     clearCredentials();
@@ -284,6 +306,7 @@ export function setupPhoneSync(mutate: Mutate, refreshAssignments: () => void): 
       // A QR may have been redeemed since the last status poll.
       const current = await api.syncSettings();
       if (!current.listening) throw new Error('Enable the receiver before pairing.');
+      if (useShortcut && calendarBound(current, name)) throw new Error(shortcutNote.innerText);
       const replacing = current.sources.some(source => source.name === name);
       const reconnecting = !replacing && current.last.some(item => item.listName === name);
       if (replacing || reconnecting) {

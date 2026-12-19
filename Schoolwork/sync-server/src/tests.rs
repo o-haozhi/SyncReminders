@@ -521,6 +521,53 @@ fn https_lost_confirmation_retry_respects_newer_phone_value_and_other_list() {
 }
 
 #[test]
+fn shortcut_rechecks_binding_under_registry_lock_and_keeps_the_companion_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::open(dir.path()).unwrap();
+    let store = Arc::new(Mutex::new(Store::open(dir.path().join("store.json")).unwrap()));
+    let guarded_store = store.clone();
+    let registry = service.clone();
+    let manual = service.with_replacement_guard(move |id| {
+        assert!(registry.inner.registry.try_lock().is_err());
+        guarded_store.lock().unwrap().prepare_shortcut_replacement(id)
+    });
+    let first = manual.pair(LIST).unwrap();
+    let legacy = manual.pair(LIST).unwrap();
+    let id = first.source_id;
+    assert_eq!(legacy.source_id, id);
+    assert_ne!(legacy.pairing_token, first.pairing_token);
+    let redeem = |code: &str| service.redeem_pairing_code(&serde_json::to_vec(&json!({
+        "list_name": LIST, "code": code
+    })).unwrap()).unwrap();
+    let companion = redeem(&service.issue_pairing_code(LIST).unwrap());
+    let auth = json!({"list_name": LIST, "pairing_token": companion["pairing_token"]});
+    let ticket = || service.ticket(&serde_json::to_vec(&auth).unwrap()).unwrap();
+    // The first calendar snapshot arrives after the dialog saw an unbound source.
+    let mut body = auth.clone();
+    body["delivery_id"] = ticket()["delivery_id"].clone();
+    body["calendar_id"] = json!("calendar");
+    body["two_way"] = json!(true);
+    body["writeback"] = json!(true);
+    body["count"] = json!(1);
+    body["export"] = json!(EXPORT.replace("---\ntitle:", "---\nid: ek-test\ntitle:"));
+    service.sync(&serde_json::to_vec(&body).unwrap(), &store_handler(store.clone()), &AtomicBool::new(false)).unwrap();
+    let pending = ticket();
+    let code = service.issue_pairing_code(LIST).unwrap();
+    let before = fs::read(service.path()).unwrap();
+    assert!(manual.pair(LIST).err().unwrap().contains("QR"));
+    assert_eq!(fs::read(service.path()).unwrap(), before);
+    assert!(store.lock().unwrap().sync_status()[0].two_way);
+    service.with_pending_delivery(id, pending["delivery_id"].as_str().unwrap(), |_| Ok(())).unwrap();
+    assert!(ticket()["delivery_id"].is_string());
+    assert_eq!(redeem(&code)["ok"], true);
+    service.revoke(id).unwrap();
+    store.lock().unwrap().revoke_pairing(id).unwrap();
+    assert!(manual.pair(LIST).is_err());
+    assert!(redeem(&service.issue_pairing_code(LIST).unwrap())["ok"].as_bool().unwrap());
+    assert_eq!(service.list().unwrap()[0].source_id, id);
+}
+
+#[test]
 fn failed_consent_reset_does_not_rotate_existing_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let service = Service::open(dir.path()).unwrap();

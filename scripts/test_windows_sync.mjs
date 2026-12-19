@@ -462,6 +462,90 @@ try {
   await submitTransfer();
   checkTransfer(await getItem(c, renamed), null);
   console.log('PASS title-only save in a stale editor preserves the transferred alert until explicitly cleared.');
+  // Active conflict buttons and stale IPC calls must both respect revocation.
+  const revoked = await getItem(a, 'PC second');
+  const conflictId = revoked.apple.conflicts.title.id;
+  await click('row-list-' + a.id);
+  const locked = get('task-card-' + revoked.id);
+  assert.ok(await until(() => evaluate(locked + "?.querySelector('.revoked') != null")));
+  assert.equal(await evaluate(locked + ".querySelectorAll('.sync-review-action, .card-actions').length"), 0);
+  await assert.rejects(invoke('resolve_sync_conflict', { id: revoked.id, conflictId, choice: 'usePhone' }), /revoked/);
+  assert.equal((await getItem(a, 'PC second')).apple.conflicts.title.id, conflictId);
+  console.log('PASS revoked conflict is visible read-only and stale decisions cannot consume pending work.');
+
+  // A source-scoped approval survives an unrelated sync but not an edit to its own row.
+  const audit = await pair('Review test');
+  const anchor = reminder('audit-control', 'Control', 43);
+  const originalRow = reminder('audit-originalRow', 'Original identity', 45);
+  const linkedRow = { ...originalRow, id: 'audit-new' };
+  await send(audit, [anchor, originalRow]);
+  const requestLink = async () => {
+    assert.equal((await send(audit, [anchor, linkedRow], true, 409)).error, 'link_review_required');
+    const p = (await settings()).pending.find(e => e.sourceId === audit.id);
+    assert.equal(p.matchesCount, 1);
+    return { id: audit.id, deliveryId: p.deliveryId, revision: p.revision };
+  };
+  const beforeReview = await getItem(audit, originalRow.title);
+  const stale = await requestLink();
+  await save(beforeReview, { course: 'Art' });
+  await assert.rejects(invoke('accept_sync_links', stale), /assignments changed/);
+  const current = await requestLink();
+  assert.equal((await send(newD, [cc, hold], false)).unchanged, 2);
+  await invoke('accept_sync_links', current);
+  assert.equal((await getItem(audit, originalRow.title)).id, beforeReview.id);
+  assert.equal((await getItem(audit, originalRow.title)).details.course, 'Art');
+  console.log('PASS approval survives another list delivery and rejects same-list changes.');
+
+  await click('open-sync');
+  const available = id => until(() => evaluate(get(id) + '?.disabled === false'));
+  assert.ok(await available('pair-' + audit.id));
+  await click('pair-' + audit.id);
+  assert.ok(await evaluate(get('pair-shortcut') + '.disabled'));
+  assert.ok(await evaluate('!' + get('pair-shortcut-note') + '.hidden'));
+  assert.ok(await available('pair-source'));
+  await click('close-sync');
+  await assert.rejects(invoke('pair_source', { name: audit.name }), /pairing QR/);
+  assert.equal((await send(audit, [anchor, linkedRow])).unchanged, 2);
+  assert.equal((await status(audit)).twoWay, true);
+  console.log('PASS a blocked Shortcut replacement leaves QR pairing and the active credential usable.');
+
+  // Keep one unrelated row in this list and a different missing review in C.
+  await invoke('set_submitted', { id: beforeReview.id, submitted: true });
+  await send(audit, [anchor]);
+  assert.equal((await status(audit)).missingCount, 1);
+  await click('open-sync');
+  assert.ok(await available('review-' + audit.id));
+  await click('review-' + audit.id);
+  assert.ok(await until(() => evaluate(get('assignment-scroll') + ' === document.activeElement')));
+  assert.equal(await evaluate(get('view-count') + '.textContent'), '1');
+  assert.equal(await evaluate(get('filter-details') + '.hidden'), true);
+  const keep = get('task-card-' + beforeReview.id) + ".querySelector('.sync-review-action')";
+  assert.equal(await evaluate(keep + '.textContent'), 'Keep PC-only copy');
+  await evaluate(keep + '.focus()');
+  await evaluate(keep + '.click()');
+  assert.ok(await until(() => evaluate(get('empty-heading') + ".textContent === 'No reminders need review'")));
+  assert.equal((await status(audit)).missingCount, 0);
+  await click('tile-completed');
+  assert.equal(await evaluate(get('filter-details') + '.hidden'), false);
+  assert.ok(await evaluate(get('task-card-' + beforeReview.id) + ' !== null'));
+  console.log('PASS list review reveals a completed missing item, retains a PC copy and restores normal filters.');
+
+  const undatedIdentity = reminder('unknown-creation', 'No creation time', 46);
+  const unknownExport = (source, items) => ({
+    export: ['Schoolwork export v2', ...items.map(r => row(r, source))].join('\n')
+      .replace('created: 29/11/26, 7:15:46 AM GMT+9', 'created: unknown'),
+  });
+  const rows = [anchor, undatedIdentity];
+  await send(audit, rows, true, 200, unknownExport(audit, rows));
+  const sourceRow = await getItem(audit, undatedIdentity.title);
+  await save(sourceRow, { course: 'Physics' });
+  await send(audit, rows, true, 200, unknownExport(audit, rows));
+  assert.equal((await getItem(audit, undatedIdentity.title)).id, sourceRow.id);
+  await send(audit, [anchor]);
+  const destination = [cc, hold, undatedIdentity];
+  await send(newD, destination, false, 200, unknownExport(newD, destination));
+  assert.equal((await getItem(newD, undatedIdentity.title)).details.course, '');
+  console.log('PASS absent creation times allow exact-ID updates and prevent speculative transfers.');
 } finally {
   socket?.close();
   if (child.exitCode === null) {

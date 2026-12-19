@@ -9,7 +9,7 @@ fn now() -> NaiveDateTime {
 fn item(title: &str, seconds: i64) -> SyncItem {
     SyncItem {
         external_id: None,
-        created_at: DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap(),
+        created_at: DateTime::from_timestamp(1_800_000_000 + seconds, 0),
         title: title.into(), due_date: Some(now().date()), due_time: None,
         completed: false, notes: "test note".into(), flagged: true, priority: "low".into(),
         tags: vec!["class".into()], subtasks: vec!["Scope".into()],
@@ -280,6 +280,9 @@ fn one_way_source_without_calendar_id_retains_legacy_behavior() {
     let first_batch = batch(source, "Biology", 1, vec![item("Task A", 0), item("Task B", 1)]);
     assert_eq!(store.apply_sync(first_batch, now()).unwrap().added, 2);
     assert_eq!(store.data.assignments.len(), 2);
+
+    assert!(!store.sync_status()[0].calendar_bound);
+    store.prepare_shortcut_replacement(source).unwrap();
 
     // One-way source missing Task B: deletes Task B per existing complete-snapshot rules
     let second_batch = batch(source, "Biology", 2, vec![item("Task A", 0)]);
@@ -1092,6 +1095,74 @@ mod move_tests {
     }
 
     #[test]
+    fn unknown_creation_never_transfers_or_pauses_in_either_order() {
+        for (unknown_a, unknown_b) in [(true, false), (false, true), (true, true)] {
+            for destination_first in [false, true] {
+                let folder = tempfile::tempdir().unwrap();
+                let mut store = Store::open(folder.path().join("store.json")).unwrap();
+                let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+                let mut origin = reminder();
+                let mut destination = reminder();
+                if unknown_a { origin.created_at = None; }
+                if unknown_b { destination.created_at = None; }
+                store.apply_sync(delivery(a, 1, Some(origin)), now()).unwrap();
+                store.apply_sync(delivery(b, 1, None), now()).unwrap();
+                customize(&mut store, a, "Math", ReminderChoice::None, Some(EARLY));
+                if !destination_first {
+                    store.apply_sync(delivery(a, 2, None), now()).unwrap();
+                    if unknown_a { assert!(store.data.sync_sources.iter().all(|s| s.departures.is_empty())); }
+                }
+                store.apply_sync(delivery(b, 2, Some(destination)), now()).unwrap();
+                assert!(!event_row(&store, b).alerts_paused());
+                if destination_first { store.apply_sync(delivery(a, 2, None), now()).unwrap(); }
+                let row = event_row(&store, b);
+                assert!(!row.alerts_paused());
+                assert_eq!((row.details.course.as_str(), row.details.reminders, row.extra.early_alert),
+                    ("", ReminderChoice::Both, None));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_creation_resyncs_by_exact_id_only_across_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        let source = Uuid::new_v4();
+        let mut event = reminder();
+        event.created_at = None;
+        store.apply_sync(delivery(source, 1, Some(event.clone())), now()).unwrap();
+        let id = event_row(&store, source).id;
+        let mut store = Store::open(path).unwrap();
+        event.title = "Edited".into();
+        store.apply_sync(delivery(source, 2, Some(event.clone())), now()).unwrap();
+        assert_eq!(event_row(&store, source).id, id);
+        assert_eq!(event_row(&store, source).details.title, "Edited");
+        event.external_id = None;
+        assert!(delivery(source, 3, Some(event.clone())).validate().is_err());
+        event.external_id = Some("different".into());
+        let changed = delivery(source, 3, Some(event));
+        let preview = store.preview_sync_links(&changed).unwrap();
+        assert!(preview.links.is_empty() && preview.ambiguous.is_empty());
+        assert_eq!(store.apply_sync(changed, now()).unwrap().added, 1);
+    }
+
+    #[test]
+    fn losing_creation_on_resync_cancels_provisional_arrival() {
+        for loses_origin in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut store = Store::open(folder.path().join("store.json")).unwrap();
+            let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+            store.apply_sync(delivery(a, 1, Some(reminder())), now()).unwrap();
+            store.apply_sync(delivery(b, 1, Some(reminder())), now()).unwrap();
+            assert!(event_row(&store, b).alerts_paused());
+            let event = SyncItem { created_at: None, ..reminder() };
+            store.apply_sync(delivery(if loses_origin { a } else { b }, 2, Some(event)), now()).unwrap();
+            assert!(!event_row(&store, b).alerts_paused());
+        }
+    }
+
+    #[test]
     fn legacy_destination_must_bind_on_its_next_accepted_snapshot_to_receive_settings() {
         for case in ["re-paired", "upgrade", "same calendar", "revoked", "unbound", "changed creation"] {
             let folder = tempfile::tempdir().unwrap();
@@ -1569,9 +1640,15 @@ fn replacement_resets_only_the_affected_consent_and_keeps_pending_work() {
     details.reminders = ReminderChoice::DueDay;
     store.save(Some(id), details.clone(), now()).unwrap();
     store.set_submitted(id, true).unwrap();
+    let revision = store.revision;
+    let saved = std::fs::read(&path).unwrap();
+    assert!(store.prepare_shortcut_replacement(source).unwrap_err().contains("QR"));
+    assert_eq!(store.revision, revision);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(store.sync_sequence(source), 1);
     let mut before = store.sync_status();
     let affected = before.iter_mut().find(|s| s.source_id == source).unwrap();
-    assert!(affected.two_way);
+    assert!(affected.calendar_bound && affected.two_way);
     affected.two_way = false;
     store.reset_pairing_consent(source).unwrap();
 
@@ -1593,6 +1670,7 @@ fn replacement_resets_only_the_affected_consent_and_keeps_pending_work() {
     assert!(store.apply_sync(one_way, now()).unwrap().edits.is_empty());
     let row = store.data.assignments.iter().find(|row| row.id == id).unwrap();
     assert_eq!(row.details, details);
+    assert!(store.prepare_shortcut_replacement(source).is_err());
     let resumed = store.apply_sync(packet(3), now()).unwrap();
     assert_eq!(resumed.edits.len(), 1);
     assert!(resumed.edits[0].pending.completed.as_ref().unwrap().value);

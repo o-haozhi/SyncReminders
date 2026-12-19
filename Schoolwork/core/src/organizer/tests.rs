@@ -40,7 +40,7 @@ fn batch(source_id: Uuid, sequence: u64) -> SyncBatch {
         sequence, digest: format!("{sequence:064x}"),
         items: vec![SyncItem {
             external_id: None,
-            created_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            created_at: DateTime::from_timestamp(1_800_000_000, 0),
             title: "Source reminder".into(), due_date: None, due_time: None,
             completed: false, notes: "Apple notes".into(), flagged: true, priority: "high".into(),
             tags: vec!["Apple tag".into()], subtasks: vec!["Apple subtask".into()],

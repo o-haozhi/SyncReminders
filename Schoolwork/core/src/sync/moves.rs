@@ -97,19 +97,19 @@ pub(super) fn valid_history(source: &SyncSourceState) -> bool {
 }
 
 impl Settings {
-    fn capture(row: &Assignment, apple: &AppleSource, id: &str) -> Self {
+    fn capture(row: &Assignment, apple: &AppleSource, id: &str) -> Option<Self> {
         let mut dismissed = row.dismissed.clone();
         // Never retain an unconfirmed PC deadline for a transfer.
         if apple.pending.as_ref().is_some_and(|p| p.deadline.is_some()) {
             dismissed.clear();
         }
-        Self {
-            external_id: id.into(), created_at: apple.created_at,
+        Some(Self {
+            external_id: id.into(), created_at: apple.created_at?,
             course: row.details.course.clone(), reminders: row.details.reminders,
             early: row.extra.early_alert,
             deadline: if dismissed.is_empty() { None } else { row.details.deadline() },
             dismissed,
-        }
+        })
     }
 
     fn apply(self, row: &mut Assignment, edits: Option<&Arrival>, now: NaiveDateTime) {
@@ -155,7 +155,7 @@ pub(super) fn reconcile(old: &Data, pairings: &HashSet<Uuid>, next: &mut Data, b
     let mut existing = HashSet::new();
     let mut missing = HashSet::new();
     let anonymous_times: HashSet<_> = batch.items.iter().filter(|item| item.external_id.is_none())
-        .map(|item| item.created_at).collect();
+        .filter_map(|item| item.created_at).collect();
     for row in &old.assignments {
         if row.apple.as_ref().is_none_or(|a| a.details.missing_review.is_none()) {
             existing.insert(row.id);
@@ -200,7 +200,8 @@ pub(super) fn reconcile(old: &Data, pairings: &HashSet<Uuid>, next: &mut Data, b
         if apple.source_id == current {
             if !incoming.contains(id) || existing.contains(&row.id) {
                 if let Some(wait) = &apple.arrival {
-                    if !matches!(other, [(origin, a)] if origin.id == wait.origin && a.created_at == apple.created_at)
+                    if !matches!(other, [(origin, a)] if origin.id == wait.origin && peers.contains(&a.source_id)
+                        && apple.created_at.is_some() && a.created_at == apple.created_at)
                         || !incoming.contains(id) {
                         row.apple.as_mut().unwrap().arrival = None;
                     }
@@ -210,10 +211,10 @@ pub(super) fn reconcile(old: &Data, pairings: &HashSet<Uuid>, next: &mut Data, b
             match other {
                 [] => {
                     if let Some(Some(settings)) = available.remove(id) {
-                        if settings.created_at == apple.created_at { settings.apply(row, None, now); }
+                        if Some(settings.created_at) == apple.created_at { settings.apply(row, None, now); }
                     }
                 }
-                [(origin, a)] if peers.contains(&a.source_id) && a.created_at == apple.created_at => {
+                [(origin, a)] if peers.contains(&a.source_id) && apple.created_at.is_some() && a.created_at == apple.created_at => {
                     row.apple.as_mut().unwrap().arrival = Some(Arrival {
                         origin: origin.id, course: false, reminders: false, early: false,
                     });
@@ -227,8 +228,8 @@ pub(super) fn reconcile(old: &Data, pairings: &HashSet<Uuid>, next: &mut Data, b
                 // presence in both lists means two independent rows.
                 let transfer = other.len() == 1 && peers.contains(&apple.source_id)
                     && !active.contains(&origin.id) && apple.created_at == a.created_at
-                    && !anonymous_times.contains(&a.created_at);
-                let settings = transfer.then(|| Settings::capture(origin, a, id));
+                    && a.created_at.is_some_and(|time| !anonymous_times.contains(&time));
+                let settings = transfer.then(|| Settings::capture(origin, a, id)).flatten();
                 row.apple.as_mut().unwrap().arrival = None;
                 if let Some(settings) = settings { settings.apply(row, Some(&wait), now); }
             } else if incoming.contains(id) {
@@ -256,8 +257,8 @@ pub(super) fn reconcile(old: &Data, pairings: &HashSet<Uuid>, next: &mut Data, b
     if awaiting.is_empty() { return; }
     let removed: Vec<_> = previous.into_iter().filter_map(|(id, (row, apple))| {
         if active.contains(&row.id) || others.contains_key(id) || incoming.contains(id) { return None; }
-        if anonymous_times.contains(&apple.created_at) { return None; }
-        let settings = Settings::capture(row, apple, id);
+        if anonymous_times.contains(&apple.created_at?) { return None; }
+        let settings = Settings::capture(row, apple, id)?;
         // A missing row can return with stale overrides. Defaults must
         // replace those overrides too, even when all settings were cleared.
         if !missing.contains(id) && settings.course.is_empty() && settings.reminders == ReminderChoice::Both

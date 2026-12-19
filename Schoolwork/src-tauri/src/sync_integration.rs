@@ -85,6 +85,7 @@ pub(crate) struct Pair {
 struct SyncResult {
     source_id: Uuid,
     list_name: String,
+    calendar_bound: bool,
     two_way: bool,
     pending_count: usize,
     conflict_count: usize,
@@ -189,10 +190,14 @@ fn current_address(configuration: &Configuration) -> Result<Ipv4Addr, String> {
     Err("The selected Wi-Fi address is unavailable. Check the network or update Settings.".into())
 }
 
-fn pairing_service(app: &AppHandle, service: &Service) -> Service {
+fn pairing_service(
+    app: &AppHandle,
+    service: &Service,
+    prepare: fn(&mut Store, Uuid) -> Result<(), String>,
+) -> Service {
     let handle = app.clone();
     service.with_replacement_guard(move |id| {
-        handle.state::<Assignments>().write(|store| store.reset_pairing_consent(id))?;
+        handle.state::<Assignments>().write(|store| prepare(store, id))?;
         handle.state::<SyncState>().pending()?.remove(&id);
         after_change(&handle);
         Ok(())
@@ -201,7 +206,7 @@ fn pairing_service(app: &AppHandle, service: &Service) -> Service {
 
 fn begin_listener(app: &AppHandle, service: &Service, target: SocketAddrV4, hostname: &str) -> Result<Listener, String> {
     let handle = app.clone();
-    pairing_service(app, service).start(target, hostname, Arc::new(move |batch, active| apply_from_phone(&handle, batch, active)))
+    pairing_service(app, service, Store::reset_pairing_consent).start(target, hostname, Arc::new(move |batch, active| apply_from_phone(&handle, batch, active)))
 }
 
 fn apply_from_phone(app: &AppHandle, batch: SyncBatch, active: &std::collections::HashSet<Uuid>) -> Result<SyncReceipt, String> {
@@ -285,6 +290,7 @@ pub(crate) fn sync_settings(app: AppHandle) -> Result<Settings, String> {
     }).collect();
     let last = app.state::<Assignments>().read(Store::sync_status)?.into_iter().map(|status| SyncResult {
         source_id: status.source_id, list_name: status.list_name,
+        calendar_bound: status.calendar_bound,
         two_way: status.two_way,
         pending_count: status.pending_count,
         conflict_count: status.conflict_count,
@@ -364,7 +370,7 @@ pub(crate) fn configure_sync(app: AppHandle, enabled: bool, hostname: String, ad
 
 #[tauri::command]
 pub(crate) fn pair_source(app: AppHandle, state: State<'_, SyncState>, name: String) -> Result<Pair, String> {
-    let pair = pairing_service(&app, state.service()?).pair(name.trim())?;
+    let pair = pairing_service(&app, state.service()?, Store::prepare_shortcut_replacement).pair(name.trim())?;
     Ok(Pair { id: pair.source_id, name: pair.list_name, token: pair.pairing_token })
 }
 

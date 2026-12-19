@@ -383,8 +383,9 @@
           <label for="pair-list">Apple Reminders list name</label>
           <input id="pair-list" maxlength="100" required pattern=".*\S.*" aria-describedby="pair-help" placeholder="Schoolwork">
           <button type="submit" class="button primary" id="pair-source" disabled>Generate pairing QR</button>
-          <button type="submit" class="button" id="pair-shortcut" disabled>Pair for Shortcut</button>
+          <button type="submit" class="button" id="pair-shortcut" aria-describedby="pair-shortcut-note" disabled>Pair for Shortcut</button>
         </form>
+        <p class="field-note" id="pair-shortcut-note" role="status" hidden>This list is linked to an Apple calendar. Shortcuts cannot identify that calendar. Generate a pairing QR and choose the same list in SyncReminders.</p>
         <div id="pair-companion" hidden>
           <h4 id="pair-qr-name"></h4>
           <p class="field-note">Scan in SyncReminders within five minutes. Keep this single-use code private.</p>

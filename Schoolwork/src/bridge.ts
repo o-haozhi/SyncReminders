@@ -146,6 +146,7 @@ export interface SyncSettings {
   last: {
     sourceId: string;
     listName: string;
+    calendarBound: boolean;
     twoWay: boolean;
     pendingCount: number;
     conflictCount: number;
@@ -471,6 +472,7 @@ function decodeSyncSettings(raw: unknown): SyncSettings {
       return {
         sourceId: id(status.sourceId),
         listName: text(status.listName, 'list name'),
+        calendarBound: boolean(status.calendarBound, 'calendar binding'),
         twoWay: boolean(status.twoWay, 'two-way mode'),
         pendingCount: count(status.pendingCount, 'pending reminders'),
         conflictCount: count(status.conflictCount, 'conflicted reminders'),

@@ -91,7 +91,12 @@ fn item(row: &[String], list_name: &str, quoted: bool) -> Result<SyncItem, &'sta
     let (due_date, due_time) = deadline(due, &tags).ok_or("invalid_due_date")?;
     Ok(SyncItem {
         external_id,
-        created_at: created_at(creation).ok_or("invalid_creation_date")?,
+        created_at: if quoted && creation == "unknown" {
+            // v2 requires a nonempty EventKit ID above.
+            None
+        } else {
+            Some(created_at(creation).ok_or("invalid_creation_date")?)
+        },
         title: title.trim().to_owned(),
         due_date,
         due_time,
@@ -173,7 +178,7 @@ mod tests {
     fn reads_verified_shortcut_text_and_midnight() {
         let items = parse(EXPORT, "Test", 1).unwrap();
         let item = &items[0];
-        assert_eq!(item.created_at.to_rfc3339(), "2026-11-28T06:53:33+00:00");
+        assert_eq!(item.created_at.unwrap().to_rfc3339(), "2026-11-28T06:53:33+00:00");
         assert_eq!(item.due_time, Some(NaiveTime::MIN));
         assert_eq!(item.subtasks, ["Milk", "Water"]);
         assert_eq!(item.notes, "Test\nTwo lines");
@@ -181,6 +186,19 @@ mod tests {
         assert!(parse(&date_only, "Test", 1).unwrap()[0].due_time.is_none());
     }
 
+
+    #[test]
+    fn only_identified_v2_rows_can_explicitly_omit_creation() {
+        let text = "Schoolwork export v2\n---\nid: event\ntitle: \"A\"\nlist: Test\ndue:\ncompleted: No\ncreated: unknown\nnotes: \"\"\nflag: No\npriority: None\ntags:\nparent:\nsubtask: \"\"\nrecurring: No";
+        assert_eq!(parse(text, "Test", 1).unwrap()[0].created_at, None);
+        assert!(parse(&text.replace("id: event", "id:"), "Test", 1).is_err());
+        for bad in ["", "malformed"] {
+            assert_eq!(parse(&text.replace("unknown", bad), "Test", 1).unwrap_err(), "invalid_creation_date");
+        }
+        assert_eq!(parse(&text.replace("export v2", "export"), "Test", 1).unwrap_err(), "invalid_creation_date");
+        let known = text.replace("unknown", "28/11/26, 3:53:33 PM GMT+9");
+        assert_eq!(parse(&known, "Test", 1).unwrap()[0].created_at.unwrap().to_rfc3339(), "2026-11-28T06:53:33+00:00");
+    }
 
     #[test]
     fn reads_export_with_id_and_recurring() {

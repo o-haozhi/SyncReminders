@@ -52,6 +52,7 @@ const quickAddBtn = element('quick-add-btn', HTMLButtonElement);
 const quickAddNotice = element('quick-add-notice', HTMLDivElement);
 
 // Filters
+const filterDetails = element('filter-details', HTMLDetailsElement);
 const search = element('assignment-search', HTMLInputElement);
 const rank = element('assignment-priority', HTMLSelectElement);
 const tag = element('assignment-tag', HTMLSelectElement);
@@ -311,7 +312,7 @@ function updateQuickAddState(): void {
   const isPaired = currentView.startsWith('list:') &&
     Boolean(data?.organizer.lists.find(l => `list:${l.id}` === currentView)?.apple);
 
-  if (currentView === 'completed') {
+  if (currentView === 'completed' || currentView.startsWith('review:')) {
     quickAddBox.style.display = 'none';
     add.style.display = 'none';
   } else if (isPaired) {
@@ -445,7 +446,16 @@ function render(): void {
   let pageSummary = '';
   let isPairedList = false;
 
-  if (currentView === 'today') {
+  const reviewing = currentView.startsWith('review:');
+  filterDetails.hidden = reviewing;
+  if (reviewing) {
+    const listId = currentView.slice(7);
+    const list = snapshot.organizer.lists.find(l => l.id === listId);
+    pageTitle = list ? `Review - ${list.name}` : 'Sync review';
+    pageSummary = 'Missing reminders and conflicts, including completed reminders';
+    filtered = snapshot.assignments.filter(item => item.extra.listId === listId && item.apple &&
+      (item.apple.missingReview || Object.values(item.apple.conflicts).some(Boolean)));
+  } else if (currentView === 'today') {
     pageTitle = 'Today';
     pageSummary = 'Due today and overdue reminders';
     filtered = snapshot.assignments.filter(item => item.status !== 'submitted' && (item.details.dueDate === today || (item.details.dueDate !== null && item.details.dueDate < today)));
@@ -484,7 +494,7 @@ function render(): void {
   const flagFilter = flag.checked;
   const tagFilter = tag.value;
 
-  const visibleTasks = filtered.filter(item => {
+  const visibleTasks = reviewing ? filtered : filtered.filter(item => {
     const details = visibleDetails(item);
     if (priorityFilter !== 'all' && details.priority !== priorityFilter) return false;
     if (flagFilter && !details.flagged) return false;
@@ -512,6 +522,11 @@ function render(): void {
     taskContainer.replaceChildren();
     restoreCompletionFocus();
     empty.hidden = false;
+    if (reviewing) {
+      emptyHeading.textContent = 'No reminders need review';
+      emptyDescription.textContent = 'Choose a list in the sidebar to continue.';
+      return;
+    }
     emptyHeading.textContent = query || priorityFilter !== 'all' || flagFilter || tagFilter
       ? 'No matching reminders'
       : currentView === 'completed'
@@ -540,7 +555,9 @@ function renderSections(tasks: Assignment[], snapshot: NonNullable<typeof data>)
 
   const sectionsList: RenderSection[] = [];
 
-  if (currentView === 'scheduled') {
+  if (currentView.startsWith('review:')) {
+    sectionsList.push({ id: currentView, name: 'Needs review', tasks });
+  } else if (currentView === 'scheduled') {
     // Group by dueDate sorted chronologically
     const sorted = [...tasks].sort((a, b) => (a.details.dueDate ?? '').localeCompare(b.details.dueDate ?? ''));
     const dateMap = new Map<string, Assignment[]>();
@@ -628,7 +645,9 @@ function restoreCompletionFocus(): void {
   const cards = Array.from(taskContainer.querySelectorAll<HTMLElement>('.task-card'))
     .filter(card => card.getClientRects().length > 0);
   const adjacent = cards[Math.min(previous.index, cards.length - 1)];
-  const target = adjacent?.querySelector<HTMLButtonElement>('.task-check-btn:not(:disabled)')
+  const reviewAction = currentView.startsWith('review:')
+    ? adjacent?.querySelector<HTMLButtonElement>('.sync-review-action') : null;
+  const target = reviewAction ?? adjacent?.querySelector<HTMLButtonElement>('.task-check-btn:not(:disabled)')
     ?? adjacent?.querySelector<HTMLButtonElement>('.button:not(:disabled)')
     ?? assignmentScroll;
   target.focus();
@@ -918,11 +937,18 @@ async function mutate(
   if (changing) return false;
   changing = true;
   const reviewActions = taskContainer.querySelectorAll<HTMLButtonElement>('button.sync-review-action');
+  const focusedReview = currentView.startsWith('review:') && taskContainer.contains(document.activeElement)
+    ? document.activeElement?.closest('.task-card') : null;
   reviewActions.forEach(button => { button.disabled = true; });
   version++;
   message(output, null);
   try {
-    update(await apply());
+    const snapshot = await apply();
+    if (focusedReview?.isConnected && (document.activeElement === document.body || focusedReview.contains(document.activeElement))) {
+      const index = Array.from(taskContainer.querySelectorAll('.task-card')).indexOf(focusedReview);
+      restoreFocusTarget = { index, hadFocus: true };
+    }
+    update(snapshot);
     return true;
   } catch (error) {
     message(output, errorText(error));
@@ -1100,6 +1126,7 @@ element('delete-form', HTMLFormElement).addEventListener('submit', async event =
       ? api.resolveMissingReminder(item.id, reviewId, 'discard')
       : api.deleteAssignment(item.id))) {
       deleteDialog.close();
+      if (currentView.startsWith('review:')) assignmentScroll.focus();
     }
   } finally {
     confirmDelete.disabled = false;
@@ -1160,7 +1187,13 @@ void api.autostartStatus().then(showAutostart).catch((error: unknown) => {
 
 setupReminderImport(mutate);
 const updateOrganizer = setupOrganizer(mutate);
-const refreshSync = setupPhoneSync(mutate, () => void refresh());
+const refreshSync = setupPhoneSync(mutate, () => void refresh(), id => {
+  const view = `review:${id}`;
+  collapsedSections.delete(view);
+  selectView(view);
+  assignmentScroll.focus();
+  void refresh();
+});
 
 // Sync committed listener with queuing and surfaced error reporting
 void listen('schoolwork-sync-committed', () => {
