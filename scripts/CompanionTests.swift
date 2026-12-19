@@ -39,6 +39,8 @@ final class EKReminder {
     init(eventStore: EKEventStore? = nil) {}
     let calendarItemIdentifier = UUID().uuidString
     var calendar: TestCalendar! = TestCalendar()
+    var priority = 0
+    var notes: String?
     var title: String? = "Original"
     var startDateComponents: DateComponents?
     var dueDateComponents: DateComponents?
@@ -88,7 +90,7 @@ final class EventKitService {
         let reminder = EKEventStore.item
         let item = ExtractedReminderItem(id: "same-id", title: reminder.title!, listName: name,
             creationDate: nil, dueDateComponents: nil, isCompleted: false, completionDate: nil,
-            priority: 0, isFlagged: false, notes: "", tags: [], subtaskTitles: [],
+            priority: reminder.priority, isFlagged: false, notes: reminder.notes ?? "", tags: [], subtaskTitles: [],
             hasRecurrenceRules: reminder.hasRecurrenceRules, recurrenceRuleDescription: nil)
         let created = EKEventStore.created.values.map { record in
             ExtractedReminderItem(id: record.calendarItemIdentifier, title: record.title!, listName: name,
@@ -120,7 +122,8 @@ final class SchoolworkClient {
 
     func sendSync(baseURL: URL, pairingToken: String, certificate: Data, listName: String,
                   calendarId: String, twoWay: Bool, items: [ExtractedReminderItem],
-                  createResults: [UUID: String] = [:], outcomes: [UUID: OperationOutcome] = [:], beforeUpload: () async throws -> Void)
+                  createResults: [UUID: String] = [:], outcomes: [UUID: OperationOutcome] = [:],
+                  fieldReview: Bool = false, requiresFields: Bool = false, beforeUpload: () async throws -> Void)
         async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID], creates: [ReminderCreate], created: [UUID], reviews: Int) {
         try await beforeUpload()
         let tokenLetter = calendarId == "original" ? "a" : calendarId
@@ -165,6 +168,68 @@ struct CompanionTests {
             try await action()
             fatalError("Expected rejection")
         } catch {}
+    }
+
+    static func checkFields() async throws {
+        let old = try JSONDecoder().decode(SyncTicket.self, from: Data("{}".utf8))
+        let ticket = try JSONDecoder().decode(SyncTicket.self, from: Data(#"{"field_capable":true}"#.utf8))
+        precondition(!old.permitsFields(review: true, twoWay: true, calendar: "a"))
+        precondition(!ticket.permitsFields(review: false, twoWay: true, calendar: "a"))
+        precondition(!ticket.permitsFields(review: true, twoWay: false, calendar: "a"))
+        precondition(!ticket.permitsFields(review: true, twoWay: true, calendar: nil))
+        precondition(ticket.permitsFields(review: true, twoWay: true, calendar: "a"))
+        let item = EKEventStore.item
+        defer { item.notes = nil; item.priority = 0 }
+        func edit(_ notes: String, _ priority: String, baseline: String = "") -> ReminderEdits {
+            ReminderEdits(calendarId: "a", externalId: "same-id",
+                agreed: .init(title: "Original", dueDate: nil, dueTime: nil, completed: false,
+                              notes: baseline, priority: "none"),
+                pending: .init(title: nil, deadline: nil, completed: nil,
+                               notes: .init(opId: UUID(), value: notes),
+                               priority: .init(opId: UUID(), value: priority)))
+        }
+        let text = "  A\nB\t "
+        let command = edit(text, "high")
+        try ReminderEdits.validateFields([command], enabled: true)
+        await reject { try ReminderEdits.validateFields([command], enabled: false) }
+        await reject { try ReminderEdits.validateFields([command, command], enabled: true) }
+        let note = command.pending.notes!.opId
+        let rank = command.pending.priority!.opId
+        await reject { _ = try await ReminderWriteback.apply(command) {} }
+        precondition(item.notes == nil && item.priority == 0)
+        item.priority = 5
+        let partial = try await ReminderWriteback.apply(command, fieldsEnabled: true) {}
+        precondition(partial[note] == .applied && partial[rank] == .conflict)
+        precondition(item.notes == text && item.priority == 5)
+        item.priority = 0
+        let retry = try await ReminderWriteback.apply(command, fieldsEnabled: true) {}
+        precondition(retry[note] == .alreadyApplied && retry[rank] == .applied && item.priority == 1)
+        item.notes = nil
+        let reverted = try await ReminderWriteback.apply(command, fieldsEnabled: true) {}
+        precondition(reverted[note] == .conflict && item.notes == nil)
+        item.notes = text
+        item.priority = 0
+        let clear = edit("", "low", baseline: text)
+        _ = try await ReminderWriteback.apply(clear, fieldsEnabled: true) {}
+        precondition(item.notes == nil && item.priority == 9)
+        for value in ["a\0b", String(repeating: "é", count: 16385)] {
+            let invalid = try await ReminderWriteback.apply(edit(value, "HIGH"), fieldsEnabled: true) {}
+            precondition(invalid.count == 2 && invalid.values.allSatisfy { $0 == .unavailable })
+        }
+        // A retry must not substitute a conventional low for an unverified raw priority.
+        item.priority = 7
+        let raw = edit("", "low")
+        let refused = try await ReminderWriteback.apply(raw, fieldsEnabled: true) {}
+        precondition(refused[raw.pending.priority!.opId] == .conflict && item.priority == 7)
+        item.priority = 0
+        var checks = 0
+        await reject {
+            _ = try await ReminderWriteback.apply(edit(text, "medium"), fieldsEnabled: true) {
+                checks += 1
+                if checks == 2 { throw CancellationError() }
+            }
+        }
+        precondition(item.notes == text && item.priority == 0)
     }
 
     static func checkTitleWriteback() async throws {
@@ -373,6 +438,16 @@ struct CompanionTests {
             precondition(EKEventStore.saves == count + 1 && manager.pairings[1] == home)
             precondition(manager.attempts["School"]?.state == (newer ? .attention : .success))
         }
+        let fieldEdit = ReminderEdits(calendarId: "a", externalId: "same-id",
+            agreed: .init(title: "Original", dueDate: nil, dueTime: nil, completed: false, notes: ""),
+            pending: .init(title: nil, deadline: nil, completed: nil, notes: .init(opId: UUID(), value: "PC")))
+        client.pending = fieldEdit
+        let beforeOptOut = EKEventStore.saves
+        manager.fieldReviewEnabled = true
+        client.duringReply = { manager.fieldReviewEnabled = false }
+        await manager.triggerSync(only: "School")
+        precondition(manager.attempts["School"]?.state == .failed)
+        precondition(EKEventStore.saves == beforeOptOut && EKEventStore.item.notes == nil)
         client.pending = nil
 
         // The coordinator must recover a lost upload with the original operation
@@ -448,8 +523,10 @@ struct CompanionTests {
         await manager.triggerSync(only: "School")
         let saved = try PairingCollection.read(store.data)
         precondition(saved.pairings == [home] && manager.attempts["School"] == nil)
+        precondition(!manager.fieldReviewEnabled)
         try await checkTitleWriteback()
+        try await checkFields()
         try await checkCreates(school)
-        print("Companion migration, pairing, isolation, consent, retry, creation, recovery and title checks passed.")
+        print("Companion migration, pairing, isolation, consent, retry, creation, recovery, title, notes and priority checks passed.")
     }
 }

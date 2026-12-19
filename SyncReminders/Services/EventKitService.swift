@@ -105,33 +105,75 @@ public actor EventKitService {
         guard let reminders = fetched,
               reminders.allSatisfy({ $0.calendar?.calendarIdentifier == calendar.calendarIdentifier })
         else { return ([], false, isWritable) }
-        let extracted = reminders.map { rem in
-            let subtasks: [String] = []
-            let isFlagged = rem.notes?.contains("#flag") == true || rem.priority == 1
-            let recDesc = rem.recurrenceRules?.first?.description
-            
-            return ExtractedReminderItem(
-                id: rem.calendarItemIdentifier,
-                title: rem.title ?? "",
-                listName: calendar.title,
-                creationDate: rem.creationDate,
-                startDateComponents: rem.startDateComponents,
-                dueDateComponents: rem.dueDateComponents,
-                isCompleted: rem.isCompleted,
-                completionDate: rem.completionDate,
-                priority: rem.priority,
-                isFlagged: isFlagged,
-                notes: rem.notes ?? "",
-                tags: extractTags(from: rem.notes ?? ""),
-                subtaskTitles: subtasks,
-                hasRecurrenceRules: (rem.recurrenceRules?.count ?? 0) > 0,
-                recurrenceRuleDescription: recDesc
-            )
-        }
-        
+        let extracted = reminders.map { extract($0, listName: calendar.title) }
         return (extracted, true, isWritable)
     }
-    
+
+    // Probe-only evidence stays outside the Codable sync model.
+    struct ProbeSnapshot: Sendable {
+        struct Row: Sendable {
+            let item: ExtractedReminderItem
+            let notesWereNil: Bool
+            let hasURL: Bool
+            let ruleCount: Int
+        }
+        let calendarID: String
+        let title: String
+        let writable: Bool
+        let rows: [Row]
+    }
+
+    func probe(calendarID: String) async -> ProbeSnapshot? {
+        guard !calendarID.isEmpty, currentStatus() == .fullAccess else { return nil }
+        let store = EKEventStore()
+        guard let calendar = store.calendars(for: .reminder).first(where: {
+            $0.calendarIdentifier == calendarID
+        }) else { return nil }
+        let predicate = store.predicateForReminders(in: [calendar])
+        let fetched: [EKReminder]? = await withCheckedContinuation { continuation in
+            store.fetchReminders(matching: predicate) { continuation.resume(returning: $0) }
+        }
+        guard let reminders = fetched, currentStatus() == .fullAccess,
+              reminders.allSatisfy({ $0.calendar?.calendarIdentifier == calendarID })
+        else { return nil }
+        return ProbeSnapshot(
+            calendarID: calendarID, title: calendar.title,
+            writable: calendar.allowsContentModifications,
+            rows: reminders.map { reminder in
+                ProbeSnapshot.Row(
+                    item: extract(reminder, listName: calendar.title),
+                    notesWereNil: reminder.notes == nil,
+                    hasURL: reminder.url != nil,
+                    ruleCount: reminder.recurrenceRules?.count ?? 0
+                )
+            }
+        )
+    }
+
+    private func extract(_ rem: EKReminder, listName: String) -> ExtractedReminderItem {
+        let subtasks: [String] = []
+        let isFlagged = rem.notes?.contains("#flag") == true
+        let recDesc = rem.recurrenceRules?.first?.description
+
+        return ExtractedReminderItem(
+            id: rem.calendarItemIdentifier,
+            title: rem.title ?? "",
+            listName: listName,
+            creationDate: rem.creationDate,
+            startDateComponents: rem.startDateComponents,
+            dueDateComponents: rem.dueDateComponents,
+            isCompleted: rem.isCompleted,
+            completionDate: rem.completionDate,
+            priority: rem.priority,
+            isFlagged: isFlagged,
+            notes: rem.notes ?? "",
+            tags: extractTags(from: rem.notes ?? ""),
+            subtaskTitles: subtasks,
+            hasRecurrenceRules: (rem.recurrenceRules?.count ?? 0) > 0,
+            recurrenceRuleDescription: recDesc
+        )
+    }
+
     private func extractTags(from text: String) -> [String] {
         let regex = try? NSRegularExpression(pattern: #"#(\w+)"#)
         let nsString = text as NSString
@@ -340,7 +382,12 @@ enum ReminderWriteback {
         }
     }
 
-    static func apply(_ edit: ReminderEdits, checkConsent: @MainActor () throws -> Void) async throws -> [UUID: OperationOutcome] {
+    private static let priorities = ["none": 0, "low": 9, "medium": 5, "high": 1]
+
+    static func apply(_ edit: ReminderEdits, fieldsEnabled: Bool = false, checkConsent: @MainActor () throws -> Void) async throws -> [UUID: OperationOutcome] {
+        guard fieldsEnabled || !edit.pending.hasFields else {
+            throw SchoolworkClientError.invalidResponse("Unexpected field edits")
+        }
         var results: [UUID: OperationOutcome] = [:]
         if let title = edit.pending.title {
             await Task.yield()
@@ -361,6 +408,32 @@ enum ReminderWriteback {
             try checkConsent()
             results[completion.opId] = apply(completion, expected: edit.agreed.completed, edit: edit,
                                              read: { $0.isCompleted }, write: { $0.isCompleted = $1 })
+        }
+        if let notes = edit.pending.notes {
+            await Task.yield()
+            try checkConsent()
+            if let baseline = edit.agreed.notes, notes.value.utf8.count <= 32768,
+               !notes.value.utf8.contains(0) {
+                // Swift String equality folds canonical equivalents. Preserve exact bytes.
+                let bytes = PendingValue(opId: notes.opId, value: Array(notes.value.utf8))
+                results[notes.opId] = apply(bytes, expected: Array(baseline.utf8), edit: edit,
+                    read: { Array(($0.notes ?? "").utf8) },
+                    write: { $0.notes = $1.isEmpty ? nil : String(decoding: $1, as: UTF8.self) })
+            } else {
+                results[notes.opId] = .unavailable
+            }
+        }
+        if let priority = edit.pending.priority {
+            await Task.yield()
+            try checkConsent()
+            if let baseline = edit.agreed.priority, let expected = priorities[baseline],
+               let desired = priorities[priority.value] {
+                let value = PendingValue(opId: priority.opId, value: desired)
+                results[priority.opId] = apply(value, expected: expected, edit: edit,
+                    read: { $0.priority }, write: { $0.priority = $1 })
+            } else {
+                results[priority.opId] = .unavailable
+            }
         }
         return results
     }

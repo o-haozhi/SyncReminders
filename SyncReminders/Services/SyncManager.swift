@@ -38,6 +38,7 @@ private struct SyncIssue: LocalizedError {
 public final class SyncManager: ObservableObject {
     public static let shared = SyncManager()
 
+    @Published var fieldReviewEnabled = false
     @Published private(set) var pairings: [PairingConfig] = []
     @Published private(set) var pendingOptOuts: Set<String> = []
     @Published private(set) var attempts: [String: ListSyncAttempt] = [:]
@@ -374,6 +375,11 @@ public final class SyncManager: ObservableObject {
         }
         try checkCurrent(config)
         attempts[name] = ListSyncAttempt(state: .running, message: "Reading reminders…")
+        let review = fieldReviewEnabled && config.isTwoWay && config.calendarRecovery == nil
+        let verifyUpload: @MainActor @Sendable () async throws -> Void = {
+            try await self.verifyCalendar(config)
+            if review && !self.fieldReviewEnabled { throw SyncIssue.changed }
+        }
         let snapshot = await eventKit.fetchReminders(in: name, calendarId: calendarID,
                                                        requireWritable: config.isTwoWay, fresh: true)
         try checkCurrent(config)
@@ -384,8 +390,8 @@ public final class SyncManager: ObservableObject {
             baseURL: url, pairingToken: config.pairingToken, certificate: certificate,
             listName: name, calendarId: calendarID, twoWay: config.isTwoWay, items: snapshot.items,
             createResults: try ReminderWriteback.proofs(config, items: snapshot.items),
-            beforeUpload: { try await self.verifyCalendar(config) })
-        try await verifyCalendar(config)
+            fieldReview: review, beforeUpload: verifyUpload)
+        try await verifyUpload()
 
         try ReminderWriteback.acknowledge(first.created, for: config)
         var reviews = first.reviews
@@ -405,7 +411,8 @@ public final class SyncManager: ObservableObject {
                 try ReminderWriteback.create(command, for: config) { try self.checkCurrent(config) }
             }
             for edit in first.edits {
-                let outcomes = try await ReminderWriteback.apply(edit) {
+                let outcomes = try await ReminderWriteback.apply(edit, fieldsEnabled: review) {
+                    if review && !self.fieldReviewEnabled { throw SyncIssue.changed }
                     try self.checkCurrent(config)
                 }
                 results.merge(outcomes) { _, latest in latest }
@@ -422,8 +429,9 @@ public final class SyncManager: ObservableObject {
                 baseURL: url, pairingToken: config.pairingToken, certificate: certificate,
                 listName: name, calendarId: calendarID, twoWay: true, items: saved.items,
                 createResults: try ReminderWriteback.proofs(config, items: saved.items), outcomes: results,
-                beforeUpload: { try await self.verifyCalendar(config) })
-            try await verifyCalendar(config)
+                fieldReview: review, requiresFields: first.edits.contains { $0.pending.hasFields },
+                beforeUpload: verifyUpload)
+            try await verifyUpload()
             try ReminderWriteback.acknowledge(acknowledgment.created, for: config)
             let accepted = Set(acknowledgment.created)
             reviews = max(acknowledgment.reviews, first.creates.filter { !accepted.contains($0.opId) }.count)

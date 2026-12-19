@@ -34,6 +34,12 @@ public struct ContentView: View {
                 } footer: {
                     Text("Use a separate QR code for each list on the same PC.")
                 }
+                Section {
+                    Toggle("Review notes and priority", isOn: $manager.fieldReviewEnabled)
+                        .disabled(manager.isSyncing && !manager.fieldReviewEnabled)
+                } footer: {
+                    Text("Synthetic lists only. During this app session, compatible test PCs can change notes and priority on all two-way lists when you sync.")
+                }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("SyncReminders")

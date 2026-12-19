@@ -219,6 +219,8 @@ public final class SchoolworkClient: Sendable {
         items: [ExtractedReminderItem],
         createResults: [UUID: String] = [:],
         outcomes: [UUID: OperationOutcome]? = nil,
+        fieldReview: Bool = false,
+        requiresFields: Bool = false,
         beforeUpload: @MainActor @Sendable () async throws -> Void
     ) async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID],
                        creates: [ReminderCreate], created: [UUID], reviews: Int) {
@@ -267,8 +269,12 @@ public final class SchoolworkClient: Sendable {
             syncPayload["calendar_id"] = calId
         }
         if twoWay { syncPayload["writeback"] = true }
-        struct Ticket: Decodable { let create_capable: Bool? }
-        let ticket = try JSONDecoder().decode(Ticket.self, from: ticketData)
+        let ticket = try JSONDecoder().decode(SyncTicket.self, from: ticketData)
+        let fields = ticket.permitsFields(review: fieldReview, twoWay: twoWay, calendar: calendarId)
+        guard fields || !requiresFields else {
+            throw SchoolworkClientError.invalidResponse("Field support changed. Retry to reconcile edits.")
+        }
+        if fields { syncPayload["field_capable"] = true }
         let capable = twoWay && calendarId?.isEmpty == false && ticket.create_capable == true
         if capable {
             syncPayload["create_capable"] = true
@@ -317,6 +323,7 @@ public final class SchoolworkClient: Sendable {
         }
         let confirmed = reply.confirmed ?? []
         let edits = reply.edits ?? []
+        try ReminderEdits.validateFields(edits, enabled: fields)
         guard Set(confirmed).count == confirmed.count,
               confirmed.allSatisfy({ outcomes?[$0] != nil }),
               edits.isEmpty || (twoWay && outcomes == nil) else {

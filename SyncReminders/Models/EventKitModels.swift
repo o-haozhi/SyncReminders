@@ -156,16 +156,51 @@ struct ReminderEdits: Decodable, Sendable {
         let dueDate: String?
         let dueTime: String?
         let completed: Bool
+        var notes: String? = nil
+        var priority: String? = nil
     }
     struct Pending: Decodable, Sendable {
         let title: PendingValue<String>?
         let deadline: PendingValue<SyncDeadline>?
         let completed: PendingValue<Bool>?
+        var notes: PendingValue<String>? = nil
+        var priority: PendingValue<String>? = nil
+
+        var hasFields: Bool { notes != nil || priority != nil }
     }
     let calendarId: String
     let externalId: String
     let agreed: Baseline
     let pending: Pending
+
+    // Validate the whole response before any write. The retry journal uses
+    // a distinct ID per operation, even when two fields share a reminder.
+    static func validateFields(_ edits: [Self], enabled: Bool) throws {
+        guard edits.contains(where: { $0.pending.hasFields }) else { return }
+        guard enabled else { throw SchoolworkClientError.invalidResponse("Unexpected field edits") }
+        var targets = Set<String>()
+        var operations = Set<UUID>()
+        for edit in edits {
+            let p = edit.pending
+            let ids = [p.title?.opId, p.completed?.opId, p.deadline?.opId, p.notes?.opId, p.priority?.opId]
+            guard targets.insert(edit.externalId).inserted,
+                  ids.compactMap({ $0 }).allSatisfy({ operations.insert($0).inserted }),
+                  p.notes == nil || edit.agreed.notes != nil,
+                  p.priority == nil || edit.agreed.priority != nil else {
+                throw SchoolworkClientError.invalidResponse("Ambiguous field edits")
+            }
+        }
+    }
+}
+
+struct SyncTicket: Decodable {
+    let create_capable: Bool?
+    let field_capable: Bool?
+
+    func permitsFields(review: Bool, twoWay: Bool, calendar: String?) -> Bool {
+        review && twoWay && calendar?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            && field_capable == true
+    }
 }
 
 enum OperationOutcome: String, Sendable {
