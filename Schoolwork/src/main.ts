@@ -677,7 +677,11 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
   const checkBtn = node('button', `task-check-btn${isReadOnlyApple ? ' readonly-check' : ''}`, isSubmitted ? '✓' : '');
   checkBtn.type = 'button';
   checkBtn.dataset.taskId = item.id;
-  if (apple?.conflicts.completed) {
+  if (apple?.revoked) {
+    checkBtn.disabled = true;
+    checkBtn.title = 'Pair and sync this list again to make changes';
+    checkBtn.setAttribute('aria-label', `Read-only: ${title} (pairing revoked)`);
+  } else if (apple?.conflicts.completed) {
     checkBtn.disabled = true;
     checkBtn.title = 'Choose a completion value on this reminder first';
     checkBtn.setAttribute('aria-label', checkBtn.title);
@@ -767,7 +771,7 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
     metaLine.append(linkEl);
   }
   body.append(metaLine);
-  addConflictChoices(body, item);
+  if (!apple?.revoked) addConflictChoices(body, item);
 
   // Subtasks
   if (details.subtasks.length > 0) {
@@ -778,6 +782,13 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
       subtaskBox.append(stRow);
     }
     body.append(subtaskBox);
+  }
+
+  if (apple?.revoked) {
+    metaLine.append(node('span', 'meta-pill revoked', 'Revoked · Read-only'));
+    body.append(node('p', 'task-notes', 'Pair and sync this list again to make changes or review PC edits.'));
+    card.append(checkBtn, body);
+    return card;
   }
 
   // Row action buttons
@@ -995,7 +1006,7 @@ quickAddForm.addEventListener('submit', async event => {
 });
 
 function openEditor(item?: Assignment): void {
-  if (!data || changing || item?.apple?.missingReview) return;
+  if (!data || changing || item?.apple?.revoked || item?.apple?.missingReview) return;
   editing = item;
   const linked = Boolean(item?.apple);
   const readOnlyApple = linked && !item?.apple?.editable;

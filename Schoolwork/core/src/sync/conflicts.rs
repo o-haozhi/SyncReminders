@@ -86,6 +86,7 @@ impl Store {
         let mut next = self.data.clone();
         let index = next.assignments.iter().position(|row| row.id == id).ok_or(STALE)?;
         let row = &mut next.assignments[index];
+        row.ensure_not_revoked(&next.sync_sources)?;
         let source = row.apple.take().filter(|s| s.details.missing_review == Some(review_id)).ok_or(STALE)?;
         match choice {
             MissingChoice::KeepCopy => {
@@ -118,6 +119,7 @@ impl Store {
         const STALE: &str = "This conflict changed. Review the current reminder.";
         let mut next = self.data.clone();
         let row = next.assignments.iter_mut().find(|row| row.id == id).ok_or(STALE)?;
+        row.ensure_not_revoked(&next.sync_sources)?;
         let apple = row.apple.as_mut().ok_or(STALE)?;
         let conflicts = &mut apple.details.conflicts;
         let agreed = apple.agreed.as_mut().ok_or(STALE)?;

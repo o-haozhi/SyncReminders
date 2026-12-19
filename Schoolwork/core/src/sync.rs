@@ -85,6 +85,9 @@ pub struct AppleDetails {
     pub recurring: bool,
     #[serde(default)]
     pub editable: bool,
+    // Projected from the list for the Windows snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoked: bool,
     #[serde(default)]
     pub pending_fields: Vec<String>,
 }
@@ -167,7 +170,7 @@ pub struct SyncStatus {
 #[serde(deny_unknown_fields)]
 pub(super) struct SyncSourceState {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    revoked: bool,
+    pub(super) revoked: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     departures: Vec<moves::Departure>,
     pub(super) status: SyncStatus,
@@ -314,6 +317,7 @@ impl SyncItem {
             subtasks: self.subtasks.clone(),
             recurring: self.recurring,
             editable: false,
+            revoked: false,
             pending_fields: Vec::new(),
             conflicts: FieldConflicts::default(),
             missing_review: None,

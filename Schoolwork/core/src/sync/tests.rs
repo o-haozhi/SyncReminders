@@ -1487,3 +1487,69 @@ fn replacement_resets_only_the_affected_consent_and_keeps_pending_work() {
     assert_eq!(resumed.edits.len(), 1);
     assert!(resumed.edits[0].pending.completed.as_ref().unwrap().value);
 }
+
+#[test]
+fn revoked_reviews_survive_until_a_fresh_authenticated_snapshot() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let source = Uuid::new_v4();
+    let mut phone = item("Original", 0);
+    phone.external_id = Some("first".into());
+    let mut missing = item("Removed", 1);
+    missing.external_id = Some("second".into());
+    store.apply_sync(writeback_snapshot(source, 1, vec![phone.clone(), missing]), now()).unwrap();
+    for row in store.data.assignments.clone() {
+        let mut draft = row.details;
+        draft.title.push_str(" edited");
+        store.save(Some(row.id), draft, now()).unwrap();
+    }
+    phone.title = "Changed".into();
+    let second = writeback_snapshot(source, 2, vec![phone.clone()]);
+    store.apply_sync(second.clone(), now()).unwrap();
+    store.revoke_pairing(source).unwrap();
+    let mut store = Store::open(path.clone()).unwrap();
+    let snapshot = store.snapshot(now());
+    assert!(snapshot.assignments.iter().all(|row| {
+        let apple = row.apple.as_ref().unwrap();
+        apple.revoked && !apple.editable && apple.pending_fields == ["title"]
+    }));
+    let conflict = snapshot.assignments.iter().find_map(|row| {
+        Some((row.id, row.apple.as_ref()?.conflicts.title.as_ref()?.id))
+    }).unwrap();
+    let review = snapshot.assignments.iter().find_map(|row| {
+        Some((row.id, row.apple.as_ref()?.missing_review?))
+    }).unwrap();
+    let before = fs::read(&path).unwrap();
+    let revision = store.revision;
+    for choice in [ConflictChoice::KeepPc, ConflictChoice::UsePhone] {
+        assert!(store.resolve_sync_conflict(conflict.0, conflict.1, choice, now()).is_err());
+    }
+    for choice in [MissingChoice::KeepCopy, MissingChoice::Discard] {
+        assert!(store.resolve_missing_reminder(review.0, review.1, choice).is_err());
+    }
+    let mut draft = snapshot.assignments.iter().find(|r| r.id == conflict.0).unwrap().details.clone();
+    draft.course = "Art".into();
+    assert!(store.save(Some(conflict.0), draft.clone(), now()).is_err());
+    assert!(store.delete(conflict.0).is_err());
+    assert!(store.set_submitted(conflict.0, true).is_err());
+    let mut next = writeback_snapshot(source, 3, vec![phone]);
+    store.restrict_pairings(&HashSet::from([source])).unwrap();
+    let mut wrong = next.clone();
+    wrong.calendar_id = Some("wrong calendar".into());
+    assert!(store.apply_sync(wrong, now()).is_err());
+    store.apply_sync(second, now()).unwrap();
+    assert!(store.delete(conflict.0).is_err());
+    assert_eq!(store.revision, revision);
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    next.two_way = false;
+    store.apply_sync(next, now()).unwrap();
+    assert!(store.snapshot(now()).assignments.iter().all(|row| {
+        let apple = row.apple.as_ref().unwrap();
+        !apple.revoked && !apple.editable
+    }));
+    store.save(Some(conflict.0), draft, now()).unwrap();
+    store.resolve_sync_conflict(conflict.0, conflict.1, ConflictChoice::KeepPc, now()).unwrap();
+    store.resolve_missing_reminder(review.0, review.1, MissingChoice::KeepCopy).unwrap();
+}

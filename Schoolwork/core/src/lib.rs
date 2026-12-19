@@ -138,10 +138,21 @@ pub enum Status {
 }
 
 impl Assignment {
+    fn ensure_not_revoked(&self, sources: &[sync::SyncSourceState]) -> Result<(), String> {
+        if self.apple.as_ref().is_some_and(|apple| sources.iter()
+            .any(|s| s.status.source_id == apple.source_id && s.revoked))
+        {
+            return Err("This iPhone list was revoked. Pair and sync it again before making changes.".into());
+        }
+        Ok(())
+    }
+
     fn apple_view(&self, sources: &[sync::SyncSourceState]) -> Option<sync::AppleDetails> {
         let source = self.apple.as_ref()?;
         let mut details = source.details.clone();
-        let is_two_way = sources.iter().any(|s| s.status.source_id == source.source_id && s.two_way && s.calendar_id.is_some());
+        let list = sources.iter().find(|s| s.status.source_id == source.source_id);
+        details.revoked = list.is_some_and(|s| s.revoked);
+        let is_two_way = list.is_some_and(|s| !s.revoked && s.two_way && s.calendar_id.is_some());
         let editable = is_two_way && source.external_id.is_some() && !details.recurring && details.missing_review.is_none();
         details.editable = editable;
         let mut pending_fields = Vec::new();
@@ -452,6 +463,7 @@ impl Store {
         if let Some(id) = id {
             let item = next.assignments.iter_mut().find(|item| item.id == id)
                 .ok_or("That assignment could not be found.")?;
+            item.ensure_not_revoked(&next.sync_sources)?;
             let previous = item.clone();
             if let Some(context) = &context {
                 details.merge_edit(&context.original, &item.details)?;
@@ -570,6 +582,7 @@ impl Store {
         let item_idx = next.assignments.iter().position(|item| item.id == id)
             .ok_or("That assignment could not be found.")?;
         let item = &mut next.assignments[item_idx];
+        item.ensure_not_revoked(&next.sync_sources)?;
         if item.submitted == submitted {
             return Ok(());
         }
@@ -640,6 +653,7 @@ impl Store {
         let mut next = self.data.clone();
         let index = next.assignments.iter().position(|item| item.id == id)
             .ok_or("That assignment could not be found.")?;
+        next.assignments[index].ensure_not_revoked(&next.sync_sources)?;
         if next.assignments[index].apple.as_ref().is_some_and(|a| a.details.missing_review.is_some()) {
             return Err("Review the missing iPhone reminder before discarding its PC edits.".into());
         }
