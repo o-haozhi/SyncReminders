@@ -95,22 +95,10 @@ impl Store {
         let index = next.assignments.iter().position(|row| row.id == id).ok_or(STALE)?;
         let row = &mut next.assignments[index];
         row.ensure_not_revoked(&next.sync_sources)?;
-        let source = row.apple.take().filter(|s| s.details.missing_review == Some(review_id)).ok_or(STALE)?;
+        row.apple.as_ref().filter(|s| s.details.missing_review == Some(review_id)).ok_or(STALE)?;
         match choice {
             MissingChoice::KeepCopy => {
-                let phone = source.details;
-                row.extra.notes = phone.notes;
-                row.extra.tags = phone.tags;
-                row.extra.flagged = phone.flagged;
-                row.extra.priority = match phone.priority.as_str() {
-                    "low" => crate::Priority::Low,
-                    "medium" => crate::Priority::Medium,
-                    "high" => crate::Priority::High,
-                    "none" => crate::Priority::None,
-                    _ => return Err("Unknown reminder priority.".into()),
-                };
-                row.extra.subtasks = phone.subtasks.into_iter()
-                    .map(|title| crate::Subtask { title, completed: false }).collect();
+                row.detach_phone();
                 // The paired list is projected by apple_view/visible_extra.
                 // Removing the source retains actual PC placement and alert settings.
             }
@@ -192,5 +180,23 @@ impl Store {
         self.commit(next)?;
         if before != after { self.startup_pending.remove(&id); }
         Ok(())
+    }
+}
+
+impl Assignment {
+    pub(super) fn detach_phone(&mut self) {
+        let phone = self.apple.take().unwrap().details;
+        self.extra.notes = phone.notes;
+        self.extra.tags = phone.tags;
+        self.extra.flagged = phone.flagged;
+        self.extra.priority = match phone.priority.as_str() {
+            "low" => crate::Priority::Low,
+            "medium" => crate::Priority::Medium,
+            "high" => crate::Priority::High,
+            "none" => crate::Priority::None,
+            _ => unreachable!("validated Apple priority"),
+        };
+        self.extra.subtasks = phone.subtasks.into_iter()
+            .map(|title| crate::Subtask { title, completed: false }).collect();
     }
 }

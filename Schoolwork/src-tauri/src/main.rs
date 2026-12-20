@@ -47,6 +47,31 @@ fn save(
 }
 
 #[tauri::command]
+fn queue_remote_action(
+    app: AppHandle, state: State<'_, Assignments>, id: Uuid, revision: Uuid,
+    kind: String, destination_id: Option<Uuid>, keep_copy: bool,
+) -> Result<Snapshot, String> {
+    let sync = app.state::<sync_integration::SyncState>();
+    if !sync.is_review_profile() {
+        return Err("Apple deletes and moves require an isolated review profile.".into());
+    }
+    // The store verifies the revision captured when the confirmation opened.
+    state.write(|store| store.queue_remote_action(id, revision, &kind, destination_id, keep_copy))?;
+    sync_reminders(&app);
+    snapshot(state)
+}
+
+#[tauri::command]
+fn resolve_remote_action(
+    app: AppHandle, state: State<'_, Assignments>, id: Uuid, op_id: Uuid, choice: String,
+) -> Result<Snapshot, String> {
+    // Local recovery cannot issue an EventKit operation.
+    state.write(|store| store.resolve_remote_action(id, op_id, &choice))?;
+    sync_reminders(&app);
+    snapshot(state)
+}
+
+#[tauri::command]
 fn queue_creation(
     app: AppHandle, state: State<'_, Assignments>, details: Draft, extra: AssignmentExtra,
 ) -> Result<Snapshot, String> {
@@ -213,7 +238,7 @@ fn main() {
         ))
         .invoke_handler(tauri::generate_handler![
             snapshot, save, organize, set_submitted, resolve_sync_conflict, resolve_missing_reminder, delete_assignment, preview_apple_reminders, import_apple_reminders,
-            queue_creation, resolve_creation, dismiss_reminders, autostart_status, set_autostart,
+            queue_remote_action, resolve_remote_action, queue_creation, resolve_creation, dismiss_reminders, autostart_status, set_autostart,
             accept_sync_links, configure_sync, migrate_v2, pair_source, issue_companion_pairing, revoke_source, sync_settings
         ])
         .setup(|app| {

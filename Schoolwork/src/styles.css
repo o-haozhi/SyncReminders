@@ -752,3 +752,11 @@ select {
   .smart-grid { grid-template-columns: 1fr; }
   .submit-bar { grid-column: auto; }
 }
+
+.task-card.remote-card.completed { opacity: 1; }
+.remote-controls, #remote-dialog .dialog-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
+.remote-controls .button, #remote-dialog .button { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+.remote-status { margin: .35rem 0; font-size: .9rem; overflow-wrap: anywhere; }
+#remote-dialog p { margin: .65rem 0; }
+#remote-destination { display: block; width: 100%; }
+#remote-dialog [hidden] { display: none; }

@@ -14,7 +14,7 @@ pub(super) struct Arrival {
 
 impl Assignment {
     pub(crate) fn alerts_paused(&self) -> bool {
-        self.apple.as_ref().is_some_and(|a| a.arrival.is_some() || a.details.missing_review.is_some())
+        self.apple.as_ref().is_some_and(|a| a.action.is_some() || a.arrival.is_some() || a.details.missing_review.is_some())
     }
 
     pub(crate) fn track_arrival_edits(&mut self, previous: &Self) {
@@ -129,7 +129,7 @@ impl Settings {
 }
 
 fn live(row: &Assignment) -> Option<(&str, &AppleSource)> {
-    let apple = row.apple.as_ref().filter(|a| a.details.missing_review.is_none())?;
+    let apple = row.apple.as_ref().filter(|a| a.action.is_none() && a.details.missing_review.is_none())?;
     Some((apple.external_id.as_deref()?, apple))
 }
 

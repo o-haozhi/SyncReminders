@@ -202,6 +202,7 @@ try {
     const tick = await ticket(source);
     assert.equal(tick.status, 200);
     if (fields.create_capable) assert.equal(tick.data.create_capable, true);
+    if (fields.action_capable) assert.equal(tick.data.action_capable, true);
     if (fields.field_capable) assert.equal(tick.data.field_capable, true);
     const body = {
       ...source.auth,
@@ -218,6 +219,7 @@ try {
     if (replay) {
       const cached = await post('/v1/sync-text', body);
       assert.equal(cached.status, 200);
+      assert.ok(!cached.data.action);
       assert.deepEqual(cached.data.creates ?? [], []);
       assert.deepEqual(cached.data.edits ?? [], []);
     }
@@ -881,6 +883,159 @@ try {
   fieldRow.note = localNote;
   await acknowledge(single.pending);
   console.log('PASS compact field controls, long conflicts and an independent phone priority edit during a PC notes save.');
+  const originList = await pair('Action source');
+  const targetList = await pair('Action destination');
+  const recurringControl = reminder('action-week', 'Action weekly', 54, { repeat: true });
+  const targetRows = [reminder('action-control', 'Destination control', 55)];
+  const actionRows = [recurringControl, ...[56, 57, 58, 59].map(second =>
+    reminder('action-' + second, 'Action item ' + second, second, { note }))];
+  const upload = async (source = originList, rows = actionRows, results = {}, dispatching = false) => {
+    const response = await send(source, rows, true, 200, {
+      action_capable: true, field_capable: true,
+      action_versions: Object.fromEntries(rows.map(r => [r.id, '1:2'])),
+      action_results: results, ...(Object.keys(results).length ? { outcomes: {} } : {}),
+    }, dispatching);
+    if (!dispatching) assert.ok(!response.action);
+    return response;
+  };
+  await upload(targetList, targetRows);
+  await upload();
+  const actionStart = await snapshot();
+  for (const list of [originList, targetList]) assert.ok(actionStart.actionListIds.includes(list.id));
+  const queueDelete = (id, revision) => invoke('queue_remote_action', {
+    id, revision, kind: 'delete', destinationId: null, keepCopy: false,
+  });
+  const recurringItem = await getItem(originList, recurringControl.title);
+  assert.ok(!recurringItem.actionEligible);
+  await assert.rejects(queueDelete(recurringItem.id, actionStart.actionRevision), /Refresh/);
+  const actionSettings = { course: 'Biology', reminders: 'dayBefore' };
+  const checkSettings = item => {
+    assert.equal(item.details.course, actionSettings.course);
+    assert.equal(item.details.reminders, actionSettings.reminders);
+    assert.deepEqual(item.extra.earlyAlert, early);
+    assert.equal(item.apple ? item.apple.notes : item.extra.notes, note);
+  };
+  for (const r of actionRows.slice(1)) {
+    const item = await getItem(originList, r.title);
+    assert.equal(item.actionEligible, true);
+    await save(item, actionSettings, { earlyAlert: early });
+  }
+  const firstAction = await getItem(originList, actionRows[1].title);
+  await assert.rejects(queueDelete(firstAction.id, actionStart.actionRevision), /Refresh/);
+  await upload();
+  const remoteButton = async (id, name) => {
+    const button = get('task-card-' + id) + "?.querySelector('.remote-" + name + "')";
+    await waitForDom(button + ' != null');
+    await evaluate(button + '.click()');
+  };
+  const queueAction = async (id, kind) => {
+    await selectList(originList);
+    await remoteButton(id, kind);
+    await waitForDom(get('remote-dialog') + '.open');
+    if (kind === 'move') {
+      await evaluate(get('remote-destination') + '.value = ' + JSON.stringify(targetList.id));
+      await evaluate(get('remote-destination') + ".dispatchEvent(new Event('change'))");
+    } else await evaluate(get('remote-copy') + '.checked = true');
+    await click('remote-confirm');
+    await waitForDom('!' + get('remote-dialog') + '.open');
+    const action = (await byId(id)).remoteAction;
+    assert.equal(action.state, 'queued');
+    assert.equal(action.kind, kind);
+    assert.equal(action.keepCopy, kind === 'delete');
+    return action.opId;
+  };
+  await queueAction(firstAction.id, 'delete');
+  await remoteButton(firstAction.id, 'cancel');
+  assert.ok(await until(async () => !(await byId(firstAction.id)).remoteAction));
+  await upload();
+  console.log('PASS ordinary sync, recurring rows, stale requests and cancelled deletes send no actions.');
+
+  const issueAction = async (item, kind) => {
+    const opId = await queueAction(item.id, kind);
+    const { action } = await upload(originList, actionRows, {}, true);
+    assert.equal(action.opId, opId);
+    assert.equal(action.kind, kind);
+    assert.equal(action.externalId, actionRows[1].id);
+    assert.equal(action.calendarId, originList.cal);
+    assert.equal(action.version, '1:2');
+    assert.equal(action.destinationCalendarId ?? null, kind === 'move' ? targetList.cal : null);
+    assert.equal((await byId(item.id)).remoteAction.state, 'sent');
+    return opId;
+  };
+  const deletion = await issueAction(firstAction, 'delete');
+  actionRows.splice(1, 1);
+  await upload();
+  assert.equal((await byId(firstAction.id)).remoteAction.state, 'review');
+  const deletedProof = await upload(originList, actionRows, { [deletion]: 'deleted' });
+  assert.deepEqual(deletedProof.action_confirmed, [deletion]);
+  const retained = await byId(firstAction.id);
+  assert.ok(!retained.apple && !retained.remoteAction);
+  checkSettings(retained);
+  console.log('PASS missing alone requires review and verified deletion retains notes and PC settings.');
+
+  for (const destinationFirst of [true, false]) {
+    const item = await getItem(originList, actionRows[1].title);
+    const moveId = await issueAction(item, 'move');
+    targetRows.push(...actionRows.splice(1, 1));
+    const uniqueItem = async () => {
+      const matches = (await snapshot()).assignments.filter(t => t.details.title === item.details.title);
+      assert.deepEqual(matches.map(t => t.id), [item.id]);
+      checkSettings(matches[0]);
+      return matches[0];
+    };
+    if (destinationFirst) {
+      await upload(targetList, targetRows);
+      assert.equal((await uniqueItem()).extra.listId, originList.id);
+    }
+    const proof = await upload(originList, actionRows, { [moveId]: 'moved' });
+    assert.deepEqual(proof.action_confirmed, [moveId]);
+    assert.equal((await uniqueItem()).extra.listId, targetList.id);
+    await upload(targetList, targetRows);
+    await upload();
+    const result = await uniqueItem();
+    assert.equal(result.extra.listId, targetList.id);
+    assert.ok(result.apple && !result.remoteAction);
+  }
+  console.log('PASS verified moves in both delivery orders retain one row, its identity and PC settings.');
+
+  const ambiguous = await getItem(originList, actionRows[1].title);
+  await issueAction(ambiguous, 'delete');
+  actionRows[1].title += ' changed on phone';
+  await upload();
+  await upload();
+  assert.equal((await byId(ambiguous.id)).remoteAction.state, 'review');
+  await selectList(originList);
+  await remoteButton(ambiguous.id, 'keep');
+  assert.ok(await until(async () => !(await byId(ambiguous.id)).apple));
+  await upload();
+  checkSettings(await byId(ambiguous.id));
+  assert.ok((await getItem(originList, actionRows[1].title)).apple);
+  console.log('PASS changed phone reminder prevents reissue and allows separate local recovery.');
+
+  const orphan = '11111111-1111-4111-8111-111111111111';
+  const orphanResponse = await upload(originList, actionRows, { [orphan]: 'review' });
+  assert.deepEqual(orphanResponse.action_unmatched, [orphan]);
+  assert.deepEqual(orphanResponse.action_confirmed, []);
+  const manual = await getItem(originList, actionRows[1].title);
+  const sentId = await issueAction(manual, 'move');
+  const refused = await send(originList, [], true, 409, {
+    action_capable: true, field_capable: true, action_versions: {},
+  });
+  assert.equal(refused.error, 'empty_list_unverified');
+  assert.equal((await byId(manual.id)).remoteAction.state, 'sent');
+  await selectList(originList);
+  await remoteButton(manual.id, 'review');
+  await waitForDom(get('remote-dialog') + '.open');
+  await fieldLayout(['#remote-dialog', '#remote-form', '#remote-confirm']);
+  await click('remote-confirm');
+  assert.ok(await until(async () => (await byId(manual.id)).remoteAction?.state === 'review'));
+  await remoteButton(manual.id, 'keep');
+  assert.ok(await until(async () => !(await byId(manual.id)).apple));
+  const retired = await upload(originList, actionRows, { [sentId]: 'moved' });
+  assert.deepEqual(retired.action_confirmed, [sentId]);
+  assert.ok(!(await byId(manual.id)).apple);
+  assert.ok((await getItem(originList, actionRows[1].title)).apple);
+  console.log('PASS unmatched receipt, empty-source recovery, compact dialog and late proof after manual review.');
 } finally {
   socket?.close();
   if (child.exitCode === null) {

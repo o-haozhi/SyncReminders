@@ -456,8 +456,8 @@ function render(): void {
     const listId = currentView.slice(7);
     const list = snapshot.organizer.lists.find(l => l.id === listId);
     pageTitle = list ? `Review - ${list.name}` : 'Sync review';
-    pageSummary = 'Drafts, missing reminders and conflicts, including completed reminders';
-    filtered = snapshot.assignments.filter(item => item.extra.listId === listId && (item.creation || item.apple &&
+    pageSummary = 'Drafts, moves, deletions and sync issues, including completed reminders';
+    filtered = snapshot.assignments.filter(item => item.extra.listId === listId && (item.remoteAction || item.creation || item.apple &&
       (item.apple.missingReview || Object.values(item.apple.conflicts).some(Boolean))));
   } else if (currentView === 'today') {
     pageTitle = 'Today';
@@ -712,16 +712,16 @@ function addConflictChoices(body: HTMLElement, item: Assignment): void {
 
 function creationSummary(id: string) {
   const rows = data?.assignments.filter(item => item.extra.listId === id) ?? [];
-  const drafts = rows.filter(item => item.creation);
+  const drafts = rows.filter(item => item.creation || item.remoteAction);
   const counts = [
-    [drafts.filter(item => item.creation?.state === 'queued').length, 'queued'],
-    [drafts.filter(item => item.creation?.state === 'sent').length, 'awaiting confirmation'],
-    [drafts.filter(item => item.creation?.state === 'review').length, 'need review'],
+    [drafts.filter(item => (item.creation ?? item.remoteAction)?.state === 'queued').length, 'queued'],
+    [drafts.filter(item => (item.creation ?? item.remoteAction)?.state === 'sent').length, 'awaiting confirmation'],
+    [drafts.filter(item => (item.creation ?? item.remoteAction)?.state === 'review').length, 'need review'],
     [drafts.filter(item => item.creation?.paused).length, 'paused'],
     [rows.filter(item => item.apple && !item.apple.missingReview && !item.apple.revoked && !item.apple.suspended).length, 'linked'],
   ] as const;
   const label = counts.filter(([n]) => n).map(([n, name]) => n + ' ' + name).join(' · ');
-  return { drafts: drafts.length, label: drafts.length ? 'Review drafts · ' + label : label };
+  return { drafts: drafts.length, label: drafts.some(item => item.remoteAction) ? 'Review · ' + label : drafts.length ? 'Review drafts · ' + label : label };
 }
 
 function creationActions(body: HTMLElement, item: Assignment, snapshot: NonNullable<typeof data>): void {
@@ -747,7 +747,7 @@ function creationActions(body: HTMLElement, item: Assignment, snapshot: NonNulla
     for (const row of snapshot.assignments) {
       const a = row.apple;
       if (row.createdOnPc || row.extra.listId !== item.extra.listId || !a?.editable || a.revoked || a.suspended ||
-          a.recurring || a.missingReview || a.pendingFields.length || Object.values(a.conflicts).some(Boolean)) continue;
+          row.remoteAction || a.recurring || a.missingReview || a.pendingFields.length || Object.values(a.conflicts).some(Boolean)) continue;
       const { title, dueDate, dueTime } = row.details;
       match.add(new Option([title, dueDate ?? 'No date', dueTime?.slice(0, 5),
         row.status === 'submitted' ? 'Completed' : 'Open', row.id.slice(0, 8)].filter(Boolean).join(' · '), row.id));
@@ -775,6 +775,103 @@ function creationActions(body: HTMLElement, item: Assignment, snapshot: NonNulla
   body.append(actions);
 }
 
+const remoteDialog = element('remote-dialog', HTMLDialogElement);
+const remoteClose = element('remote-close', HTMLButtonElement);
+remoteClose.onclick = () => remoteDialog.close();
+remoteDialog.oncancel = event => { if (changing) event.preventDefault(); };
+
+function remoteControls(body: HTMLElement, item: Assignment, snapshot: NonNullable<typeof data>): void {
+  const { id, remoteAction: action, apple } = item;
+  const lists = snapshot.organizer.lists;
+  const destinations = lists.filter(list => list.apple && list.id !== apple?.sourceId &&
+    list.id !== item.extra.listId && snapshot.actionListIds.includes(list.id));
+  const controls = node('div', 'remote-controls', '');
+  function add(name: string, label: string, run: () => void) {
+    const button = node('button', 'button small sync-review-action remote-' + name, label);
+    button.type = 'button';
+    button.onclick = run;
+    controls.append(button);
+  }
+
+  function confirm(kind: 'delete' | 'move' | 'discard' | 'review') {
+    if (changing) return;
+    const revision = snapshot.actionRevision;
+    const moving = kind === 'move';
+    const description = '“' + item.details.title + '” from “' + apple?.listName + '”';
+    const submit = element('remote-confirm', HTMLButtonElement);
+    const destination = element('remote-destination', HTMLSelectElement);
+    const copy = element('remote-copy', HTMLInputElement);
+    const error = element('remote-error', HTMLParagraphElement);
+    message(error, null);
+    element('remote-heading', HTMLHeadingElement).textContent = {
+      move: 'Move in Apple Reminders?', delete: 'Delete from Apple Reminders?', discard: 'Discard PC copy?',
+      review: 'Stop waiting for confirmation?',
+    }[kind];
+    element('remote-description', HTMLParagraphElement).textContent = {
+      move: 'Move ' + description + ' on the next iPhone sync. Check both lists afterward.',
+      delete: 'Delete ' + description + ' on the next iPhone sync. This affects all devices sharing the list and removes the PC entry unless you keep a copy.',
+      review: 'Check ' + description + ' on iPhone first. The phone may still finish this action. If you stop waiting, Windows will keep the current record for manual review and ignore later results.',
+      discard: 'Remove the local record for ' + description + '? This cannot undo any change on iPhone or send a new request.',
+    }[kind];
+    element('remote-list', HTMLLabelElement).hidden = !moving;
+    element('remote-option', HTMLLabelElement).hidden = kind !== 'delete';
+    copy.checked = false;
+    destination.replaceChildren(...destinations.map(list => new Option(list.name, list.id)));
+    const showTarget = () => {
+      element('remote-target', HTMLParagraphElement).textContent = moving
+        ? 'Move to “' + destination.selectedOptions[0]?.text + '”' : '';
+    };
+    destination.onchange = showTarget;
+    showTarget();
+    submit.textContent = { move: 'Move in Apple Reminders', delete: 'Delete from Apple Reminders',
+      discard: 'Discard PC copy', review: 'Review manually' }[kind];
+    submit.className = moving ? 'button primary' : 'button danger';
+    element('remote-form', HTMLFormElement).onsubmit = async event => {
+      event.preventDefault();
+      if (changing) return;
+      const target = moving ? destination.value : null;
+      if (moving && !destinations.some(list => list.id === target)) return;
+      submit.disabled = remoteClose.disabled = destination.disabled = copy.disabled = true;
+      try {
+        const ok = await mutate(error, () => kind === 'discard' || kind === 'review'
+          ? api.resolveRemoteAction(id, action!.opId, kind)
+          : api.queueRemoteAction(id, revision!, kind, target, kind === 'delete' && copy.checked));
+        if (ok) {
+          remoteDialog.close();
+          assignmentScroll.focus();
+        }
+      } finally {
+        submit.disabled = remoteClose.disabled = destination.disabled = copy.disabled = false;
+      }
+    };
+    remoteDialog.showModal();
+  }
+
+  if (!action) {
+    if (destinations.length) add('move', 'Move in Apple Reminders…', () => confirm('move'));
+    add('delete', 'Delete from Apple Reminders…', () => confirm('delete'));
+  } else {
+    const operation = action.kind === 'delete'
+      ? action.keepCopy ? 'Delete and keep PC copy' : 'Delete from Apple Reminders'
+      : 'Move to “' + (lists.find(list => list.id === action.destinationId)?.name ?? 'unavailable list') + '”';
+    const note = {
+      queued: 'Queued. Sync on iPhone to send.',
+      sent: 'Sent. Waiting for confirmation. Sync again on iPhone.',
+      review: 'Needs review. Check Apple Reminders on iPhone first. Keep a separate PC-only copy or discard the local record. Neither option changes Apple Reminders.',
+    }[action.state];
+    body.append(node('p', 'remote-status', operation + ' · ' + note));
+    if (action.state === 'queued') add('cancel', 'Cancel queued action', () =>
+      void mutate(pageError, () => api.resolveRemoteAction(id, action.opId, 'cancel')));
+    if (action.state === 'sent') add('review', 'Review manually…', () => confirm('review'));
+    if (action.state === 'review') {
+      add('keep', 'Keep PC-only copy', () =>
+        void mutate(pageError, () => api.resolveRemoteAction(id, action.opId, 'keepCopy')));
+      add('discard', 'Discard PC copy…', () => confirm('discard'));
+    }
+  }
+  if (controls.childElementCount) body.append(controls);
+}
+
 function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): HTMLElement {
   const { details: { title, course, dueDate, dueTime }, apple, extra } = item;
   const isApple = Boolean(apple);
@@ -792,7 +889,10 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
   const recovery = apple?.suspended
     ? 'Reopen Schoolwork when the iPhone pairing registry is available.'
     : 'Pair and sync this list again to make changes or review PC edits.';
-  if (locked) {
+  if (item.remoteAction) {
+    checkBtn.disabled = true;
+    checkBtn.setAttribute('aria-label', 'Sync action pending for ' + title);
+  } else if (locked) {
     checkBtn.disabled = true;
     checkBtn.title = recovery;
     checkBtn.setAttribute('aria-label', `Read-only: ${title} (${apple?.suspended ? 'sync unavailable' : 'pairing revoked'})`);
@@ -886,6 +986,14 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
     metaLine.append(linkEl);
   }
   body.append(metaLine);
+  if (!locked && (item.remoteAction || (item.actionEligible && apple?.sourceId && snapshot.actionRevision && !item.creation && !apple.missingReview))) {
+    card.classList.add('field-review', 'remote-card');
+    remoteControls(body, item, snapshot);
+    if (item.remoteAction) {
+      card.append(checkBtn, body);
+      return card;
+    }
+  }
   creationActions(body, item, snapshot);
   if (item.createdOnPc && apple && !locked && !apple.missingReview && !apple.pendingFields.length && !Object.values(apple.conflicts).some(Boolean)) {
     metaLine.append(node('span', 'meta-pill creation-status', 'Confirmed on iPhone'));
@@ -932,19 +1040,19 @@ function createTaskCard(item: Assignment, snapshot: NonNullable<typeof data>): H
     actions.append(editBtn);
   }
 
-  const deleteBtn = node('button', 'button small', reviewId ? 'Discard PC edits' : 'Delete');
+  const deleteBtn = node('button', 'button small', reviewId ? 'Discard PC edits' : item.actionEligible ? 'Delete from PC' : 'Delete');
   deleteBtn.type = 'button';
   if (reviewId) deleteBtn.classList.add('sync-review-action');
-  deleteBtn.setAttribute('aria-label', (reviewId ? 'Discard PC edits for ' : 'Delete ') + title);
+  deleteBtn.setAttribute('aria-label', (reviewId ? 'Discard PC edits for ' : item.actionEligible ? 'Delete from PC only: ' : 'Delete ') + title);
   deleteBtn.addEventListener('click', () => {
     if (changing) return;
     deleting = item;
     deleteHeading.textContent = reviewId ? 'Discard PC edits?' : 'Delete assignment?';
-    confirmDelete.textContent = reviewId ? 'Discard PC edits' : 'Delete assignment';
+    confirmDelete.textContent = reviewId ? 'Discard PC edits' : item.actionEligible ? 'Delete from PC' : 'Delete assignment';
     deleteDescription.textContent = reviewId
       ? 'This removes the retained reminder and its edits from this PC. Any reminder on your iPhone stays in place.'
       : isApple
-        ? `Delete “${title}” from this PC? If it’s still on your iPhone, the next sync will add it back.`
+        ? `Delete “${title}” from this PC? If it’s still on your iPhone, the next sync will add it back. To disconnect the whole list, open iPhone Sync and choose Revoke pairing.`
         : `“${title}” and its reminders will be permanently removed from Schoolwork.`;
     message(deleteError, null);
     deleteDialog.showModal();
@@ -965,7 +1073,7 @@ taskContainer.addEventListener('click', event => {
     const taskId = checkBtn.dataset.taskId;
     if (taskId && data) {
       const task = data.assignments.find(a => a.id === taskId);
-      if (task && (!task.apple || task.apple.editable)) {
+      if (task && !task.remoteAction && (!task.apple || task.apple.editable)) {
         const card = checkBtn.closest<HTMLElement>('.task-card');
         const cards = Array.from(taskContainer.querySelectorAll('.task-card'));
         const index = card ? cards.indexOf(card) : -1;
@@ -998,7 +1106,8 @@ taskContainer.addEventListener('click', event => {
 });
 
 function update(snapshot: NonNullable<typeof data>): void {
-  const changed = !data || snapshot.today !== data.today ||
+  const changed = !data || snapshot.today !== data.today || snapshot.actionRevision !== data.actionRevision ||
+    JSON.stringify(snapshot.actionListIds) !== JSON.stringify(data.actionListIds) ||
     JSON.stringify(snapshot.assignments) !== JSON.stringify(data.assignments) ||
     JSON.stringify(snapshot.organizer) !== JSON.stringify(data.organizer);
   data = snapshot;
@@ -1178,7 +1287,7 @@ function readAppleFields(apple?: AppleDetails | null): FieldEdits | undefined {
 }
 
 function openEditor(item?: Assignment): void {
-  if (!data || changing || item?.apple?.revoked || item?.apple?.suspended || item?.apple?.missingReview) return;
+  if (!data || changing || item?.remoteAction || item?.apple?.revoked || item?.apple?.suspended || item?.apple?.missingReview) return;
   editing = item;
   const linked = Boolean(item?.apple);
   const readOnlyApple = linked && !item?.apple?.editable;

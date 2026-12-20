@@ -31,6 +31,7 @@ fn add_group(store: &mut Store, name: &str) -> Uuid {
 
 fn batch(source_id: Uuid, sequence: u64) -> SyncBatch {
     SyncBatch {
+        action_capable: false, action_versions: Default::default(), action_results: Default::default(),
         field_capable: false, create_capable: false, create_results: Default::default(),
         writeback: false,
         outcomes: None,

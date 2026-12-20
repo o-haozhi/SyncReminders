@@ -170,7 +170,8 @@ public actor EventKitService {
             tags: extractTags(from: rem.notes ?? ""),
             subtaskTitles: subtasks,
             hasRecurrenceRules: (rem.recurrenceRules?.count ?? 0) > 0,
-            recurrenceRuleDescription: recDesc
+            recurrenceRuleDescription: recDesc,
+            actionVersion: ReminderAction.version(created: rem.creationDate, modified: rem.lastModifiedDate)
         )
     }
 
@@ -225,6 +226,200 @@ enum ReminderWriteback {
         func persist() throws {
             try JSONEncoder().encode(entries).write(to: url, options: .atomic)
         }
+    }
+
+    private struct ActionRecord: Codable {
+        let identity: [String]
+        var outcome: String
+        var acknowledged: Bool
+    }
+
+    private struct ActionJournal {
+        let url: URL
+        var entries: [String: ActionRecord]
+
+        @MainActor init(_ config: PairingConfig) throws {
+            let scope = try JSONEncoder().encode([config.host, String(config.port), config.pairingToken,
+                config.listName, config.boundID ?? "", config.receiverCertificate?.base64EncodedString() ?? ""])
+            let key = SHA256.hash(data: scope).map { String(format: "%02x", $0) }.joined()
+            url = try ReminderWriteback.attemptFolder().appendingPathComponent("actions-" + key)
+            do {
+                entries = try JSONDecoder().decode([String: ActionRecord].self, from: Data(contentsOf: url))
+            } catch CocoaError.fileReadNoSuchFile {
+                entries = [:]
+            }
+        }
+
+        func persist() throws {
+            try JSONEncoder().encode(entries).write(to: url, options: .atomic)
+        }
+    }
+
+    static func actionProofs(_ config: PairingConfig) throws -> [UUID: String] {
+        guard config.isTwoWay, config.calendarRecovery == nil else { return [:] }
+        let journal = try ActionJournal(config)
+        var results: [UUID: String] = [:]
+        for (key, record) in journal.entries where !record.acknowledged {
+            if let id = UUID(uuidString: key) { results[id] = record.outcome }
+        }
+        return results
+    }
+
+    private static func proofStillValid(_ record: ActionRecord, source: PairingConfig,
+                                        connections: [PairingConfig]) -> Bool {
+        let fields = record.identity
+        guard fields.count == 5, source.isValid, source.boundID == fields[1],
+              !fields[2].isEmpty, authorized() else { return false }
+        let store = EKEventStore()
+        let calendars = store.calendars(for: .reminder)
+        guard calendars.contains(where: {
+            $0.calendarIdentifier == fields[1] && $0.allowsContentModifications
+        }) else { return false }
+        if record.outcome == "deleted" {
+            return fields[0] == "delete" && fields[4].isEmpty
+                && store.calendarItem(withIdentifier: fields[2]) == nil && authorized()
+        }
+        let targets = connections.filter { $0.boundID == fields[4] }
+        guard record.outcome == "moved", fields[0] == "move", fields[4] != fields[1],
+              targets.count == 1, let target = targets.first, target.isValid, target.isTwoWay,
+              target.calendarRecovery == nil, target.sharesReceiver(with: source),
+              let moved = store.calendarItem(withIdentifier: fields[2]) as? EKReminder,
+              moved.calendarItemIdentifier == fields[2], moved.calendar?.calendarIdentifier == fields[4],
+              moved.calendar.allowsContentModifications, let created = moved.creationDate,
+              fields[3].hasPrefix(String(created.timeIntervalSinceReferenceDate.bitPattern) + ":")
+        else { return false }
+        return authorized()
+    }
+
+    // A lost acknowledgement must not turn an earlier observation into fresh
+    // evidence. Once contradicted, never promote a result back to success.
+    static func verifiedActionProofs(_ config: PairingConfig,
+                                     connections: [PairingConfig]) throws -> [UUID: String] {
+        guard config.isTwoWay, config.calendarRecovery == nil else { return [:] }
+        var journal = try ActionJournal(config)
+        var changed = false
+        var results: [UUID: String] = [:]
+        for (key, record) in journal.entries where !record.acknowledged {
+            guard let id = UUID(uuidString: key) else { continue }
+            if record.outcome != "review" && !proofStillValid(record, source: config, connections: connections) {
+                journal.entries[key]?.outcome = "review"
+                changed = true
+            }
+            results[id] = journal.entries[key]?.outcome
+        }
+        if changed { try journal.persist() }
+        return results
+    }
+
+    static func acknowledgeActions(_ ids: [UUID], for config: PairingConfig) throws {
+        guard !ids.isEmpty else { return }
+        var journal = try ActionJournal(config)
+        for id in ids { journal.entries[id.uuidString]?.acknowledged = true }
+        try journal.persist()
+    }
+
+    private static func authorized() -> Bool {
+        let status = EKEventStore.authorizationStatus(for: .reminder)
+        if #available(iOS 17, *) { return status == .fullAccess }
+        return status == .authorized
+    }
+
+    // MainActor can reenter while a list is fetched. Never overlap two actions
+    // that might both pass the last-item check against the same snapshot.
+    private static var actionInProgress = false
+
+    static func performAction(_ command: ReminderAction, for config: PairingConfig,
+                              destination: PairingConfig?,
+                              checkConsent: @MainActor () throws -> Void) async throws -> String {
+        guard !actionInProgress else { throw SchoolworkClientError.invalidResponse("Action in progress") }
+        actionInProgress = true
+        defer { actionInProgress = false }
+        try checkConsent()
+        let key = command.opId.uuidString
+        let identity = [command.kind, command.calendarId, command.externalId, command.version,
+                        command.destinationCalendarId ?? ""]
+        var journal = try ActionJournal(config)
+        if let old = journal.entries[key] {
+            guard old.identity == identity else {
+                throw SchoolworkClientError.invalidResponse("Action changed")
+            }
+            return old.outcome
+        }
+        // An interruption at any point before verified readback is terminal.
+        journal.entries[key] = ActionRecord(identity: identity, outcome: "review", acknowledged: false)
+        try journal.persist()
+        guard config.isValid, config.isTwoWay, config.calendarRecovery == nil,
+              config.boundID == command.calendarId, !command.externalId.isEmpty,
+              authorized() else { return "review" }
+        switch command.kind {
+        case "delete":
+            guard destination == nil, command.destinationCalendarId == nil else { return "review" }
+        case "move":
+            guard let destination, let target = command.destinationCalendarId,
+                  destination.isValid, destination.isTwoWay, destination.calendarRecovery == nil,
+                  destination.sharesReceiver(with: config), destination.boundID == target,
+                  target != command.calendarId else { return "review" }
+            let initial = await EventKitService.shared.fetchReminders(in: destination.listName,
+                calendarId: target, requireWritable: true, fresh: true)
+            guard initial.calendarFound, initial.isWritable,
+                  !initial.items.contains(where: { $0.id == command.externalId }) else { return "review" }
+            try checkConsent()
+        default: return "review"
+        }
+
+        let before = await EventKitService.shared.fetchReminders(in: config.listName,
+            calendarId: command.calendarId, requireWritable: true, fresh: true)
+        let matches = before.items.filter { $0.id == command.externalId }
+        guard before.calendarFound, before.isWritable, before.items.count > 1,
+              matches.count == 1, let row = matches.first, !row.hasRecurrenceRules,
+              row.actionVersion == command.version else { return "review" }
+
+        try checkConsent()
+        try Task.checkCancellation()
+        guard authorized() else { return "review" }
+        let store = EKEventStore()
+        guard let item = store.calendarItem(withIdentifier: command.externalId) as? EKReminder,
+              item.calendarItemIdentifier == command.externalId,
+              item.calendar?.calendarIdentifier == command.calendarId,
+              item.calendar.allowsContentModifications, !item.hasRecurrenceRules,
+              ReminderAction.version(created: item.creationDate, modified: item.lastModifiedDate)
+                == command.version else { return "review" }
+        do {
+            if let target = command.destinationCalendarId {
+                guard let calendar = store.calendars(for: .reminder).first(where: {
+                    $0.calendarIdentifier == target && $0.allowsContentModifications
+                }) else { return "review" }
+                item.calendar = calendar
+                try store.save(item, commit: true)
+            } else {
+                try store.remove(item, commit: true)
+            }
+        } catch { return "review" }
+
+        let after = await EventKitService.shared.fetchReminders(in: config.listName,
+            calendarId: command.calendarId, requireWritable: true, fresh: true)
+        guard authorized(), after.calendarFound, after.isWritable, !after.items.isEmpty,
+              !after.items.contains(where: { $0.id == command.externalId }) else { return "review" }
+        if let destination, let target = command.destinationCalendarId {
+            let finalList = await EventKitService.shared.fetchReminders(in: destination.listName,
+                calendarId: target, requireWritable: true, fresh: true)
+            let matches = finalList.items.filter { $0.id == command.externalId }
+            guard finalList.calendarFound, finalList.isWritable, matches.count == 1,
+                  let created = matches.first?.creationDate,
+                  command.version.hasPrefix(String(created.timeIntervalSinceReferenceDate.bitPattern) + ":")
+            else { return "review" }
+        }
+
+        // Acknowledgements may have changed other entries while suspended.
+        journal = try ActionJournal(config)
+        let outcome = command.kind == "move" ? "moved" : "deleted"
+        guard var record = journal.entries[key], record.identity == identity else { return "review" }
+        record.outcome = outcome
+        guard proofStillValid(record, source: config, connections: [destination].compactMap({ $0 }))
+        else { return "review" }
+        journal.entries[key] = record
+        try journal.persist()
+        return outcome
     }
 
     static func proofs(_ config: PairingConfig, items: [ExtractedReminderItem]) throws -> [UUID: String] {

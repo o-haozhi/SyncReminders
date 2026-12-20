@@ -38,8 +38,55 @@ private struct SyncIssue: LocalizedError {
 public final class SyncManager: ObservableObject {
     public static let shared = SyncManager()
 
-    @Published var fieldReviewEnabled = false
-    @Published private(set) var pairings: [PairingConfig] = []
+    @Published var fieldReviewEnabled = false {
+        didSet { if !fieldReviewEnabled { actionReviewEnabled = false } }
+    }
+    @Published var actionReviewEnabled = false
+    struct UnmatchedActions: Identifiable, Equatable {
+        let id = UUID()
+        let pairing: PairingConfig
+        let operations: Set<UUID>
+    }
+
+    @Published private(set) var unmatchedActions: [String: UnmatchedActions] = [:]
+    @Published private(set) var pairings: [PairingConfig] = [] {
+        didSet {
+            // Invalidate outstanding dialogs across receipt updates. A different
+            // binding or credential needs its own receipt before manual archival.
+            for (name, notice) in unmatchedActions {
+                guard let current = pairings.first(where: { $0.listName == name }) else {
+                    unmatchedActions[name] = nil
+                    continue
+                }
+                var previous = notice.pairing
+                previous.lastSyncDate = current.lastSyncDate
+                previous.lastDeliveryId = current.lastDeliveryId
+                previous.isTwoWay = current.isTwoWay
+                guard previous == current else {
+                    unmatchedActions[name] = nil
+                    continue
+                }
+                if current != notice.pairing {
+                    unmatchedActions[name] = UnmatchedActions(pairing: current, operations: notice.operations)
+                }
+            }
+        }
+    }
+
+    func archiveUnmatched(_ notice: UnmatchedActions) throws {
+        guard !isSyncing, !redeeming else { throw SyncIssue.busy }
+        let config = notice.pairing
+        let name = config.listName
+        try checkCurrent(config)
+        guard unmatchedActions[name] == notice, config.isTwoWay, config.calendarRecovery == nil else {
+            throw SyncIssue.changed
+        }
+        let pending = try ReminderWriteback.actionProofs(config)
+        guard notice.operations.isSubset(of: pending.keys) else { throw SyncIssue.changed }
+        try ReminderWriteback.acknowledgeActions(Array(notice.operations), for: config)
+        unmatchedActions[name] = nil
+        attempts[name] = nil
+    }
     @Published private(set) var pendingOptOuts: Set<String> = []
     @Published private(set) var attempts: [String: ListSyncAttempt] = [:]
     @Published private(set) var authStatus: EventKitAuthStatus = .notDetermined
@@ -376,29 +423,75 @@ public final class SyncManager: ObservableObject {
         try checkCurrent(config)
         attempts[name] = ListSyncAttempt(state: .running, message: "Reading reminders…")
         let review = fieldReviewEnabled && config.isTwoWay && config.calendarRecovery == nil
+        let actions = review && actionReviewEnabled
+        let connections = pairings
+        let checkConsent: @MainActor @Sendable () throws -> Void = {
+            try self.checkCurrent(config)
+            if review && !self.fieldReviewEnabled { throw SyncIssue.changed }
+            if actions && (!self.actionReviewEnabled || self.pairings != connections) { throw SyncIssue.changed }
+        }
         let verifyUpload: @MainActor @Sendable () async throws -> Void = {
             try await self.verifyCalendar(config)
-            if review && !self.fieldReviewEnabled { throw SyncIssue.changed }
+            try checkConsent()
         }
         let snapshot = await eventKit.fetchReminders(in: name, calendarId: calendarID,
                                                        requireWritable: config.isTwoWay, fresh: true)
-        try checkCurrent(config)
+        try checkConsent()
         guard snapshot.calendarFound else { throw SyncIssue.missing }
         if config.isTwoWay && !snapshot.isWritable { throw SyncIssue.readOnly }
         attempts[name] = ListSyncAttempt(state: .running, message: "Sending to PC…")
+        let proofs = actions ? try ReminderWriteback.verifiedActionProofs(config, connections: connections) : [:]
         let first = try await client.sendSync(
             baseURL: url, pairingToken: config.pairingToken, certificate: certificate,
             listName: name, calendarId: calendarID, twoWay: config.isTwoWay, items: snapshot.items,
             createResults: try ReminderWriteback.proofs(config, items: snapshot.items),
-            fieldReview: review, beforeUpload: verifyUpload)
+            fieldReview: review, actionReview: actions, actionResults: proofs, beforeUpload: verifyUpload)
         try await verifyUpload()
 
+        let manual = SyncIssue("Could not verify a delete or move. Check both Reminders and your PC before retrying.")
+        func accept(_ ids: [UUID], unmatched: [UUID], sent: [UUID: String]) throws {
+            let reported = ids + unmatched
+            guard Set(reported).count == reported.count,
+                  reported.allSatisfy({ sent[$0] != nil }) else { throw manual }
+            if !ids.isEmpty { try ReminderWriteback.acknowledgeActions(ids, for: config) }
+            if !reported.isEmpty {
+                var outstanding = unmatchedActions[name]?.operations ?? []
+                outstanding.subtract(ids)
+                outstanding.formUnion(unmatched)
+                unmatchedActions[name] = outstanding.isEmpty ? nil :
+                    UnmatchedActions(pairing: config, operations: outstanding)
+            }
+        }
+        try accept(first.actionConfirmed, unmatched: first.actionUnmatched, sent: proofs)
+        var needsReview = proofs.values.contains("review")
+        var pendingActions = Set(proofs.keys).subtracting(first.actionConfirmed)
+        var destination: PairingConfig?
+        if let command = first.action {
+            let matches = snapshot.items.filter { $0.id == command.externalId }
+            guard actions, proofs[command.opId] == nil, command.calendarId == calendarID,
+                  !command.externalId.isEmpty, !command.version.isEmpty,
+                  matches.count == 1, !matches[0].hasRecurrenceRules,
+                  matches[0].actionVersion == command.version,
+                  !first.edits.contains(where: { $0.externalId == command.externalId }) else { throw manual }
+            switch command.kind {
+            case "delete":
+                guard command.destinationCalendarId == nil else { throw manual }
+            case "move":
+                guard let target = command.destinationCalendarId, !target.isEmpty, target != calendarID else { throw manual }
+                let candidates = connections.filter { $0.boundID == target }
+                guard candidates.count == 1, let other = candidates.first,
+                      other.isTwoWay, other.calendarRecovery == nil, other.isValid,
+                      config.sharesReceiver(with: other) else { throw manual }
+                destination = other
+            default: throw manual
+            }
+        }
         try ReminderWriteback.acknowledge(first.created, for: config)
         var reviews = first.reviews
         var summary = first.summary
         var waiting = 0
         var localConflicts = 0
-        if !first.edits.isEmpty || !first.creates.isEmpty {
+        if first.action != nil || !first.edits.isEmpty || !first.creates.isEmpty {
             let eligible = Set(snapshot.items.filter { !$0.hasRecurrenceRules }.map(\.id))
             guard config.isTwoWay, first.edits.allSatisfy({
                 $0.calendarId == calendarID && eligible.contains($0.externalId)
@@ -407,31 +500,54 @@ public final class SyncManager: ObservableObject {
             var results: [UUID: OperationOutcome] = [:]
             for command in first.creates {
                 await Task.yield()
-                try checkCurrent(config)
-                try ReminderWriteback.create(command, for: config) { try self.checkCurrent(config) }
+                try checkConsent()
+                try ReminderWriteback.create(command, for: config) { try checkConsent() }
             }
             for edit in first.edits {
                 let outcomes = try await ReminderWriteback.apply(edit, fieldsEnabled: review) {
-                    if review && !self.fieldReviewEnabled { throw SyncIssue.changed }
-                    try self.checkCurrent(config)
+                    try checkConsent()
                 }
                 results.merge(outcomes) { _, latest in latest }
                 if outcomes.values.contains(.conflict) { localConflicts += 1 }
             }
-            try checkCurrent(config)
+            try checkConsent()
+            if let command = first.action {
+                if let destination {
+                    try await verifyCalendar(destination)
+                    try checkConsent()
+                }
+                try await verifyUpload()
+                do {
+                    let outcome = try await ReminderWriteback.performAction(command, for: config,
+                        destination: destination, checkConsent: checkConsent)
+                    try checkConsent()
+                    if outcome == "review" { needsReview = true }
+                } catch {
+                    try checkConsent()
+                    throw manual
+                }
+            }
             attempts[name] = ListSyncAttempt(state: .running, message: "Verifying saved edits…")
             let saved = await eventKit.fetchReminders(in: name, calendarId: calendarID,
                                                        requireWritable: true, fresh: true)
-            try checkCurrent(config)
+            try checkConsent()
             guard saved.calendarFound else { throw SyncIssue.missing }
             guard saved.isWritable else { throw SyncIssue.readOnly }
+            let savedProofs = actions ? try ReminderWriteback.verifiedActionProofs(config, connections: connections) : [:]
+            if let command = first.action {
+                guard !saved.items.isEmpty, savedProofs[command.opId] != nil else { throw manual }
+            }
             let acknowledgment = try await client.sendSync(
                 baseURL: url, pairingToken: config.pairingToken, certificate: certificate,
                 listName: name, calendarId: calendarID, twoWay: true, items: saved.items,
                 createResults: try ReminderWriteback.proofs(config, items: saved.items), outcomes: results,
                 fieldReview: review, requiresFields: first.edits.contains { $0.pending.hasFields },
-                beforeUpload: verifyUpload)
+                actionReview: actions, actionResults: savedProofs, beforeUpload: verifyUpload)
             try await verifyUpload()
+            guard acknowledgment.action == nil else { throw manual }
+            try accept(acknowledgment.actionConfirmed, unmatched: acknowledgment.actionUnmatched, sent: savedProofs)
+            pendingActions = Set(savedProofs.keys).subtracting(acknowledgment.actionConfirmed)
+            needsReview = needsReview || savedProofs.values.contains("review")
             try ReminderWriteback.acknowledge(acknowledgment.created, for: config)
             let accepted = Set(acknowledgment.created)
             reviews = max(acknowledgment.reviews, first.creates.filter { !accepted.contains($0.opId) }.count)
@@ -448,7 +564,14 @@ public final class SyncManager: ObservableObject {
         if waiting > 0 { summary.message += " Unconfirmed edits: \(waiting). Check Reminders and retry." }
         if conflicts > 0 { summary.message += " Review \(conflicts) conflicting or missing reminders on your PC." }
         if reviews > 0 { summary.message += " Review \(reviews) unconfirmed creations on your PC." }
-        return ListSyncAttempt(state: reviews > 0 || waiting > 0 || conflicts > 0 ? .attention : .success,
+        if needsReview { summary.message += " Check the delete or move in Reminders and review it on your PC." }
+        if let notice = unmatchedActions[name] {
+            needsReview = true
+            pendingActions.subtract(notice.operations)
+            summary.message += " Your PC could not match \(notice.operations.count) delete or move results. Check this list manually."
+        }
+        if !pendingActions.isEmpty { summary.message += " Unconfirmed deletes or moves: \(pendingActions.count). Retry sync." }
+        return ListSyncAttempt(state: needsReview || !pendingActions.isEmpty || reviews > 0 || waiting > 0 || conflicts > 0 ? .attention : .success,
                                message: summary.message, summary: summary)
     }
 }

@@ -668,6 +668,7 @@ impl DirectPhone {
         let body = json!({"list_name": pair.list_name, "pairing_token": pair.pairing_token});
         let ticket = self.service.ticket(&serde_json::to_vec(&body).unwrap()).unwrap();
         assert_eq!(ticket["create_capable"], true);
+        assert_eq!(ticket.get("action_capable"), self.service.field_review.then_some(&json!(true)));
         assert_eq!(ticket.get("field_capable"), self.service.field_review.then_some(&json!(true)));
         snapshot_packet(pair, rows, two_way, body, ticket)
     }
@@ -821,4 +822,59 @@ fn default_service_does_not_offer_or_accept_field_writeback() {
     body["field_capable"] = json!(true);
     assert_eq!(phone.send(body, 422)["error"], "invalid_field_capability");
     assert!(phone.rows().is_empty());
+}
+
+#[test]
+fn action_negotiation_requires_review_fields_and_unique_snapshot_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = DirectPhone::new(dir.path());
+    let pair = phone.service.pair(LIST).unwrap();
+    let mut body = phone.packet(&pair, &[("a", "A"), ("b", "B")], true);
+    body["field_capable"] = json!(true);
+    body["action_capable"] = json!(true);
+    phone.send(body.clone(), 422);
+    phone.service = phone.service.with_field_review(true);
+    body["action_versions"] = json!({"a":"A9-_.:1"});
+    let op = Uuid::new_v4();
+    for (key, value) in [
+        ("field_capable", json!(false)), ("action_capable", json!(false)),
+        ("action_capable", Value::Null), ("action_versions", json!({"c":"1"})),
+        ("action_versions", json!({"a":""})), ("action_versions", json!({"a":"1 2"})),
+        ("action_versions", json!({"a":"x".repeat(129)})),
+        ("action_results", json!({(op.to_string()):"delete"})),
+        ("action_results", json!({(Uuid::nil().to_string()):"review"})),
+    ] {
+        let mut bad = body.clone();
+        bad[key] = value;
+        phone.send(bad, 422);
+    }
+    let raw = body.to_string();
+    for duplicate in [
+        raw.replace(r#""a":"A9-_.:1""#, r#""a":"1","a":"2""#),
+        format!(r#"{{"action_results":{{"{op}":"review","{op}":"moved"}},{}"#, &raw[1..]),
+    ] {
+        assert!(serde_json::from_str::<SyncRequest>(&duplicate).is_err());
+    }
+    assert!(phone.rows().is_empty());
+    let first = phone.send(body.clone(), 200);
+    assert_eq!(first.get("action"), Some(&Value::Null));
+    assert_eq!(first["action_confirmed"], json!([]));
+    assert_eq!(first["action_unmatched"], json!([]));
+    assert_eq!(phone.send(body.clone(), 200), first);
+    body["action_versions"]["a"] = json!("changed");
+    assert_eq!(phone.send(body, 409)["error"], "delivery_conflict");
+
+    let mut fields = phone.packet(&pair, &[("a", "A"), ("b", "B")], true);
+    fields["field_capable"] = json!(true);
+    let legacy = phone.send(fields.clone(), 200);
+    assert!(legacy.get("action").is_none() && legacy.get("action_confirmed").is_none());
+    fields["action_capable"] = json!(false);
+    fields["action_versions"] = json!({});
+    fields["action_results"] = json!({});
+    assert_eq!(phone.send(fields.clone(), 200), legacy);
+    fields["action_results"] = json!({(op.to_string()):"review"});
+    phone.send(fields.clone(), 422);
+    fields["action_results"] = json!({});
+    fields["action_capable"] = json!(true);
+    assert_eq!(phone.send(fields, 409)["error"], "delivery_conflict");
 }

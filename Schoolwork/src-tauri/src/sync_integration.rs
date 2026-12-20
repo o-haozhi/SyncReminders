@@ -43,6 +43,7 @@ struct Pending {
 }
 
 pub(crate) struct SyncState {
+    field_review: bool,
     configuration_path: PathBuf,
     service: Result<Service, String>,
     control: Mutex<Control>,
@@ -123,12 +124,17 @@ impl SyncState {
             Err(error) => (Configuration::default(), Some(error)),
         };
         Self {
+            field_review,
             configuration_path,
             service: Service::open(folder.join("iphone-pairing"))
                 .map(|service| service.with_field_review(field_review)),
             control: Mutex::new(Control { configuration, configuration_error, listener: None, message: String::new() }),
             pending: Mutex::new(BTreeMap::new()), v3_path, v2_path,
         }
+    }
+
+    pub(crate) fn is_review_profile(&self) -> bool {
+        self.field_review
     }
 
     pub(crate) fn active_sources(&self) -> Result<std::collections::HashSet<Uuid>, String> {
@@ -451,6 +457,9 @@ pub(crate) fn migrate_v2(app: AppHandle) -> Result<schoolwork_core::Snapshot, St
     }
     let mut migrated = Store::open_or_migrate(sync.v3_path.clone(), Some(&sync.v2_path))?;
     let now = local_now();
+    if !sync.is_review_profile() {
+        migrated.disable_field_review();
+    }
     migrated.initialize_pairings(active)?;
     migrated.check_on_launch(now);
     let snapshot = migrated.snapshot(now);

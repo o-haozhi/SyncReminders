@@ -9,6 +9,9 @@ const MAX_ITEMS: usize = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncBatch {
+    pub action_capable: bool,
+    pub action_versions: BTreeMap<String,String>,
+    pub action_results: BTreeMap<Uuid,String>,
     pub field_capable: bool,
     pub create_capable: bool,
     pub create_results: BTreeMap<Uuid, String>,
@@ -78,6 +81,8 @@ pub struct PendingEdits {
 pub(crate) mod creation;
 pub use creation::{CreationView, ReminderCreate};
 mod moves;
+mod actions;
+pub use actions::{RemoteAction, ReminderAction};
 mod conflicts;
 pub use conflicts::{ConflictChoice, FieldConflicts, MissingChoice};
 
@@ -114,6 +119,8 @@ pub struct AppleDetails {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct AppleSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) action: Option<actions::Operation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     arrival: Option<moves::Arrival>,
     pub(super) source_id: Uuid,
@@ -152,6 +159,12 @@ pub struct ReminderEdits {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SyncReceipt {
+    #[serde(skip)]
+    pub action: Option<ReminderAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_confirmed: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_unmatched: Vec<Uuid>,
     #[serde(skip)]
     pub creates: Vec<ReminderCreate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -200,6 +213,10 @@ pub struct SyncStatus {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SyncSourceState {
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    resolved_actions: VecDeque<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    versions: Option<BTreeMap<String,String>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) field_capable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -264,7 +281,7 @@ impl LinkReview {
         // Compare actual rows, since another list's move reconciliation can
         // update this list without advancing its delivery sequence.
         let relevant = |row: &&Assignment| {
-            row.apple.as_ref().is_some_and(|a| a.source_id == self.batch.source_id)
+            row.apple.as_ref().is_some_and(|a| a.source_id == self.batch.source_id || a.action.as_ref().is_some_and(|op| op.view.destination_id == Some(self.batch.source_id)))
                 || self.matches.contains_key(&row.id)
         };
         old.assignments.iter().filter(relevant).eq(next.assignments.iter().filter(relevant))
@@ -312,7 +329,12 @@ impl SyncBatch {
 
     fn validate(&self) -> Result<(), String> {
         if self.items.is_empty() { return Err("empty_list_unverified".into()); }
-        if self.source_id.is_nil() || self.sequence == 0
+        if (self.action_capable && !self.can_edit_fields())
+            || (!self.action_capable && !(self.action_versions.is_empty() && self.action_results.is_empty()))
+            || self.action_versions.len() > MAX_ITEMS || self.action_results.len() > MAX_ITEMS
+            || self.action_versions.iter().any(|(k, v)| !valid_text(k, 256) || !valid_text(v, 128))
+            || self.action_results.iter().any(|(id, v)| id.is_nil() || !matches!(v.as_str(), "deleted" | "moved" | "review"))
+            || self.source_id.is_nil() || self.sequence == 0
             || !valid_text(&self.list_name, 100)
             || self.list_name.trim() != self.list_name
             || self.calendar_id.as_deref().is_some_and(|id| !valid_text(id, 256))
@@ -347,6 +369,9 @@ impl SyncBatch {
             if item.created_at.is_some_and(|time| !record_timestamp(&mut timestamps, time, item.external_id.is_some())) {
                 return Err("ambiguous_identity".into());
             }
+        }
+        if self.action_versions.keys().any(|key| !external_ids.contains(key.as_str())) {
+            return Err("invalid_snapshot".into());
         }
         Ok(())
     }
@@ -414,6 +439,7 @@ impl SyncItem {
 
 pub(super) fn validate_store(data: &Data) -> Result<(), String> {
     data.validate_creations()?;
+    data.validate_actions()?;
     let mut sources = HashSet::new();
     for source in &data.sync_sources {
         let mut delivery_ids = HashSet::new();
@@ -486,7 +512,9 @@ pub(super) fn validate_store(data: &Data) -> Result<(), String> {
 
 impl Store {
     pub fn disable_field_review(&mut self) {
+        self.data.freeze_actions(|_| true);
         for source in &mut self.data.sync_sources {
+            source.versions = None;
             source.field_capable = false;
         }
     }
@@ -537,8 +565,10 @@ impl Store {
         }
         let mut next = self.data.clone();
         next.freeze_creations(id);
+        next.freeze_actions(|source| source == id);
         for source in &mut next.sync_sources {
             if source.status.source_id == id {
+                source.versions = None;
                 source.create_capable = false;
                 source.two_way = false;
                 source.field_capable = false;
@@ -560,6 +590,7 @@ impl Store {
             if !source.revoked && revoked(source.status.source_id) {
                 source.revoked = true;
                 source.departures.clear();
+                source.versions = None;
                 source.create_capable = false;
                 source.two_way = false;
                 source.field_capable = false;
@@ -567,6 +598,7 @@ impl Store {
             }
         }
         for op in &mut self.data.creations { if revoked(op.source) { op.frozen = true; } }
+        changed |= self.data.freeze_actions(&revoked);
         changed |= moves::cancel_revoked(&mut self.data, revoked, |id| {
             self.link_reviews.remove(&id);
         });
@@ -592,6 +624,10 @@ impl Store {
         }
         for apple in self.data.assignments.iter().filter_map(|row| row.apple.as_ref()) {
             if let Some(status) = index.get_mut(&apple.source_id) {
+                if let Some(op) = &apple.action {
+                    if op.view.state == "review" { status.conflict_count += 1; }
+                    else { status.pending_count += 1; }
+                }
                 status.pending_count += usize::from(apple.pending.is_some());
                 status.conflict_count += usize::from(!apple.details.conflicts.is_empty());
                 status.missing_count += usize::from(apple.details.missing_review.is_some());
@@ -636,6 +672,13 @@ impl Store {
         let mut consumed = HashSet::new();
         let incoming_ids: HashMap<_, _> = batch.items.iter().enumerate()
             .filter_map(|(index, item)| Some((item.external_id.as_deref()?, index))).collect();
+        for source in self.data.assignments.iter().filter_map(|r| r.apple.as_ref()) {
+            if source.action.as_ref().is_some_and(|op| op.view.destination_id == Some(batch.source_id)) {
+                if let Some(index) = source.external_id.as_deref().and_then(|id| incoming_ids.get(id)) {
+                    consumed.insert(*index);
+                }
+            }
+        }
         let first_sync = self.sync_source(batch.source_id).is_none();
         let list = batch.list_name.to_lowercase();
         let mut unmatched = BTreeMap::<DateTime<Utc>, Vec<&Assignment>>::new();
@@ -649,7 +692,7 @@ impl Store {
                     matches.insert(row.id, index);
                     consumed.insert(index);
                 } else if let Some(time) = source.created_at {
-                    if source.pending.is_some() {
+                    if source.action.is_some() || source.pending.is_some() {
                         pending_times.insert(time);
                     } else {
                         unmatched.entry(time).or_default().push(row);
@@ -755,6 +798,7 @@ impl Store {
         let mut next = self.data.clone();
         let mut invalidate_startup = Vec::new();
         let mut receipt = SyncReceipt {
+            action: None, action_confirmed: vec![], action_unmatched: vec![],
             creates: vec![], created: vec![], create_reviews: 0,
             edits: Vec::new(), confirmed: Vec::new(),
             ok: true, receipt: Uuid::new_v4(), delivery_id: batch.delivery_id.clone(),
@@ -763,6 +807,7 @@ impl Store {
 
         next.reconcile_creations(batch, &mut receipt, &mut stored_matches, &mut consumed)?;
         next.assignments.retain_mut(|stored| {
+            if stored.apple.as_ref().is_some_and(|a| a.action.is_some()) { return true; }
             let is_this_source = stored.apple.as_ref().is_some_and(|a| a.source_id == batch.source_id);
             let is_legacy = stored.apple.is_none() && stored_matches.contains_key(&stored.id);
             if !is_this_source && !is_legacy {
@@ -901,6 +946,7 @@ impl Store {
             }
 
             let updated_source = AppleSource {
+                action: None,
                 arrival: stored.apple.as_ref().and_then(|a| a.arrival.clone()),
                 source_id: batch.source_id,
                 external_id,
@@ -973,6 +1019,7 @@ impl Store {
                     dismissed: HashSet::new(),
                     reminder_source: None,
                     apple: Some(AppleSource {
+                        action: None,
                         arrival: None,
                         source_id: batch.source_id,
                         external_id: item.external_id.clone(),
@@ -990,9 +1037,12 @@ impl Store {
                 receipt.added += 1;
             }
         }
+        let command = next.reconcile_actions(batch, &mut receipt, approved_revision.is_none());
+        let versions = batch.actions_enabled().then(|| batch.action_versions.clone());
         receipt.conflicts = next.assignments.iter().filter_map(|row| row.apple.as_ref())
             .filter(|a| a.source_id == batch.source_id &&
-                (!a.details.conflicts.is_empty() || a.details.missing_review.is_some()))
+                (!a.details.conflicts.is_empty() || a.details.missing_review.is_some()
+                    || a.action.as_ref().is_some_and(|op| op.view.state == "review")))
             .count();
         let status = SyncStatus {
             create_count: 0, create_review_count: 0, calendar_bound: false, two_way: false, pending_count: 0, conflict_count: 0, missing_count: 0,
@@ -1001,6 +1051,7 @@ impl Store {
         };
         let delivery = Delivery { sequence: batch.sequence, digest: batch.digest.clone(), receipt: receipt.clone() };
         if let Some(source) = next.sync_sources.iter_mut().find(|source| source.status.source_id == batch.source_id) {
+            source.versions = versions;
             source.create_capable = batch.can_create();
             source.field_capable = batch.can_edit_fields();
             source.revoked = false;
@@ -1014,6 +1065,7 @@ impl Store {
             source.deliveries.push_back(delivery);
         } else {
             next.sync_sources.push(SyncSourceState {
+                resolved_actions: Default::default(), versions,
                 field_capable: batch.can_edit_fields(), create_capable: batch.can_create(), revoked: false, departures: Vec::new(),
                 status,
                 calendar_id: batch.calendar_id.clone(),
@@ -1022,6 +1074,7 @@ impl Store {
                 deliveries: VecDeque::from([delivery]),
             });
         }
+        receipt.action = command;
         moves::reconcile(&self.data, &self.active_pairings, &mut next, batch, now, &mut invalidate_startup);
         next.organizer.apply_apple_list(batch.source_id, &batch.list_name)?;
         // A desktop link approval commits a held snapshot after the phone request

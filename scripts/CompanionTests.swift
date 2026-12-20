@@ -32,11 +32,13 @@ struct EKAlarm {
     let relativeOffset = 0
 }
 struct TestCalendar {
-    let calendarIdentifier = "a"
+    var calendarIdentifier = "a"
     let allowsContentModifications = true
 }
 final class EKReminder {
     init(eventStore: EKEventStore? = nil) {}
+    var creationDate: Date? = Date(timeIntervalSinceReferenceDate: 1)
+    var lastModifiedDate: Date? = Date(timeIntervalSinceReferenceDate: 2)
     let calendarItemIdentifier = UUID().uuidString
     var calendar: TestCalendar! = TestCalendar()
     var priority = 0
@@ -59,7 +61,14 @@ final class EKEventStore {
     static var padSavedTitle = false
     static var created: [String: EKReminder] = [:]
     static var loseReadback = false
-    func calendars(for entity: Entity) -> [TestCalendar] { [TestCalendar()] }
+    func calendars(for entity: Entity) -> [TestCalendar] { [TestCalendar(), TestCalendar(calendarIdentifier: "b")] }
+    static var actionFixture = false
+    static var removals = 0
+    func remove(_ item: EKReminder, commit: Bool) throws {
+        precondition(commit && Self.actionFixture)
+        Self.removals += 1
+        Self.created[item.calendarItemIdentifier] = nil
+    }
     func calendarItem(withIdentifier id: String) -> AnyObject? {
         id == "same-id" ? Self.item : (Self.loseReadback ? nil : Self.created[id])
     }
@@ -87,11 +96,21 @@ final class EventKitService {
     func fetchReminders(in name: String, calendarId: String, requireWritable: Bool, fresh: Bool)
         async -> (calendarFound: Bool, isWritable: Bool, items: [ExtractedReminderItem]) {
         precondition(fresh && (calendarId == "a" || calendarId == "b" || calendarId == "original"))
+        if EKEventStore.actionFixture {
+            let rows = EKEventStore.created.values.filter { $0.calendar.calendarIdentifier == calendarId }
+            return (true, true, rows.map { record in
+                ExtractedReminderItem(id: record.calendarItemIdentifier, title: "", listName: name,
+                    creationDate: record.creationDate, dueDateComponents: nil, isCompleted: false,
+                    completionDate: nil, priority: 0, isFlagged: false, notes: "", tags: [], subtaskTitles: [],
+                    hasRecurrenceRules: record.hasRecurrenceRules, recurrenceRuleDescription: nil,
+                    actionVersion: ReminderAction.version(created: record.creationDate, modified: record.lastModifiedDate))
+            })
+        }
         let reminder = EKEventStore.item
         let item = ExtractedReminderItem(id: "same-id", title: reminder.title!, listName: name,
             creationDate: nil, dueDateComponents: nil, isCompleted: false, completionDate: nil,
             priority: reminder.priority, isFlagged: false, notes: reminder.notes ?? "", tags: [], subtaskTitles: [],
-            hasRecurrenceRules: reminder.hasRecurrenceRules, recurrenceRuleDescription: nil)
+            hasRecurrenceRules: reminder.hasRecurrenceRules, recurrenceRuleDescription: nil, actionVersion: "1:2")
         let created = EKEventStore.created.values.map { record in
             ExtractedReminderItem(id: record.calendarItemIdentifier, title: record.title!, listName: name,
                 creationDate: nil, dueDateComponents: record.dueDateComponents,
@@ -108,6 +127,9 @@ final class SchoolworkClient {
     var calls: [String] = []
     var failure: SchoolworkClientError?
     var pending: ReminderEdits?
+    var nextAction: ReminderAction?
+    var unmatched: [UUID]?
+    var actionUploads: [[UUID: String]] = []
     var nextCreate: ReminderCreate?
     var receivedProofs: [[UUID: String]] = []
     var interrupt = false
@@ -123,8 +145,9 @@ final class SchoolworkClient {
     func sendSync(baseURL: URL, pairingToken: String, certificate: Data, listName: String,
                   calendarId: String, twoWay: Bool, items: [ExtractedReminderItem],
                   createResults: [UUID: String] = [:], outcomes: [UUID: OperationOutcome] = [:],
-                  fieldReview: Bool = false, requiresFields: Bool = false, beforeUpload: () async throws -> Void)
-        async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID], creates: [ReminderCreate], created: [UUID], reviews: Int) {
+                  fieldReview: Bool = false, requiresFields: Bool = false,
+                  actionReview: Bool = false, actionResults: [UUID: String] = [:], beforeUpload: () async throws -> Void)
+        async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID], creates: [ReminderCreate], created: [UUID], reviews: Int, action: ReminderAction?, actionConfirmed: [UUID], actionUnmatched: [UUID]) {
         try await beforeUpload()
         let tokenLetter = calendarId == "original" ? "a" : calendarId
         precondition(pairingToken == String(repeating: tokenLetter, count: 64))
@@ -138,18 +161,30 @@ final class SchoolworkClient {
         }
         let summary = SyncResultSummary(ok: true, deliveryId: UUID().uuidString, calendarId: calendarId,
                                         added: 0, updated: 0, unchanged: items.count, deleted: 0)
+        precondition(!actionReview || (fieldReview && twoWay))
+        if let command = nextAction {
+            nextAction = nil
+            return (summary, [], [], [], [], 0, command, [], [])
+        }
+        if !actionResults.isEmpty {
+            precondition(actionReview)
+            actionUploads.append(actionResults)
+            if interrupt { throw SchoolworkClientError.connectionFailed }
+            if let unmatched { return (summary, [], [], [], [], 0, nil, [], unmatched) }
+            return (summary, [], [], [], [], 0, nil, Array(actionResults.keys), [])
+        }
         if let command = nextCreate {
             nextCreate = nil
-            return (summary, [], [], [command], [], 0)
+            return (summary, [], [], [command], [], 0, nil, [], [])
         }
         if !createResults.isEmpty {
             precondition(createResults.values.allSatisfy { id in items.contains { $0.id == id } })
             receivedProofs.append(createResults)
             if interrupt { throw SchoolworkClientError.connectionFailed }
-            return (summary, [], [], [], Array(createResults.keys), 0)
+            return (summary, [], [], [], Array(createResults.keys), 0, nil, [], [])
         }
-        guard let pending else { return (summary, [], [], [], [], 0) }
-        if outcomes.isEmpty { return (summary, [pending], [], [], [], 0) }
+        guard let pending else { return (summary, [], [], [], [], 0, nil, [], []) }
+        if outcomes.isEmpty { return (summary, [pending], [], [], [], 0, nil, [], []) }
         let id = pending.pending.title!.opId
         precondition(outcomes.count == 1 && outcomes[id] != nil)
         answer = outcomes[id]
@@ -157,7 +192,7 @@ final class SchoolworkClient {
             precondition(items.first?.title == "PC")
             throw SchoolworkClientError.connectionFailed
         }
-        return (summary, [], answer == .conflict ? [] : [id], [], [], 0)
+        return (summary, [], answer == .conflict ? [] : [id], [], [], 0, nil, [], [])
     }
 }
 
@@ -262,6 +297,80 @@ struct CompanionTests {
         let retry = try await ReminderWriteback.apply(edit, checkConsent: {})
         precondition(retry[id] == .alreadyApplied && EKEventStore.saves == count + 1)
         precondition(item.title == "\tStudy  physics\n")
+    }
+
+    static func checkActions(_ config: PairingConfig) async throws {
+        let previous = EKEventStore.created
+        EKEventStore.actionFixture = true
+        defer {
+            EKEventStore.actionFixture = false
+            EKEventStore.created = previous
+        }
+        let item = EKReminder()
+        let spare = EKReminder()
+        let version = ReminderAction.version(created: item.creationDate, modified: item.lastModifiedDate)!
+        precondition(ReminderAction.version(created: item.creationDate, modified: nil) == nil)
+        EKEventStore.created = [item.calendarItemIdentifier: item]
+        var target = config
+        target.calendarId = "b"
+        target.listName = "Home"
+        target.pairingToken = String(repeating: "b", count: 64)
+        func command(_ kind: String) -> ReminderAction {
+            ReminderAction(opId: UUID(), kind: kind, calendarId: "a", externalId: item.calendarItemIdentifier,
+                           version: version, destinationCalendarId: kind == "move" ? "b" : nil)
+        }
+        let last = try await ReminderWriteback.performAction(command("delete"), for: config, destination: nil) {}
+        precondition(last == "review")
+        EKEventStore.created[spare.calendarItemIdentifier] = spare
+        let modified = item.lastModifiedDate
+        item.lastModifiedDate = Date(timeIntervalSinceReferenceDate: 3)
+        let stale = try await ReminderWriteback.performAction(command("delete"), for: config, destination: nil) {}
+        item.lastModifiedDate = modified
+        precondition(stale == "review")
+        let interrupted = command("delete")
+        var checks = 0
+        await reject {
+            _ = try await ReminderWriteback.performAction(interrupted, for: config, destination: nil) {
+                checks += 1
+                if checks == 2 { throw KeychainError.invalidRecord }
+            }
+        }
+        let retry = try await ReminderWriteback.performAction(interrupted, for: config, destination: nil) {}
+        precondition(retry == "review" && EKEventStore.removals == 0)
+        let move = command("move")
+        let saves = EKEventStore.saves
+        var other = target
+        other.port += 1
+        let refused = try await ReminderWriteback.performAction(command("move"), for: config, destination: other) {}
+        precondition(refused == "review" && EKEventStore.saves == saves)
+        let moved = try await ReminderWriteback.performAction(move, for: config, destination: target) {}
+        precondition(moved == "moved" && item.calendar.calendarIdentifier == "b")
+        let confirmed = try ReminderWriteback.verifiedActionProofs(config, connections: [config, target])
+        precondition(confirmed[move.opId] == "moved")
+        item.calendar = TestCalendar()
+        let changed = try ReminderWriteback.verifiedActionProofs(config, connections: [config, target])
+        precondition(changed[move.opId] == "review")
+        item.calendar = TestCalendar(calendarIdentifier: "b")
+        let restored = try ReminderWriteback.verifiedActionProofs(config, connections: [config, target])
+        precondition(restored[move.opId] == "review")
+        item.calendar = TestCalendar()
+        _ = try await ReminderWriteback.performAction(move, for: config, destination: target) {}
+        precondition(EKEventStore.saves == saves + 1)
+        let deletion = command("delete")
+        let result = try await ReminderWriteback.performAction(deletion, for: config, destination: nil) {}
+        let proofs = try ReminderWriteback.actionProofs(config)
+        let unrelated = try ReminderWriteback.actionProofs(target)
+        precondition(result == "deleted" && proofs[deletion.opId] == result && proofs[move.opId] == "review")
+        precondition(unrelated.isEmpty && proofs[interrupted.opId] == "review")
+        let removed = try ReminderWriteback.verifiedActionProofs(config, connections: [config, target])
+        precondition(removed[deletion.opId] == "deleted")
+        EKEventStore.created[item.calendarItemIdentifier] = item
+        let reappeared = try ReminderWriteback.verifiedActionProofs(config, connections: [config, target])
+        precondition(reappeared[deletion.opId] == "review")
+        try ReminderWriteback.acknowledgeActions(Array(proofs.keys), for: config)
+        _ = try await ReminderWriteback.performAction(deletion, for: config, destination: nil) {}
+        let remaining = try ReminderWriteback.actionProofs(config)
+        precondition(remaining.isEmpty && EKEventStore.removals == 1)
     }
 
     static func checkCreates(_ config: PairingConfig) async throws {
@@ -450,6 +559,59 @@ struct CompanionTests {
         precondition(EKEventStore.saves == beforeOptOut && EKEventStore.item.notes == nil)
         client.pending = nil
 
+        precondition(!manager.actionReviewEnabled)
+        let deletion = ReminderAction(opId: UUID(), kind: "delete", calendarId: "a",
+                                      externalId: "same-id", version: "1:2", destinationCalendarId: nil)
+        manager.fieldReviewEnabled = true
+        client.nextAction = deletion
+        await manager.triggerSync(only: "School")
+        precondition(manager.attempts["School"]?.state == .failed)
+        manager.actionReviewEnabled = true
+        client.nextAction = deletion
+        client.duringReply = { manager.actionReviewEnabled = false }
+        await manager.triggerSync(only: "School")
+        precondition(manager.attempts["School"]?.state == .failed && client.actionUploads.isEmpty)
+        manager.actionReviewEnabled = true
+        client.nextAction = ReminderAction(opId: UUID(), kind: "move", calendarId: "a",
+            externalId: "same-id", version: "1:2", destinationCalendarId: "b")
+        await manager.triggerSync(only: "School")
+        precondition(manager.attempts["School"]?.state == .failed && client.actionUploads.isEmpty)
+        // A last-item delete must produce a durable manual review, even across a lost reply.
+        client.nextAction = deletion
+        client.interrupt = true
+        await manager.triggerSync(only: "School")
+        precondition(client.actionUploads == [[deletion.opId: "review"]])
+        client.interrupt = false
+        await manager.triggerSync(only: "School")
+        precondition(client.actionUploads.count == 2 && client.actionUploads.first == client.actionUploads.last)
+        precondition(manager.attempts["School"]?.state == .attention && EKEventStore.saves == beforeOptOut)
+        await manager.triggerSync(only: "School")
+        precondition(client.actionUploads.count == 2)
+        let orphan = ReminderAction(opId: UUID(), kind: "delete", calendarId: "a",
+                                    externalId: "same-id", version: "1:2", destinationCalendarId: nil)
+        client.nextAction = orphan
+        client.unmatched = [UUID()]
+        await manager.triggerSync(only: "School")
+        precondition(manager.attempts["School"]?.state == .failed && manager.unmatchedActions.isEmpty)
+        client.unmatched = [orphan.opId]
+        await manager.triggerSync(only: "School")
+        let stale = manager.unmatchedActions["School"]!
+        precondition(stale.operations == [orphan.opId] && manager.attempts["School"]?.state == .attention)
+        await manager.triggerSync(only: "School")
+        do {
+            try manager.archiveUnmatched(stale)
+            preconditionFailure("A stale confirmation must not retire proofs")
+        } catch {}
+        let current = manager.unmatchedActions["School"]!
+        let retained = try ReminderWriteback.actionProofs(current.pairing)
+        precondition(retained[orphan.opId] == "review")
+        try manager.archiveUnmatched(current)
+        let archived = try ReminderWriteback.actionProofs(current.pairing)
+        precondition(archived.isEmpty && manager.unmatchedActions.isEmpty && EKEventStore.saves == beforeOptOut)
+        client.unmatched = nil
+        manager.fieldReviewEnabled = false
+        precondition(!manager.actionReviewEnabled)
+
         // The coordinator must recover a lost upload with the original operation
         // and mapping. No new command is delivered on the second sync.
         let creation = ReminderCreate(opId: UUID(), originId: UUID(), calendarId: "a",
@@ -527,6 +689,7 @@ struct CompanionTests {
         try await checkTitleWriteback()
         try await checkFields()
         try await checkCreates(school)
+        try await checkActions(school)
         print("Companion migration, pairing, isolation, consent, retry, creation, recovery, title, notes and priority checks passed.")
     }
 }

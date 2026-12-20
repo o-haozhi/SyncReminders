@@ -114,8 +114,14 @@ struct SyncRequest {
     #[serde(default)]
     field_capable: bool,
     #[serde(default)]
+    action_capable: bool,
+    #[serde(default, deserialize_with = "unique_map")]
+    action_versions: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "operation_results")]
+    action_results: BTreeMap<Uuid, String>,
+    #[serde(default)]
     create_capable: bool,
-    #[serde(default, deserialize_with = "create_results")]
+    #[serde(default, deserialize_with = "operation_results")]
     create_results: BTreeMap<Uuid, String>,
     #[serde(default)]
     outcomes: Option<std::collections::BTreeMap<Uuid, schoolwork_core::OperationOutcome>>,
@@ -131,24 +137,34 @@ struct SyncRequest {
 }
 
 // Plain map deserialization silently overwrites repeated operation IDs.
-fn create_results<'de, D: serde::Deserializer<'de>>(input: D) -> Result<BTreeMap<Uuid, String>, D::Error> {
-    struct Results;
-    impl<'de> serde::de::Visitor<'de> for Results {
-        type Value = BTreeMap<Uuid, String>;
+fn operation_results<'de, D: serde::Deserializer<'de>>(input: D) -> Result<BTreeMap<Uuid, String>, D::Error> {
+    let results = unique_map::<_, Uuid>(input)?;
+    if results.keys().any(Uuid::is_nil) {
+        return Err(serde::de::Error::custom("invalid operation ID"));
+    }
+    Ok(results)
+}
+
+fn unique_map<'de, D: serde::Deserializer<'de>, K: Deserialize<'de> + Ord>(
+    input: D,
+) -> Result<BTreeMap<K, String>, D::Error> {
+    struct Results<K>(std::marker::PhantomData<K>);
+    impl<'de, K: Deserialize<'de> + Ord> serde::de::Visitor<'de> for Results<K> {
+        type Value = BTreeMap<K, String>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("unique create operations and Apple IDs")
+            f.write_str("a map with unique keys")
         }
         fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut results = BTreeMap::new();
-            while let Some((op, id)) = map.next_entry::<Uuid, String>()? {
-                if results.len() >= 5000 || op.is_nil() || results.insert(op, id).is_some() {
-                    return Err(serde::de::Error::custom("invalid create operations"));
+            while let Some((op, id)) = map.next_entry::<K, String>()? {
+                if results.len() >= 5000 || results.insert(op, id).is_some() {
+                    return Err(serde::de::Error::custom("duplicate key or oversized map"));
                 }
             }
             Ok(results)
         }
     }
-    input.deserialize_map(Results)
+    input.deserialize_map(Results(std::marker::PhantomData))
 }
 
 #[derive(Debug)]
@@ -380,6 +396,7 @@ impl Service {
         *registry = next;
         let mut ticket = serde_json::json!({ "ok": true, "delivery_id": id, "create_capable": true });
         if self.field_review {
+            ticket["action_capable"] = serde_json::json!(true);
             ticket["field_capable"] = serde_json::json!(true);
         }
         Ok(ticket)
@@ -408,6 +425,11 @@ impl Service {
             .ok_or(Reject(409, "expired_or_unknown_ticket"))?;
         if request.count > 5000 {
             return Err(Reject(422, "invalid_count"));
+        }
+        if (request.action_capable && !request.field_capable)
+            || (!request.action_capable && (!request.action_versions.is_empty() || !request.action_results.is_empty()))
+        {
+            return Err(Reject(422, "invalid_action_capability"));
         }
         if request.field_capable && (!self.field_review || !request.two_way || !request.writeback
             || request.calendar_id.as_deref().is_none_or(|id| !valid_identifier(id)))
@@ -465,10 +487,32 @@ impl Service {
                 return Err(Reject(422, "invalid_create_result"));
             }
         }
+        if request.action_capable {
+            let ids: HashSet<_> = items.iter().filter_map(|item| item.external_id.as_deref()).collect();
+            if ids.len() != items.len() || request.action_versions.iter().any(|(id, version)| {
+                !ids.contains(id.as_str()) || !(1..=128).contains(&version.len())
+                    || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            }) {
+                return Err(Reject(422, "invalid_action_version"));
+            }
+            if request.action_results.iter().any(|(id, status)| {
+                !matches!(status.as_str(), "deleted" | "moved" | "review")
+                    || request.create_results.contains_key(id)
+                    || request.outcomes.as_ref().is_some_and(|results| results.contains_key(id))
+            }) {
+                return Err(Reject(422, "invalid_action_result"));
+            }
+            fingerprint_hasher.update(b"\0actions-v1\0");
+            fingerprint_hasher.update(serde_json::to_vec(&(&request.action_versions, &request.action_results))
+                .map_err(|_| Reject(422, "invalid_action_result"))?);
+        }
         let fingerprint: String = fingerprint_hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         let result = handle(SyncBatch {
             writeback: request.writeback,
             field_capable: request.field_capable,
+            action_capable: request.action_capable,
+            action_versions: request.action_versions,
+            action_results: request.action_results,
             create_capable: request.create_capable,
             create_results: request.create_results,
             outcomes: request.outcomes,
@@ -488,6 +532,9 @@ impl Service {
             "stale_delivery" => Reject(409, "stale_delivery"),
             "ambiguous_identity" => Reject(409, "ambiguous_identity"),
             "invalid_create_result" => Reject(422, "invalid_create_result"),
+            "invalid_action_result" => Reject(422, "invalid_action_result"),
+            "invalid_action_version" => Reject(422, "invalid_action_version"),
+            "invalid_action_capability" => Reject(422, "invalid_action_capability"),
             "invalid_snapshot" => Reject(422, "invalid_snapshot"),
             _ => Reject(503, "assignment_store_unavailable"),
         })?;
@@ -507,6 +554,11 @@ impl Service {
             response["creates"] = serde_json::json!(result.creates);
             response["created"] = serde_json::json!(result.created);
             response["create_reviews"] = serde_json::json!(result.create_reviews);
+        }
+        if request.action_capable {
+            response["action"] = serde_json::json!(result.action);
+            response["action_confirmed"] = serde_json::json!(result.action_confirmed);
+            response["action_unmatched"] = serde_json::json!(result.action_unmatched);
         }
         Ok(response)
     }

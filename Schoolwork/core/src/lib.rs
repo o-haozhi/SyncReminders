@@ -14,7 +14,7 @@ use recurrence::RepeatState;
 mod reminders_import;
 pub use reminders_import::{ImportChoice, ImportPreview};
 mod sync;
-pub use sync::{ReminderCreate, CreationView, ConflictChoice, MissingChoice, OperationOutcome, AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
+pub use sync::{RemoteAction, ReminderAction, ReminderCreate, CreationView, ConflictChoice, MissingChoice, OperationOutcome, AppleDetails, LinkCandidate, LinkPreview, SyncBatch, SyncItem, SyncReceipt, SyncStatus};
 mod organizer;
 pub use organizer::{
     AssignmentExtra, EarlyAlert, EarlyUnit, EditScope, OrganizationGroup, OrganizationList, OrganizationSection,
@@ -176,6 +176,9 @@ pub enum Status {
 
 impl Assignment {
     fn ensure_not_revoked(&self, sources: &[sync::SyncSourceState]) -> Result<(), String> {
+        if self.apple.as_ref().is_some_and(|a| a.action.is_some()) {
+            return Err("Resolve the pending iPhone action first.".into());
+        }
         if self.apple.as_ref().is_some_and(|apple| sources.iter()
             .any(|s| s.status.source_id == apple.source_id && s.revoked))
         {
@@ -191,7 +194,7 @@ impl Assignment {
         details.revoked = list.is_some_and(|s| s.revoked);
         details.suspended = list.is_none();
         let is_two_way = list.is_some_and(|s| !s.revoked && s.two_way && s.calendar_id.is_some());
-        let editable = is_two_way && source.external_id.is_some() && !details.recurring && details.missing_review.is_none();
+        let editable = source.action.is_none() && is_two_way && source.external_id.is_some() && !details.recurring && details.missing_review.is_none();
         details.source_id = Some(source.source_id);
         details.editable = editable;
         details.field_editable = editable && list.is_some_and(|s| s.field_capable);
@@ -320,6 +323,9 @@ pub fn local_now() -> NaiveDateTime {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssignmentView {
+    pub action_eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_action: Option<sync::RemoteAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     creation: Option<CreationView>,
     created_on_pc: bool,
@@ -352,6 +358,10 @@ pub struct Notice {
 
 #[derive(Serialize)]
 pub struct Snapshot {
+    #[serde(rename = "actionRevision")]
+    pub action_revision: Uuid,
+    #[serde(rename = "actionListIds")]
+    pub action_list_ids: Vec<Uuid>,
     #[serde(rename = "createListIds")]
     pub create_list_ids: Vec<Uuid>,
     today: NaiveDate,
@@ -478,18 +488,21 @@ impl Store {
                 status: item.status(now),
             })
         }).collect();
+        let actions = self.action_index();
         let creations = self.creation_index();
         let assignments = ordered.into_iter().map(|item| {
             let apple = item.apple_view(if self.pairing_error.is_none() { &self.data.sync_sources } else { &[] });
             let (creation, created_on_pc, extra) = self.creation_view(item, creations.get(&item.id).copied());
             AssignmentView {
+                action_eligible: actions.eligible.contains(&item.id),
+                remote_action: item.apple.as_ref().and_then(|a| a.action.as_ref().map(|op| op.view.clone())),
                 creation, created_on_pc,
                 id: item.id, details: item.details.clone(), status: item.status(now),
                 apple,
                 extra,
             }
         }).collect();
-        Snapshot { create_list_ids: self.create_list_ids(), today: now.date(), assignments, notices, organizer: self.data.organizer.clone() }
+        Snapshot { action_revision: self.revision, action_list_ids: actions.lists, create_list_ids: self.create_list_ids(), today: now.date(), assignments, notices, organizer: self.data.organizer.clone() }
     }
 
     pub fn has_due(&self, now: NaiveDateTime) -> bool {
@@ -784,6 +797,7 @@ impl Store {
 
     fn commit(&mut self, next: Data) -> Result<(), String> {
         next.validate_creations()?;
+        next.validate_actions()?;
         self.write(&next).map_err(|error| format!("Could not save assignments. {error}"))?;
         self.link_reviews.retain(|_, review| review.unchanged(&self.data, &next));
         self.data = next;

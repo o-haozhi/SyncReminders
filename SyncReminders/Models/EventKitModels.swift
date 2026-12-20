@@ -30,6 +30,7 @@ public struct ExtractedReminderItem: Identifiable, Hashable, Codable, Sendable {
     public let id: String // EKReminder.calendarItemIdentifier
     public let title: String
     public let listName: String
+    public let actionVersion: String?
     public let creationDate: Date?
     public let startDateComponents: DateComponents?
     public let dueDateComponents: DateComponents?
@@ -58,11 +59,13 @@ public struct ExtractedReminderItem: Identifiable, Hashable, Codable, Sendable {
         tags: [String],
         subtaskTitles: [String],
         hasRecurrenceRules: Bool,
-        recurrenceRuleDescription: String?
+        recurrenceRuleDescription: String?,
+        actionVersion: String? = nil
     ) {
         self.id = id
         self.title = title
         self.listName = listName
+        self.actionVersion = actionVersion
         self.creationDate = creationDate
         self.startDateComponents = startDateComponents
         self.dueDateComponents = dueDateComponents
@@ -194,6 +197,7 @@ struct ReminderEdits: Decodable, Sendable {
 }
 
 struct SyncTicket: Decodable {
+    let action_capable: Bool?
     let create_capable: Bool?
     let field_capable: Bool?
 
@@ -217,5 +221,20 @@ public struct SchoolworkExportPayload: Sendable {
         self.listName = listName
         self.count = count
         self.exportText = exportText
+    }
+}
+
+struct ReminderAction: Decodable, Sendable {
+    let opId: UUID
+    let kind: String
+    let calendarId: String
+    let externalId: String
+    let version: String
+    let destinationCalendarId: String?
+
+    static func version(created: Date?, modified: Date?) -> String? {
+        guard let created, let modified else { return nil }
+        return String(created.timeIntervalSinceReferenceDate.bitPattern) + ":"
+            + String(modified.timeIntervalSinceReferenceDate.bitPattern)
     }
 }

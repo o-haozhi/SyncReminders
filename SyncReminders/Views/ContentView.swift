@@ -37,8 +37,10 @@ public struct ContentView: View {
                 Section {
                     Toggle("Review notes and priority", isOn: $manager.fieldReviewEnabled)
                         .disabled(manager.isSyncing && !manager.fieldReviewEnabled)
+                    Toggle("Review Apple deletes and moves", isOn: $manager.actionReviewEnabled)
+                        .disabled(!manager.fieldReviewEnabled || (manager.isSyncing && !manager.actionReviewEnabled))
                 } footer: {
-                    Text("Synthetic lists only. During this app session, compatible test PCs can change notes and priority on all two-way lists when you sync.")
+                    Text("Synthetic lists only. During this app session, compatible test PCs can change notes and priority on all two-way lists when you sync. Enabling deletes and moves also lets the PC delete reminders or move them between two-way lists during sync.")
                 }
             }
             .listStyle(.insetGrouped)
@@ -137,6 +139,7 @@ private struct PairedListSection: View {
     @State private var verifying: Verification?
     @State private var replacing = false
     @State private var removing = false
+    @State private var archiving: SyncManager.UnmatchedActions?
     @State private var changingMode = false
     @State private var failure: String?
 
@@ -170,6 +173,23 @@ private struct PairedListSection: View {
             }
             .padding(.vertical, 4)
             consent
+            if let notice = manager.unmatchedActions[config.listName] {
+                Label("Check \(notice.operations.count) unmatched delete or move results in Reminders and on your PC.",
+                      systemImage: "exclamationmark.triangle")
+                Button("Archive Unmatched Results…") { archiving = notice }
+                    .disabled(busy || !config.isTwoWay)
+                    .alert(item: $archiving) { captured in
+                        Alert(title: Text("Have you checked \(captured.pairing.listName)?"),
+                              message: Text("Compare this list and any move destinations with your PC. Archiving stops sending these \(captured.operations.count) unmatched results. It won’t change reminders or repeat an action."),
+                              primaryButton: .destructive(Text("I Checked, Archive Results")) {
+                                  do {
+                                      try manager.archiveUnmatched(captured)
+                                      failure = nil
+                                  } catch { failure = error.localizedDescription }
+                              },
+                              secondaryButton: .cancel())
+                    }
+            }
             if manager.pendingOptOuts.contains(config.listName) {
                 Label("Two-way sync is off for this session. The change hasn’t been saved. Unlock your phone and pull down to retry before closing the app.", systemImage: "exclamationmark.triangle")
                     .foregroundColor(.red)

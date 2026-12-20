@@ -153,6 +153,18 @@ $env:SCHOOLWORK_FIELD_REVIEW = "1"
 
 New Windows drafts still send only the title, deadline and completion. Wait for confirmation before testing notes and priority. Rich formatting, native flags, tags, attachments and subtask relationships remain unverified.
 
+### Review Apple deletes and moves on disposable lists
+
+**These controls can permanently change Apple Reminders.** Only use disposable reminders. Keep your everyday profile and pairing separate. Ordinary Windows profiles have neither capability.
+
+1. Start the [Windows test profile](#review-notes-and-priority-on-a-test-list) and use the matching iPhone app. Pair two distinct writable lists to that PC. Keep an unrelated reminder in each list throughout the test. Give the source at least one additional non-recurring reminder.
+2. Turn on **Two-Way Sync (Beta)** for both lists. Enable **Review notes and priority** and **Review Apple deletes and moves** for this session. Tap **Sync This List** for each list. The session switches reset when the app restarts. Confirm the list and reminder names on Windows before acting.
+3. Choose **Delete from Apple Reminders** to request removal on the phone. Select **Keep a separate PC-only copy** to retain the Windows record after confirmed deletion. **Delete from PC** only removes the Windows row, which can return on the next sync. Disconnecting a list leaves Apple Reminders alone.
+4. To move a reminder, choose **Move in Apple Reminders**, select the destination and check both names before confirming. The companion attempts a direct list change. After a verified move, the original Windows row retains its class and alerts.
+5. While queued, choose **Cancel queued action** to withdraw the request. Otherwise sync the source on iPhone, then the destination for a move. Check Apple Reminders and Windows. Each involved list can have one outstanding delete or move. Unverified identifiers or timestamps, recurrence, pending edits, conflicts and the last reminder in a list can prevent an action.
+6. If an acknowledgment is interrupted, sync the source again. Check both apps before choosing **Review manually**. This stops Windows waiting for a result. It cannot cancel an action already sent to iPhone. **Keep PC-only copy** and **Discard PC copy** resolve the Windows record only. If the companion offers **Archive Unmatched Results**, first compare the source and any destinations with Windows. Archiving ends retries for those results and keeps protection against replay.
+7. Finish outstanding decisions, turn off both review switches, quit Schoolwork from the tray and close the review PowerShell window before returning to your normal profile.
+
 ### Add a reminder from Windows
 
 1. Back up the Windows profile and update Windows first. Install the matching companion over the existing app. In the companion, enable **Two-Way Sync (Beta)** on a writable list containing at least one reminder. Tap **Sync Now** to let Windows know the list supports creation.
@@ -185,7 +197,7 @@ On iPhone, open the list’s menu and choose **Remove Pairing** to forget only t
 
 ## Windows and companion regression checks
 
-On Windows, build the standalone release as described above and quit Schoolwork from the tray. Run `node scripts/test_windows_sync.mjs` from the repository root with Node.js 22.4 or later and WebView2 installed. The test launches the release with an isolated temporary profile, checks the tray and visible window, and sends synthetic reminders to a loopback HTTPS receiver. It checks pairing, moves in both orders, settings after re-pairing, a title-only save in an open editor, pending edits, creation through Quick Add and the full editor, lost confirmations, manual recovery, list-specific revocation and replacement, gated notes and priority changes, independent conflicts, older clients and the two supported window sizes. It never connects to your phone.
+On Windows, build the standalone release as described above and quit Schoolwork from the tray. Run `node scripts/test_windows_sync.mjs` from the repository root with Node.js 22.4 or later and WebView2 installed. The test launches the release with an isolated temporary profile, checks the tray and visible window, and sends synthetic reminders to a loopback HTTPS receiver. It checks pairing, moves in both orders, settings after re-pairing, a title-only save in an open editor, pending edits, creation through Quick Add and the full editor, lost confirmations, manual recovery, list-specific revocation and replacement, gated notes and priority changes, independent conflicts, confirmed Apple deletes and moves, delayed results, older clients and the two supported window sizes. It never connects to your phone.
 
 From the repository root run `python3 scripts/test_companion.py -v` (Windows with Python installed can use `py -3 scripts/test_companion.py -v`). This checks the temporary project copy and simulates an xtool build failure. With `swiftc` on PATH it also runs the Swift pairing, coordinator and writeback logic with simulated storage, calendars and network responses. Without a compiler that check reports a skip.
 

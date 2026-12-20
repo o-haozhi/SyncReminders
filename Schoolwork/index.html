@@ -152,6 +152,22 @@
     </div>
 
     <!-- DIALOGS -->
+    <dialog id="remote-dialog" aria-labelledby="remote-heading" aria-describedby="remote-description">
+      <form id="remote-form">
+        <h2 id="remote-heading"></h2>
+        <p id="remote-description"></p>
+        <label id="remote-list">Destination in Apple Reminders
+          <select id="remote-destination"></select>
+        </label>
+        <p id="remote-target" role="status"></p>
+        <label id="remote-option" class="check-field"><input type="checkbox" id="remote-copy"> Keep a separate PC-only copy</label>
+        <p id="remote-error" class="error" role="alert" hidden></p>
+        <footer class="dialog-actions">
+          <button type="button" class="button" id="remote-close" autofocus>Cancel</button>
+          <button type="submit" class="button danger" id="remote-confirm"></button>
+        </footer>
+      </form>
+    </dialog>
     <dialog id="creation-dialog" aria-labelledby="creation-heading">
       <form method="dialog">
         <h2 id="creation-heading">Create another reminder?</h2>

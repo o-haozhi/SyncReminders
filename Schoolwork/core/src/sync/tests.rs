@@ -19,6 +19,7 @@ fn item(title: &str, seconds: i64) -> SyncItem {
 
 fn batch(source_id: Uuid, list_name: &str, sequence: u64, items: Vec<SyncItem>) -> SyncBatch {
     SyncBatch {
+        action_capable: false, action_versions: Default::default(), action_results: Default::default(),
         field_capable: false, create_capable: false, create_results: Default::default(),
         writeback: false,
         outcomes: None,
@@ -2192,4 +2193,308 @@ fn field_review_approval_and_missing_copy_never_issue_or_drop_a_local_edit() {
     assert!(row.apple.is_none());
     assert_eq!(row.extra.notes, "  PC note\n");
     assert_eq!(row.extra.priority, crate::Priority::Medium);
+}
+
+mod remote_actions {
+    use super::*;
+
+    fn snapshot(source: Uuid, sequence: u64, include: bool) -> SyncBatch {
+        let mut anchor = item("Anchor", if source.as_u128() == 1 { 1 } else { 2 });
+        anchor.external_id = Some(source.to_string());
+        let mut items = vec![anchor];
+        if include {
+            let mut event = item("Test", 0);
+            event.external_id = Some("test-id".into());
+            items.push(event);
+        }
+        let mut b = writeback_snapshot(source, sequence, items);
+        b.calendar_id = Some(source.to_string());
+        b.field_capable = true;
+        b.action_capable = true;
+        if include {
+            b.action_versions.insert("test-id".into(), "version".into());
+        }
+        b
+    }
+
+    fn setup() -> (tempfile::TempDir, Store, Uuid, Uuid, Uuid) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("data")).unwrap();
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        store.apply_sync(snapshot(a, 1, true), now()).unwrap();
+        store.apply_sync(snapshot(b, 1, false), now()).unwrap();
+        let mut draft = store.data.assignments[1].details.clone();
+        let id = store.data.assignments[1].id;
+        draft.course = "Physics".into();
+        store.save(Some(id), draft, now()).unwrap();
+        let view = serde_json::to_value(store.snapshot(now())).unwrap();
+        assert_eq!(view["actionRevision"], json!(store.revision));
+        assert_eq!(view["actionListIds"], json!([a, b]));
+        (dir, store, a, b, id)
+    }
+
+    #[test]
+    fn delete_once_and_require_explicit_proof_after_loss() {
+        for keep in [false, true] {
+            let (dir, mut s, a, _, id) = setup();
+            s.queue_remote_action(id, s.revision, "delete", None, keep)
+                .unwrap();
+            assert_eq!(s.sync_status()[0].pending_count, 1);
+            assert!(s.set_submitted(id, true).is_err());
+            assert!(s.delete(id).is_err());
+            let op = s
+                .apply_sync(snapshot(a, 2, true), now())
+                .unwrap()
+                .action
+                .unwrap();
+            let mut s = Store::open(dir.path().join("data")).unwrap();
+            assert!(s
+                .apply_sync(snapshot(a, 2, true), now())
+                .unwrap()
+                .action
+                .is_none());
+            assert!(s
+                .apply_sync(snapshot(a, 3, false), now())
+                .unwrap()
+                .action
+                .is_none());
+            assert!(s
+                .data
+                .assignments
+                .iter()
+                .any(|r| r.id == id && r.alerts_paused()));
+            for seq in [4, 5] {
+                let mut proof = snapshot(a, seq, false);
+                proof.action_results.insert(op.op_id, "deleted".into());
+                assert_eq!(
+                    s.apply_sync(proof, now()).unwrap().action_confirmed,
+                    vec![op.op_id]
+                );
+                assert_eq!(
+                    s.data
+                        .assignments
+                        .iter()
+                        .any(|r| r.id == id && r.apple.is_none()),
+                    keep
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn move_preserves_original_row_in_both_orders() {
+        for destination_first in [false, true] {
+            let (dir, mut s, a, b, id) = setup();
+            s.queue_remote_action(id, s.revision, "move", Some(b), false)
+                .unwrap();
+            let op = s
+                .apply_sync(snapshot(a, 2, true), now())
+                .unwrap()
+                .action
+                .unwrap();
+            let mut proof = snapshot(a, 3, false);
+            proof.action_results.insert(op.op_id, "moved".into());
+            let destination = snapshot(b, 2, true);
+            let (first, last) = if destination_first {
+                (destination, proof)
+            } else {
+                (proof, destination)
+            };
+            s.apply_sync(first, now()).unwrap();
+            let mut s = Store::open(dir.path().join("data")).unwrap();
+            s.apply_sync(last, now()).unwrap();
+            assert_eq!(s.data.assignments.len(), 3);
+            let row = s.data.assignments.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(row.details.course, "Physics");
+            assert_eq!(row.apple.as_ref().unwrap().source_id, b);
+            assert!(!row.alerts_paused());
+        }
+    }
+
+    #[test]
+    fn stale_cancel_and_review() {
+        for case in 0..5 {
+            let (_dir, mut s, a, b, id) = setup();
+            assert!(s
+                .queue_remote_action(id, Uuid::nil(), "delete", None, false)
+                .is_err());
+            s.queue_remote_action(id, s.revision, "move", Some(b), false)
+                .unwrap();
+            let op = s
+                .snapshot(now())
+                .assignments
+                .iter()
+                .find_map(|r| r.remote_action.clone())
+                .unwrap();
+            s.resolve_remote_action(id, op.op_id, "cancel").unwrap();
+            s.queue_remote_action(id, s.revision, "move", Some(b), false)
+                .unwrap();
+            let mut change = snapshot(a, 2, true);
+            match case {
+                0 => change.items[1].title = "Changed".into(),
+                1 => {
+                    change.items[1].external_id = Some("new".into());
+                    change.action_versions.clear();
+                }
+                2 => change.action_versions.clear(),
+                3 => s.revoke_pairing(b).unwrap(),
+                _ => s.reset_pairing_consent(a).unwrap(),
+            }
+            assert!(s.apply_sync(change, now()).unwrap().action.is_none());
+            assert_eq!(s.sync_status()[0].conflict_count, 1);
+            let review = s
+                .snapshot(now())
+                .assignments
+                .iter()
+                .find_map(|r| r.remote_action.clone())
+                .unwrap();
+            assert_eq!(review.state, "review");
+            s.resolve_remote_action(id, review.op_id, "keepCopy")
+                .unwrap();
+            let extra = &s
+                .data
+                .assignments
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .extra;
+            assert_eq!(extra.notes, "test note");
+            assert_eq!(extra.subtasks[0].title, "Scope");
+            assert!(extra.flagged);
+        }
+    }
+
+    #[test]
+    fn verify_only_and_last_item_never_dispatch() {
+        let (_dir, mut s, a, _, id) = setup();
+        s.queue_remote_action(id, s.revision, "delete", None, false)
+            .unwrap();
+        let mut verify = snapshot(a, 2, true);
+        verify.outcomes = Some(Default::default());
+        assert!(s.apply_sync(verify, now()).unwrap().action.is_none());
+        let mut last = snapshot(a, 3, true);
+        last.items.remove(0);
+        let result = s.apply_sync(last, now()).unwrap();
+        assert!(result.action.is_none());
+        assert_eq!(result.conflicts, 1);
+        let op = s
+            .snapshot(now())
+            .assignments
+            .iter()
+            .find_map(|r| r.remote_action.clone())
+            .unwrap();
+        s.resolve_remote_action(id, op.op_id, "discard").unwrap();
+        assert!(!s.data.assignments.iter().any(|r| r.id == id));
+    }
+
+    #[test]
+    fn corrupted_operation_is_not_loaded() {
+        let (dir, mut s, _, _, id) = setup();
+        s.queue_remote_action(id, s.revision, "delete", None, false)
+            .unwrap();
+        let path = dir.path().join("data");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["assignments"][1]["apple"]["action"]["view"]["kind"] = json!("invalid");
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(matches!(Store::open(path),Err(e) if e.contains("Invalid saved iPhone action")));
+    }
+
+    #[test]
+    fn stale_move_proof_cannot_overrule_a_later_destination_departure() {
+        let (dir, mut s, a, b, id) = setup();
+        s.queue_remote_action(id, s.revision, "move", Some(b), false).unwrap();
+        let op = s.apply_sync(snapshot(a, 2, true), now()).unwrap().action.unwrap();
+        s.apply_sync(snapshot(b, 2, true), now()).unwrap();
+        drop(s);
+        let mut s = Store::open(dir.path().join("data")).unwrap();
+        s.apply_sync(snapshot(b, 3, false), now()).unwrap();
+        let mut proof = snapshot(a, 3, false);
+        proof.action_results.insert(op.op_id, "moved".into());
+        let result = s.apply_sync(proof, now()).unwrap();
+        assert!(result.action_confirmed.is_empty() && result.action_unmatched.is_empty());
+        assert_eq!(result.conflicts, 1);
+        let row = s.data.assignments.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(row.apple.as_ref().unwrap().source_id, a);
+        assert_eq!(row.details.course, "Physics");
+        assert!(row.alerts_paused());
+    }
+
+    #[test]
+    fn manual_recovery_after_an_empty_read_does_not_authorize_a_retry() {
+        let (dir, mut s, a, b, id) = setup();
+        s.queue_remote_action(id, s.revision, "move", Some(b), false).unwrap();
+        let op = s.apply_sync(snapshot(a, 2, true), now()).unwrap().action.unwrap();
+        let mut empty = snapshot(a, 3, false);
+        empty.items.clear();
+        assert_eq!(s.apply_sync(empty, now()).unwrap_err(), "empty_list_unverified");
+        assert!(s.resolve_remote_action(id, op.op_id, "cancel").is_err());
+        assert!(s.resolve_remote_action(id, op.op_id, "discard").is_err());
+        s.resolve_remote_action(id, op.op_id, "review").unwrap();
+        drop(s);
+        let mut s = Store::open(dir.path().join("data")).unwrap();
+        let mut late = snapshot(a, 4, false);
+        late.action_results.insert(op.op_id, "moved".into());
+        let ack = s.apply_sync(late, now()).unwrap();
+        assert!(ack.action.is_none() && ack.action_confirmed.is_empty());
+        assert_eq!(ack.conflicts, 1);
+        s.resolve_remote_action(id, op.op_id, "keepCopy").unwrap();
+        let row = s.data.assignments.iter().find(|r| r.id == id).unwrap();
+        assert!(row.apple.is_none());
+        assert_eq!(row.extra.notes, "test note");
+        assert_eq!(s.snapshot(now()).action_list_ids.len(), 2);
+    }
+
+    #[test]
+    fn unmatched_proofs_are_identified_for_local_review_without_retiring_live_operations() {
+        let (_dir, mut s, a, b, id) = setup();
+        let orphan = Uuid::new_v4();
+        s.queue_remote_action(id, s.revision, "delete", None, false).unwrap();
+        let mut restored = snapshot(a, 2, true);
+        restored.action_results.insert(orphan, "deleted".into());
+        let notice = s.apply_sync(restored.clone(), now()).unwrap();
+        assert!(notice.action.is_none() && notice.action_confirmed.is_empty());
+        assert_eq!(notice.action_unmatched, vec![orphan]);
+        assert_eq!(s.apply_sync(restored, now()).unwrap().action_unmatched, vec![orphan]);
+        let op = s.apply_sync(snapshot(a, 3, true), now()).unwrap().action.unwrap();
+        let mut wrong = snapshot(b, 2, false);
+        wrong.action_results.insert(op.op_id, "deleted".into());
+        let notice = s.apply_sync(wrong, now()).unwrap();
+        assert_eq!(notice.action_unmatched, vec![op.op_id]);
+        assert!(notice.action_confirmed.is_empty());
+        assert!(s.data.assignments.iter().any(|r| r.id == id));
+    }
+
+    #[test]
+    fn conflicting_destination_cannot_steal_a_move() {
+        let (dir, mut s, a, b, id) = setup();
+        s.queue_remote_action(id, s.revision, "move", Some(b), false)
+            .unwrap();
+        let op = s
+            .apply_sync(snapshot(a, 2, true), now())
+            .unwrap()
+            .action
+            .unwrap();
+        let mut conflicting = snapshot(b, 2, true);
+        conflicting.items[1].notes = "Different".into();
+        s.apply_sync(conflicting, now()).unwrap();
+        let mut s = Store::open(dir.path().join("data")).unwrap();
+        let mut proof = snapshot(a, 3, false);
+        proof.action_results.insert(op.op_id, "moved".into());
+        let result = s.apply_sync(proof, now()).unwrap();
+        assert!(result.action_confirmed.is_empty());
+        assert_eq!(result.conflicts, 1);
+        assert_eq!(
+            s.data
+                .assignments
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .apple
+                .as_ref()
+                .unwrap()
+                .source_id,
+            a
+        );
+    }
 }

@@ -221,9 +221,12 @@ public final class SchoolworkClient: Sendable {
         outcomes: [UUID: OperationOutcome]? = nil,
         fieldReview: Bool = false,
         requiresFields: Bool = false,
+        actionReview: Bool = false,
+        actionResults: [UUID: String] = [:],
         beforeUpload: @MainActor @Sendable () async throws -> Void
     ) async throws -> (summary: SyncResultSummary, edits: [ReminderEdits], confirmed: [UUID],
-                       creates: [ReminderCreate], created: [UUID], reviews: Int) {
+                       creates: [ReminderCreate], created: [UUID], reviews: Int,
+                       action: ReminderAction?, actionConfirmed: [UUID], actionUnmatched: [UUID]) {
         let session = try makeSession(baseURL: baseURL, certificate: certificate)
         defer { session.finishTasksAndInvalidate() }
         
@@ -275,6 +278,28 @@ public final class SchoolworkClient: Sendable {
             throw SchoolworkClientError.invalidResponse("Field support changed. Retry to reconcile edits.")
         }
         if fields { syncPayload["field_capable"] = true }
+        let actions = fields && actionReview && ticket.action_capable == true
+        guard actions || actionResults.isEmpty else {
+            throw SchoolworkClientError.invalidResponse("Action support changed. Review saved actions on your PC.")
+        }
+        if actions {
+            syncPayload["action_capable"] = true
+            var versions: [String: String] = [:]
+            var seen = Set<String>()
+            for item in items {
+                guard !item.id.isEmpty, seen.insert(item.id).inserted else {
+                    throw SchoolworkClientError.invalidResponse("Cannot identify reminders uniquely.")
+                }
+                if !item.hasRecurrenceRules, let version = item.actionVersion, !version.isEmpty {
+                    versions[item.id] = version
+                }
+            }
+            syncPayload["action_versions"] = versions
+            if !actionResults.isEmpty {
+                syncPayload["action_results"] = Dictionary(uniqueKeysWithValues:
+                    actionResults.map { ($0.key.uuidString.lowercased(), $0.value) })
+            }
+        }
         let capable = twoWay && calendarId?.isEmpty == false && ticket.create_capable == true
         if capable {
             syncPayload["create_capable"] = true
@@ -306,12 +331,23 @@ public final class SchoolworkClient: Sendable {
             let creates: [ReminderCreate]?
             let created: [UUID]?
             let create_reviews: Int?
+            let action: ReminderAction?
+            let action_confirmed: [UUID]?
+            let action_unmatched: [UUID]?
             let conflicts: Int?
         }
         guard let reply = try? JSONDecoder().decode(Reply.self, from: syncData),
               reply.ok, reply.delivery_id == deliveryId,
               [reply.added, reply.updated, reply.unchanged, reply.deleted, reply.conflicts ?? 0].allSatisfy({ $0 >= 0 }) else {
             throw SchoolworkClientError.invalidResponse("Could not verify this delivery. Retry this list.")
+        }
+        let receipts = reply.action_confirmed ?? []
+        let unmatched = reply.action_unmatched ?? []
+        let reported = receipts + unmatched
+        guard Set(reported).count == reported.count,
+              reported.allSatisfy({ actions && actionResults[$0] != nil }),
+              reply.action == nil || (actions && outcomes == nil) else {
+            throw SchoolworkClientError.invalidResponse("Unexpected action or receipt. Review deletes and moves on your PC.")
         }
         let creates = reply.creates ?? []
         let created = reply.created ?? []
@@ -341,7 +377,7 @@ public final class SchoolworkClient: Sendable {
             conflicts: reply.conflicts,
             message: "\(reply.added) added, \(reply.updated) updated, \(reply.unchanged) unchanged, \(reply.deleted) deleted."
         )
-        return (summary, edits, confirmed, creates, created, reviews)
+        return (summary, edits, confirmed, creates, created, reviews, reply.action, receipts, unmatched)
     }
 
     private func handleCommonHTTPStatus(_ code: Int, data: Data) throws {

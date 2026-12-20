@@ -258,6 +258,7 @@ impl Data {
                             .find(|r| r.id == c.origin)
                             .ok_or("missing_draft")?;
                         let apple = AppleSource {
+                            action: None,
                             arrival: None,
                             source_id: c.source,
                             external_id: Some(ext.clone()),
@@ -491,6 +492,7 @@ impl Store {
                             && a.issued.is_none()
                             && !a.details.recurring
                             && a.details.missing_review.is_none()
+                            && a.action.is_none()
                             && a.arrival.is_none()
                     })
                     .ok_or("Choose an unchanged reminder in the same list.")?;

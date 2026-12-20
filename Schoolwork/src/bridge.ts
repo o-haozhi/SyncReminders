@@ -28,7 +28,17 @@ export interface Draft {
   reminders: ReminderChoice;
 }
 
+interface RemoteAction {
+  opId: string;
+  kind: 'delete' | 'move';
+  state: 'queued' | 'sent' | 'review';
+  destinationId: string | null;
+  keepCopy: boolean;
+}
+
 export interface Assignment {
+  actionEligible: boolean;
+  remoteAction: RemoteAction | undefined;
   id: string;
   details: Draft;
   status: Status;
@@ -135,6 +145,8 @@ export interface Notice {
 }
 
 interface Snapshot {
+  actionRevision: string | null;
+  actionListIds: string[];
   createListIds: string[];
   today: string;
   assignments: Assignment[];
@@ -288,10 +300,24 @@ function creation(raw: unknown): Assignment['creation'] {
   return { state, opId: text(value.opId, 'operation'), paused: boolean(value.paused, 'paused') };
 }
 
+function remoteAction(raw: unknown): RemoteAction | undefined {
+  if (raw == null) return undefined;
+  const value = object(raw, 'remote action');
+  const { kind, state } = value;
+  if (kind !== 'delete' && kind !== 'move') invalid('action kind');
+  if (state !== 'queued' && state !== 'sent' && state !== 'review') invalid('action state');
+  const destinationId = optionalId(value.destinationId === undefined ? null : value.destinationId);
+  const keepCopy = boolean(value.keepCopy, 'keep PC copy');
+  if (kind === 'delete' ? destinationId !== null : !destinationId || keepCopy) invalid('action options');
+  return { kind, state, destinationId, keepCopy, opId: id(value.opId) };
+}
+
 function assignment(raw: unknown): Assignment {
   const item = object(raw, 'assignment');
   return {
     id: id(item.id), status: status(item.status), details: draft(item.details),
+    actionEligible: item.actionEligible === undefined ? false : boolean(item.actionEligible, 'action eligibility'),
+    remoteAction: remoteAction(item.remoteAction),
     createdOnPc: boolean(item.createdOnPc ?? false, 'creation origin'),
     creation: creation(item.creation), apple: appleDetails(item.apple), extra: taskDetails(item.extra),
   };
@@ -434,6 +460,8 @@ function notice(raw: unknown): Notice {
 function decodeSnapshot(raw: unknown): Snapshot {
   const value = object(raw, 'assignment list');
   return {
+    actionRevision: value.actionRevision === undefined ? null : id(value.actionRevision),
+    actionListIds: value.actionListIds === undefined ? [] : list(value.actionListIds, 'action lists').map(id),
     createListIds: list(value.createListIds ?? [], 'creation destinations').map(id),
     today: date(value.today),
     assignments: list(value.assignments, 'assignments').map(assignment),
@@ -536,6 +564,10 @@ export const api = {
     decodeSnapshot(await invoke('queue_creation', { details, extra })),
   resolveCreation: async (id: string, opId: string, choice: 'local' | 'link' | 'retry', targetId: string | null) =>
     decodeSnapshot(await invoke('resolve_creation', { id, opId, choice, targetId })),
+  queueRemoteAction: async (id: string, revision: string, kind: RemoteAction['kind'], destinationId: string | null, keepCopy: boolean) =>
+    decodeSnapshot(await invoke('queue_remote_action', { id, revision, kind, destinationId, keepCopy })),
+  resolveRemoteAction: async (id: string, opId: string, choice: 'cancel' | 'review' | 'keepCopy' | 'discard') =>
+    decodeSnapshot(await invoke('resolve_remote_action', { id, opId, choice })),
   snapshot: async () => decodeSnapshot(await invoke('snapshot')),
   save: async (id: string | null, details: Draft, extra?: TaskDetails, context?: {
     original: Draft; originalEarlyAlert: EarlyAlert | null; scope: EditScope;
